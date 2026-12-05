@@ -51,34 +51,15 @@ enum class CoreTranscriptEventKind : std::uint16_t {
     Reconciliation = 13U,
 };
 
-// Canonical serialization for the complete normalized SorCore input surface.
+// Canonical serialization for the complete normalized runtime input surface.
 // No raw venue-protocol or clock-duration fields are introduced here.
 class CoreEventTranscriptCodec final {
 public:
+    static std::vector<std::byte> encode_payload(const CoreEvent& event);
+    static bool encode_payload_into(const CoreEvent& event, std::vector<std::byte>& output,
+                                    std::size_t maximum_bytes);
     static std::vector<std::byte> encode(std::span<const CoreEvent> events);
     static std::vector<CoreEvent> decode(std::span<const std::byte> bytes);
-};
-
-struct CoreReplayImage final {
-    // One checksummed frame per input event. Each payload contains the
-    // canonical ApplyResult followed by the canonical state image immediately
-    // after that event, making decisions/accounting/effects/reports comparable
-    // byte-for-byte at every replay step.
-    std::vector<std::byte> outcome_transcript;
-    std::vector<std::byte> final_state;
-
-    friend bool operator==(const CoreReplayImage&, const CoreReplayImage&) = default;
-};
-
-class CoreTranscriptReplay final {
-public:
-    // Validates the complete transcript before applying its first event.
-    static CoreReplayImage run(
-        SorCore& core,
-        std::span<const CoreEvent> events);
-    static CoreReplayImage run_encoded(
-        SorCore& core,
-        std::span<const std::byte> transcript);
 };
 
 }  // namespace sorx

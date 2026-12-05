@@ -1,10 +1,12 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include "../src/embedded_forwarder.hpp"
 #include <cassert>
 
 #include "sorx/order_core.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -52,6 +54,7 @@ CoreConfiguration configuration(const std::size_t maximum_venues) {
     CoreConfiguration config;
     config.maximum_aggressive_venues = maximum_venues;
     config.risk.generation = 11U;
+    config.algorithms.push_back({InstrumentId{7U}, RoutingAlgorithm::PricePriority});
     config.risk.instruments.push_back(InstrumentRiskLimit{
         InstrumentId{7U},
         true,
@@ -117,7 +120,7 @@ CandidateRuntimeView runtime_view(md::BookView view) {
 }
 
 void publish_view(
-    SorCore& core,
+    detail::EmbeddedForwarder& core,
     std::uint64_t& sequence,
     CandidateRuntimeView view,
     const bool publish_session = true) {
@@ -164,7 +167,7 @@ adapters::NormalizedExecutionReport report(
 }
 
 void aggressive_batch_and_ambiguity_test() {
-    SorCore core(configuration(2U), make_table(2U));
+    detail::EmbeddedForwarder core(configuration(2U), make_table(2U));
     std::uint64_t sequence = 0U;
     publish_view(core, sequence, runtime_view(book(1U, 99, 100, 4U)));
     publish_view(core, sequence, runtime_view(book(2U, 98, 101, 8U)));
@@ -255,8 +258,35 @@ void aggressive_batch_and_ambiguity_test() {
     assert(state.parents.front().state == ParentState::Suspended);
 }
 
+void execution_capacity_suspension_is_durable() {
+    auto config = configuration(1U);
+    config.capacities.executions = 1;
+    detail::EmbeddedForwarder core(config, make_table(1U));
+    std::uint64_t sequence{};
+    publish_view(core, sequence, runtime_view(book(1U, 99, 100, 10U)));
+    const ParentOrder order{ParentOrderId{30}, InstrumentId{7}, Side::Buy,
+                            Quantity{10}, Price{100}, RoutingIntent::AggressiveIOC};
+    assert(core.apply({++sequence, ParentSubmitEvent{order}}).command_accepted);
+    const auto child = core.snapshot().children.front();
+    auto ack = report(child, "ACK", adapters::ExecutionKind::Acknowledged,
+                      adapters::NormalizedOrderStatus::Working, 0, 0, 10);
+    assert(core.apply({++sequence, ExecutionReportEvent{ack}}).command_accepted);
+    auto fill = report(child, "TRADE", adapters::ExecutionKind::Trade,
+                       adapters::NormalizedOrderStatus::Filled, 10, 10, 0);
+    const auto observed = core.apply_borrowed({++sequence, ExecutionReportEvent{fill}});
+    assert(observed.command_accepted && observed.records.size() == 1 && observed.effects.empty());
+    assert(observed.records.front().kind == DeterministicRecordKind::ExecutionReportObserved);
+    assert(observed.reports.size() == 1 && observed.reports.front().state == ParentState::Suspended);
+    detail::EmbeddedForwarder restored(config, make_table(1U));
+    restored.restore_state(core.save_state());
+    const auto state = restored.snapshot();
+    assert(state.children.front().state == ChildState::Ambiguous);
+    assert(state.children.front().risk_reservation == Quantity{10});
+    assert(state.parents.front().cumulative_filled == Quantity{});
+}
+
 void reordered_and_duplicate_execution_test() {
-    SorCore core(configuration(1U), make_table(1U));
+    detail::EmbeddedForwarder core(configuration(1U), make_table(1U));
     std::uint64_t sequence = 0U;
     publish_view(core, sequence, runtime_view(book(1U, 99, 100, 10U)));
     const ParentOrder order{
@@ -279,6 +309,12 @@ void reordered_and_duplicate_execution_test() {
         5U,
         10U,
         0U);
+    auto oversized = second_fill;
+    oversized.reject_reason.assign(configuration(1U).capacities.audit_payload_bytes, 'x');
+    const auto rejected = core.apply_borrowed(CoreEvent{sequence + 1U, ExecutionReportEvent{oversized}});
+    assert(!rejected.command_accepted && rejected.command_error == CommandError::IngressSaturated);
+    assert(rejected.records.empty() && rejected.reports.empty());
+    assert(core.snapshot().children.front().risk_reservation == Quantity{10U});
     assert(core.apply(
                    CoreEvent{
                        ++sequence,
@@ -320,8 +356,59 @@ void reordered_and_duplicate_execution_test() {
     assert(state.parents.front().cumulative_filled == Quantity{10U});
 }
 
+void execution_id_reuse_across_sessions_test() {
+    detail::EmbeddedForwarder core(configuration(1U), make_table(1U));
+    std::uint64_t sequence = 0;
+    constexpr VenueId venue{1};
+    publish_view(core, sequence, runtime_view(book(1, 99, 100, 4)), false);
+    for (const std::uint64_t epoch : {1U, 2U}) {
+        assert(core.apply(CoreEvent{++sequence, OrderEntrySessionEvent{
+            venue, epoch, OrderEntryState::Ready}}).command_accepted);
+        const ParentOrder order{ParentOrderId{30 + epoch}, InstrumentId{7}, Side::Buy,
+                                Quantity{4}, Price{100}, RoutingIntent::AggressiveIOC};
+        const auto submission = core.apply(CoreEvent{++sequence, ParentSubmitEvent{order}});
+        assert(submission.command_accepted && submission.effects.size() == 1);
+        const auto snapshot = core.snapshot();
+        const auto child = std::find_if(snapshot.children.begin(), snapshot.children.end(),
+            [&](const ChildSnapshot& item) { return item.parent == order.id; });
+        assert(child != snapshot.children.end() && child->venue == venue && child->session_epoch == epoch);
+
+        const auto check_accounting = [&](Quantity filled, Quantity outstanding) {
+            const auto state = core.snapshot();
+            const auto current = std::find_if(state.children.begin(), state.children.end(),
+                [&](const ChildSnapshot& item) { return item.id == child->id; });
+            const auto parent = std::find_if(state.parents.begin(), state.parents.end(),
+                [&](const ParentSnapshot& item) { return item.order.id == order.id; });
+            assert(current != state.children.end() && parent != state.parents.end());
+            assert(current->filled == filled && parent->cumulative_filled == filled);
+            assert(current->risk_reservation == outstanding);
+            assert(filled.units + outstanding.units == current->ordered.units);
+        };
+        check_accounting(Quantity{}, Quantity{4});
+        // A live child in each FIX session receives the same ExecID, then a retransmission.
+        const auto fill = report(*child, "SESSION-FILL", adapters::ExecutionKind::Trade,
+            adapters::NormalizedOrderStatus::PartiallyFilled, 1, 1, 3);
+        assert(core.apply(CoreEvent{++sequence, ExecutionReportEvent{fill}}).command_accepted);
+        check_accounting(Quantity{1}, Quantity{3});
+        const auto duplicate = core.apply(CoreEvent{++sequence, ExecutionReportEvent{fill}});
+        assert(duplicate.command_accepted && duplicate.reports.empty());
+        assert(std::none_of(duplicate.records.begin(), duplicate.records.end(), [](const auto& record) {
+            return record.kind == DeterministicRecordKind::ExecutionCanonicalized ||
+                   record.kind == DeterministicRecordKind::RiskReservationReleased;
+        }));
+        check_accounting(Quantity{1}, Quantity{3});
+
+        const auto finish = report(*child, "SESSION-CLOSE", adapters::ExecutionKind::Trade,
+            adapters::NormalizedOrderStatus::Filled, 3, 4, 0);
+        assert(core.apply(CoreEvent{++sequence, ExecutionReportEvent{finish}}).command_accepted);
+        check_accounting(Quantity{4}, Quantity{});
+        assert(core.apply(CoreEvent{++sequence, OrderEntrySessionEvent{
+            venue, epoch, OrderEntryState::Disconnected}}).command_accepted);
+    }
+}
+
 void cancel_ignores_feed_and_replace_race_test() {
-    SorCore core(configuration(1U), make_table(1U));
+    detail::EmbeddedForwarder core(configuration(1U), make_table(1U));
     std::uint64_t sequence = 0U;
     publish_view(core, sequence, runtime_view(book(1U, 99, 100, 20U)));
     const ParentOrder order{
@@ -413,7 +500,7 @@ void cancel_ignores_feed_and_replace_race_test() {
 }
 
 void cancel_without_fib_lookup_test() {
-    SorCore core(configuration(1U), make_table(1U));
+    detail::EmbeddedForwarder core(configuration(1U), make_table(1U));
     std::uint64_t sequence = 0U;
     publish_view(core, sequence, runtime_view(book(1U, 99, 100, 20U)));
     const ParentOrder order{
@@ -475,7 +562,9 @@ void cancel_without_fib_lookup_test() {
 
 int main() {
     aggressive_batch_and_ambiguity_test();
+    execution_capacity_suspension_is_durable();
     reordered_and_duplicate_execution_test();
+    execution_id_reuse_across_sessions_test();
     cancel_ignores_feed_and_replace_race_test();
     cancel_without_fib_lookup_test();
     return 0;

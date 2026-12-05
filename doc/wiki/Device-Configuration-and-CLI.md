@@ -18,6 +18,22 @@ In the checkout containing this guide, both `sorxd` and `sorxctl` validate stric
 
 Successful validation reports `sorx_version`, account ID, instrument, venue and route counts, and `route_critical_sha256`. Validation checks the configuration offline. Starting venue sessions and activating the router require separate runtime support.
 
+## Configure forwarding
+
+The embedded forwarding core reads the instrument's `algorithm` at startup. Use `price_priority` for protected price-first routing or `adaptive` for routing with validated per-order ranking evidence. Omitting `algorithm` keeps the instrument's configured routes visible to management. An order for that instrument receives `AlgorithmUnassigned` and creates zero children. Venue readiness, market data and order-entry state determine eligibility for each decision.
+
+| Optional root field | Default | Storage reserved at startup |
+|---|---:|---|
+| `maximum_active_parents` | 128 | Active parent slots. Supported range 1–4096. |
+| `execution_dedup_capacity` | 8192 | Entries for execution identities scoped to the venue and session. Requires at least one entry. |
+| `completed_child_capacity` | 8192 | Completed children retained across parent revisions and terminal orders. |
+| `completed_parent_capacity` | 4096 | Retained terminal parent identities for idempotent retries. |
+| `audit_payload_bytes` | 65536 | Startup buffer for one canonical input payload, from 1 byte to 64 MiB. |
+
+Active slots can admit new orders after terminal ownership moves into the configured history. Completed receipts retain the original request and child identities. If history cannot retain an entire receipt, admission returns a capacity error before creating a child. Parent IDs may arrive out of numeric order.
+
+These settings and algorithm assignments participate in the route-critical configuration hash.
+
 ## Interpret the exit status
 
 | Code | Meaning |

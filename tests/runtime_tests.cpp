@@ -101,6 +101,7 @@ RuntimeConfiguration configuration(const std::filesystem::path& journal_path) {
     };
     const VenueRiskLimit venue_limit{
         VenueId{1U}, true, Quantity{1'000U}};
+    validated.core.algorithms.push_back({instrument_limit.instrument, RoutingAlgorithm::PricePriority});
     validated.core.risk.instruments.push_back(instrument_limit);
     validated.core.risk.venues.push_back(venue_limit);
     validated.instruments.push_back(config::InstrumentConfiguration{
@@ -220,6 +221,37 @@ adapters::LocalDispatchResult accepted_new(
 }  // namespace
 
 int main() {
+    {
+        SorRuntime runtime(configuration(temporary_journal()), runtime_test_wire_factory());
+        publish_live(runtime);
+        assert(runtime.complete_recovery());
+        ParentOrder request{ParentOrderId{1}, InstrumentId{7}, Side::Buy,
+                            Quantity{1}, Price{100}, RoutingIntent::AggressiveIOC};
+        assert(runtime.submit(request).accepted());
+        assert(runtime.cancel(request.id).accepted());
+        assert(!runtime.poll_egress(VenueId{1}));
+        assert(!runtime.failed());
+        request.id = ParentOrderId{2};
+        assert(runtime.submit(request).accepted());
+        const auto next = runtime.poll_egress(VenueId{1});
+        assert(next && std::get<DispatchNewEffect>(*next).intent.parent == request.id);
+    }
+    {
+        auto config = configuration(temporary_journal());
+        config.validated.core.algorithms.clear();
+        config.validated.route_critical_hash =
+            config::compute_route_critical_hash(config.validated);
+        config.validated.route_critical_hash_hex =
+            config::sha256_hex(config.validated.route_critical_hash);
+        SorRuntime runtime(std::move(config), runtime_test_wire_factory());
+        publish_live(runtime);
+        assert(runtime.complete_recovery());
+        const auto receipt = runtime.submit({ParentOrderId{1U}, InstrumentId{7U}, Side::Buy,
+                                             Quantity{1}, Price{100}, RoutingIntent::AggressiveIOC});
+        assert(!receipt.accepted() && receipt.error == CommandError::AlgorithmUnassigned);
+        assert(runtime.inspect().children.empty());
+        assert(!runtime.poll_egress(VenueId{1U}));
+    }
     const auto path = temporary_journal();
     {
         SorRuntime runtime(configuration(path), runtime_test_wire_factory());

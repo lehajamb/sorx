@@ -8,6 +8,7 @@ risk_generation: 1
 instruments:
   - id: 7
     symbol: ALPHA
+    algorithm: price_priority
     allowed: true
     maximum_parent_quantity: 1000
     maximum_child_quantity: 1000

@@ -12,7 +12,7 @@
 
 namespace sorx::recovery {
 
-inline constexpr std::uint16_t kRecoveryCheckpointVersion = 1U;
+inline constexpr std::uint16_t kRecoveryCheckpointVersion = 2U;
 
 struct ReplayAnchor final {
     recorder::CommitSeq through_commit_seq{};
@@ -153,7 +153,6 @@ struct RecoveryMetadata final {
 class RecoveryLedger final {
 public:
     RecoveryLedger(
-        risk::RiskKernel& account_risk,
         dataplane::RouteKernel& route_kernel,
         RecoveryConfiguration configuration);
     ~RecoveryLedger();

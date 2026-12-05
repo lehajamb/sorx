@@ -605,26 +605,19 @@ void require_compatible(
     }
 }
 
-[[nodiscard]] ByteBuffer encode_batch(
-    const std::span<const RecordInput> inputs,
-    const std::uint64_t batch_id,
-    const std::uint64_t first_record_id) {
+// Validate the whole batch before the append stream is touched. IDs are
+// checked by append_batch under the journal lock.
+template<class Record>
+[[nodiscard]] std::uint32_t validated_record_bytes(
+    const std::span<const Record> inputs) {
     if (inputs.empty()) {
         throw EncodingError("journal batch must contain at least one record");
     }
     if (inputs.size() > maximum_records_per_batch) {
         throw EncodingError("journal batch contains too many records");
     }
-    if (batch_id == 0U || first_record_id == 0U) {
-        throw EncodingError("journal IDs must be positive");
-    }
-    if (inputs.size() - 1U
-        > std::numeric_limits<std::uint64_t>::max() - first_record_id) {
-        throw EncodingError("journal record ID range overflows");
-    }
-
-    ByteBuffer record_bytes;
-    std::uint64_t record_id = first_record_id;
+    constexpr auto capacity = maximum_batch_bytes - batch_prefix_bytes - batch_commit_bytes;
+    std::size_t record_bytes = 0;
     for (const auto& input : inputs) {
         if (input.type == 0U) {
             throw EncodingError("journal record type must be positive");
@@ -635,49 +628,60 @@ void require_compatible(
         if (input.payload.size() > maximum_record_payload_bytes) {
             throw EncodingError("journal record payload is too large");
         }
-        const auto frame_size = checked_add(
-            record_fixed_bytes,
-            input.payload.size(),
-            "journal record");
-        append_u32(record_bytes, checked_u32(frame_size, "journal record"));
-        append_u16(record_bytes, input.type);
-        append_u16(record_bytes, input.version);
-        append_u64(record_bytes, record_id);
-        append_u64(record_bytes, batch_id);
-        append_u64(record_bytes, input.core_ingress_sequence);
-        append_u32(
-            record_bytes,
-            checked_u32(input.payload.size(), "journal record payload"));
-        append_u32(record_bytes, crc32c(input.payload));
-        append_raw(record_bytes, input.payload);
-        ++record_id;
+        const auto frame_size = record_fixed_bytes + input.payload.size();
+        if (frame_size > capacity - record_bytes) {
+            throw EncodingError("journal batch is too large");
+        }
+        record_bytes += frame_size;
+    }
+    static_assert(maximum_batch_bytes <= std::numeric_limits<std::uint32_t>::max());
+    return static_cast<std::uint32_t>(record_bytes);
+}
+
+template<class Record>
+void write_batch(
+    std::FILE* file, const std::filesystem::path& path,
+    const std::span<const Record> records, const std::uint32_t record_bytes,
+    const std::uint64_t batch_id, std::uint64_t record_id) {
+    const auto count = static_cast<std::uint32_t>(records.size());
+    const auto total = static_cast<std::uint32_t>(batch_prefix_bytes + record_bytes + batch_commit_bytes);
+    std::array<std::byte, batch_prefix_bytes> prefix{};
+    std::memcpy(prefix.data(), batch_magic.data(), batch_magic.size());
+    support::put_be32(prefix.data() + 8, total);
+    support::put_be16(prefix.data() + 12, current_journal_format_version);
+    // Bytes 14–15 are reserved and zero in v1.
+    support::put_be64(prefix.data() + 16, batch_id);
+    support::put_be32(prefix.data() + 24, count);
+    support::put_be32(prefix.data() + 28, record_bytes);
+
+    support::Crc32c batch_crc;
+    const auto write_checked = [&](std::span<const std::byte> bytes) {
+        batch_crc.update(bytes);
+        write_all(file, bytes, path);
+    };
+    write_checked(prefix);
+    for (const auto& record : records) {
+        const auto payload_size = static_cast<std::uint32_t>(record.payload.size());
+        std::array<std::byte, record_fixed_bytes> header{};
+        support::put_be32(header.data(), static_cast<std::uint32_t>(record_fixed_bytes) + payload_size);
+        support::put_be16(header.data() + 4, record.type);
+        support::put_be16(header.data() + 6, record.version);
+        support::put_be64(header.data() + 8, record_id++);
+        support::put_be64(header.data() + 16, batch_id);
+        support::put_be64(header.data() + 24, record.core_ingress_sequence);
+        support::put_be32(header.data() + 32, payload_size);
+        support::put_be32(header.data() + 36, crc32c(record.payload));
+        write_checked(header);
+        write_checked(record.payload);
     }
 
-    const auto total_size = checked_add(
-        checked_add(batch_prefix_bytes, record_bytes.size(), "journal batch"),
-        batch_commit_bytes,
-        "journal batch");
-    if (total_size > maximum_batch_bytes) {
-        throw EncodingError("journal batch is too large");
-    }
-
-    ByteBuffer output;
-    output.reserve(total_size);
-    append_magic(output, batch_magic);
-    append_u32(output, checked_u32(total_size, "journal batch"));
-    append_u16(output, current_journal_format_version);
-    append_u16(output, 0U);
-    append_u64(output, batch_id);
-    append_u32(output, checked_u32(inputs.size(), "record count"));
-    append_u32(output, checked_u32(record_bytes.size(), "record bytes"));
-    append_raw(output, record_bytes);
-    const auto batch_crc = crc32c(output);
-    append_magic(output, commit_magic);
-    append_u64(output, batch_id);
-    append_u32(output, checked_u32(inputs.size(), "record count"));
-    append_u32(output, checked_u32(record_bytes.size(), "record bytes"));
-    append_u32(output, batch_crc);
-    return output;
+    std::array<std::byte, batch_commit_bytes> footer{};
+    std::memcpy(footer.data(), commit_magic.data(), commit_magic.size());
+    support::put_be64(footer.data() + 8, batch_id);
+    support::put_be32(footer.data() + 16, count);
+    support::put_be32(footer.data() + 20, record_bytes);
+    support::put_be32(footer.data() + 24, batch_crc.finish());
+    write_all(file, footer, path);
 }
 
 [[nodiscard]] ReplayResult parse_journal(
@@ -831,28 +835,12 @@ void require_compatible(
     return result;
 }
 
-[[nodiscard]] ByteBuffer encode_checkpoint(
-    const JournalHeader& header,
-    const Checkpoint& checkpoint) {
+[[nodiscard]] ByteBuffer checkpoint_prefix(const JournalHeader& header) {
     validate_header_value(header);
-    if (checkpoint.payload.size() > maximum_checkpoint_payload_bytes) {
-        throw EncodingError("checkpoint payload is too large");
-    }
-    if ((checkpoint.last_record_id == 0U) != (checkpoint.last_batch_id == 0U)) {
-        throw EncodingError(
-            "checkpoint record and batch positions must both be zero or positive");
-    }
-
-    auto total_size = checked_add(
-        checkpoint_fixed_bytes,
-        header.account_context.size(),
-        "checkpoint");
-    total_size = checked_add(total_size, checkpoint.payload.size(), "checkpoint");
-
     ByteBuffer output;
-    output.reserve(total_size);
+    output.reserve(checkpoint_fixed_bytes + header.account_context.size());
     append_magic(output, checkpoint_magic);
-    append_u32(output, checked_u32(total_size, "checkpoint"));
+    append_u32(output, 0U);
     append_u16(output, current_journal_format_version);
     append_u16(output, 0U);
     append_u32(output, header.schema_version);
@@ -860,12 +848,6 @@ void require_compatible(
     append_u32(output, checked_u32(header.account_context.size(), "account context"));
     append_raw(output, header.route_critical_hash);
     append_text(output, header.account_context);
-    append_u64(output, checkpoint.last_record_id);
-    append_u64(output, checkpoint.last_batch_id);
-    append_u32(output, checked_u32(checkpoint.payload.size(), "checkpoint payload"));
-    append_u32(output, crc32c(checkpoint.payload));
-    append_raw(output, checkpoint.payload);
-    append_u32(output, crc32c(output));
     return output;
 }
 
@@ -937,7 +919,8 @@ void require_compatible(
 
 void replace_atomically(
     const std::filesystem::path& temporary,
-    const std::filesystem::path& destination) {
+    const std::filesystem::path& destination,
+    [[maybe_unused]] const std::filesystem::path& parent) {
 #ifdef _WIN32
     if (MoveFileExW(
             temporary.c_str(),
@@ -949,10 +932,6 @@ void replace_atomically(
 #else
     if (rename(temporary.c_str(), destination.c_str()) != 0) {
         throw_errno_error("cannot atomically replace", destination);
-    }
-    auto parent = destination.parent_path();
-    if (parent.empty()) {
-        parent = std::filesystem::current_path();
     }
     int flags = O_RDONLY;
 #ifdef O_DIRECTORY
@@ -1081,6 +1060,7 @@ std::uint32_t crc32c(const std::span<const std::byte> bytes) noexcept {
 }
 
 struct Journal::Impl {
+    template<class Record> BatchCommit append(std::span<const Record> records);
     Impl(std::filesystem::path journal_path, JournalHeader expected)
         : path(std::move(journal_path)),
           expected_header(std::move(expected)),
@@ -1118,6 +1098,10 @@ struct Journal::Impl {
             , L"ab"
 #endif
         );
+        if (std::setvbuf(file, write_buffer.data(), _IOFBF, write_buffer.size()) != 0) {
+            (void)std::fclose(file);
+            throw JournalIoError("cannot configure append buffer for " + path_string(path));
+        }
     }
 
     ~Impl() {
@@ -1129,6 +1113,7 @@ struct Journal::Impl {
     std::filesystem::path path;
     JournalHeader expected_header;
     ExclusiveFileLock lock;
+    std::array<char, 4096> write_buffer{};
     std::FILE* file{nullptr};
     mutable std::mutex mutex;
     std::uint64_t next_record{1U};
@@ -1144,37 +1129,38 @@ Journal::~Journal() = default;
 Journal::Journal(Journal&&) noexcept = default;
 Journal& Journal::operator=(Journal&&) noexcept = default;
 
-BatchCommit Journal::append_batch(const std::span<const RecordInput> records) {
-    std::scoped_lock guard(impl_->mutex);
-    if (impl_->poisoned) {
+template<class Record>
+BatchCommit Journal::Impl::append(std::span<const Record> records) {
+    std::scoped_lock guard(this->mutex);
+    if (this->poisoned) {
         throw JournalIoError("journal cannot append after an earlier write failure");
     }
-    if (impl_->next_record == 0U || impl_->next_batch == 0U) {
+    if (this->next_record == 0U || this->next_batch == 0U) {
         throw PersistenceError("journal monotonic ID space is exhausted");
     }
     if (!records.empty()
         && records.size() - 1U
-            > std::numeric_limits<std::uint64_t>::max() - impl_->next_record) {
+            > std::numeric_limits<std::uint64_t>::max() - this->next_record) {
         throw PersistenceError("journal monotonic record ID space is exhausted");
     }
 
-    const auto first_record = impl_->next_record;
-    const auto batch_id = impl_->next_batch;
-    const auto bytes = encode_batch(records, batch_id, first_record);
+    const auto first_record = this->next_record;
+    const auto batch_id = this->next_batch;
+    const auto record_bytes = validated_record_bytes(records);
     try {
-        write_all(impl_->file, bytes, impl_->path);
-        flush_durable(impl_->file, impl_->path);
+        write_batch(this->file, this->path, records, record_bytes, batch_id, first_record);
+        flush_durable(this->file, this->path);
     } catch (...) {
-        impl_->poisoned = true;
+        this->poisoned = true;
         throw;
     }
 
     const auto count = static_cast<std::uint64_t>(records.size());
     const auto last_record = first_record + count - 1U;
-    impl_->next_record = last_record == std::numeric_limits<std::uint64_t>::max()
+    this->next_record = last_record == std::numeric_limits<std::uint64_t>::max()
         ? 0U
         : last_record + 1U;
-    impl_->next_batch = batch_id == std::numeric_limits<std::uint64_t>::max()
+    this->next_batch = batch_id == std::numeric_limits<std::uint64_t>::max()
         ? 0U
         : batch_id + 1U;
     return BatchCommit{
@@ -1182,6 +1168,14 @@ BatchCommit Journal::append_batch(const std::span<const RecordInput> records) {
         first_record,
         last_record,
         static_cast<std::uint32_t>(records.size())};
+}
+
+BatchCommit Journal::append_batch(std::span<const RecordInput> records) {
+    return impl_->append(records);
+}
+
+BatchCommit Journal::append_views(std::span<const RecordView> records) {
+    return impl_->append(records);
 }
 
 ReplayResult Journal::replay() const {
@@ -1209,22 +1203,56 @@ std::uintmax_t Journal::recovered_trailing_bytes() const noexcept {
     return impl_->recovered_trailing;
 }
 
-void CheckpointStore::write_atomic(
-    const std::filesystem::path& path,
-    const JournalHeader& header,
-    const Checkpoint& checkpoint) {
-    validate_parent_directory(path);
-    const auto bytes = encode_checkpoint(header, checkpoint);
-    auto temporary = path;
-    temporary += ".tmp";
+CheckpointWriter::CheckpointWriter(std::filesystem::path path, const JournalHeader& header)
+    : path_(std::move(path)), temporary_(path_), parent_(path_.parent_path()), prefix_(checkpoint_prefix(header)) {
+    temporary_ += ".tmp";
+    if (parent_.empty()) parent_ = std::filesystem::current_path();
+}
+
+void CheckpointWriter::write(std::uint64_t last_record, std::uint64_t last_batch, std::span<const std::byte> payload) {
+    if (payload.size() > maximum_checkpoint_payload_bytes)
+        throw EncodingError("checkpoint payload is too large");
+    if ((last_record == 0) != (last_batch == 0))
+        throw EncodingError("checkpoint record and batch positions must both be zero or positive");
+
+    std::array<std::byte, 24> position{};
+    std::array<std::byte, 4> checksum{};
+    const auto size = prefix_.size() + position.size() + payload.size() + checksum.size();
+    support::put_be32(prefix_.data() + checkpoint_magic.size(), checked_u32(size, "checkpoint"));
+    support::put_be64(position.data(), last_record);
+    support::put_be64(position.data() + 8, last_batch);
+    support::put_be32(position.data() + 16, static_cast<std::uint32_t>(payload.size()));
+    support::put_be32(position.data() + 20, crc32c(payload));
+    support::Crc32c crc;
+    crc.update(prefix_);
+    crc.update(position);
+    crc.update(payload);
+    support::put_be32(checksum.data(), crc.finish());
+
+    std::FILE* file = open_file(temporary_, "wb"
+#ifdef _WIN32
+                                , L"wb"
+#endif
+    );
     try {
-        write_new_durable(temporary, bytes);
-        replace_atomically(temporary, path);
+        write_all(file, prefix_, temporary_);
+        write_all(file, position, temporary_);
+        write_all(file, payload, temporary_);
+        write_all(file, checksum, temporary_);
+        flush_durable(file, temporary_);
+        close_checked(file, temporary_);
+        replace_atomically(temporary_, path_, parent_);
     } catch (...) {
+        if (file) std::fclose(file);
         std::error_code ignored;
-        (void)std::filesystem::remove(temporary, ignored);
+        (void)std::filesystem::remove(temporary_, ignored);
         throw;
     }
+}
+
+void CheckpointStore::write_atomic(const std::filesystem::path& path, const JournalHeader& header,
+                                   const Checkpoint& checkpoint) {
+    CheckpointWriter(path, header).write(checkpoint.last_record_id, checkpoint.last_batch_id, checkpoint.payload);
 }
 
 std::optional<Checkpoint> CheckpointStore::read(

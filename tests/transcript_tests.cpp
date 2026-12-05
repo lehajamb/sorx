@@ -1,6 +1,7 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include "../src/embedded_forwarder.hpp"
 #include <cassert>
 
 #include "sorx/transcript.hpp"
@@ -65,6 +66,7 @@ CoreConfiguration configuration() {
     CoreConfiguration config;
     config.maximum_aggressive_venues = 1U;
     config.risk.generation = 17U;
+    config.algorithms.push_back({InstrumentId{7U}, RoutingAlgorithm::PricePriority});
     config.risk.instruments.push_back(InstrumentRiskLimit{
         InstrumentId{7U},
         true,
@@ -125,7 +127,7 @@ CandidateRuntimeView runtime_view(
 }
 
 ApplyResult append(
-    SorCore& core,
+    detail::EmbeddedForwarder& core,
     std::vector<CoreEvent>& transcript,
     std::uint64_t& sequence,
     CoreEventPayload payload) {
@@ -206,7 +208,7 @@ void generic_codec_compatibility_test() {
 
 void deterministic_core_replay_test() {
     const auto initial_table = table(1U, 1U);
-    SorCore recorder(configuration(), initial_table);
+    detail::EmbeddedForwarder recorder(configuration(), initial_table);
     std::vector<CoreEvent> events;
     std::uint64_t sequence = 0U;
 
@@ -430,8 +432,8 @@ void deterministic_core_replay_test() {
     assert(decoded[1U].ingress_sequence < decoded[10U].ingress_sequence);
     assert(second_view.book->view_generation == 101U);
 
-    SorCore replay_one(configuration(), initial_table);
-    SorCore replay_two(configuration(), initial_table);
+    detail::EmbeddedForwarder replay_one(configuration(), initial_table);
+    detail::EmbeddedForwarder replay_two(configuration(), initial_table);
     const CoreReplayImage image_one =
         CoreTranscriptReplay::run_encoded(replay_one, encoded);
     const CoreReplayImage image_two =
@@ -466,7 +468,7 @@ void fail_closed_test() {
 
     auto corrupted = encoded;
     corrupted.back() ^= std::byte{1U};
-    SorCore corruption_target(configuration(), initial_table);
+    detail::EmbeddedForwarder corruption_target(configuration(), initial_table);
     const auto before_corruption = corruption_target.save_state();
     bool checksum_failed = false;
     try {
@@ -480,7 +482,7 @@ void fail_closed_test() {
 
     const auto unknown = TranscriptCodec::encode(
         std::vector<TranscriptEvent>{{1U, 65'535U, {}}});
-    SorCore unknown_target(configuration(), initial_table);
+    detail::EmbeddedForwarder unknown_target(configuration(), initial_table);
     const auto before_unknown = unknown_target.save_state();
     bool unknown_failed = false;
     try {
@@ -503,7 +505,7 @@ void fail_closed_test() {
     }
     assert(enum_failed);
 
-    SorCore gap_target(configuration(), initial_table);
+    detail::EmbeddedForwarder gap_target(configuration(), initial_table);
     const auto before_gap = gap_target.save_state();
     bool gap_failed = false;
     try {

@@ -47,6 +47,7 @@ RuntimeConfiguration configuration(const fs::path& dir, std::uint32_t count) {
     v.core.maximum_aggressive_venues = count;
     const auto risk = InstrumentRiskLimit::permissive(instrument);
     v.instruments.push_back({instrument, std::string(symbol), risk});
+    v.core.algorithms.push_back({risk.instrument, RoutingAlgorithm::PricePriority});
     v.core.risk.instruments.push_back(risk);
     for (std::uint32_t i = 1; i <= count; ++i) {
         const VenueId id{i};

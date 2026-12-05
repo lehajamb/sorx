@@ -9,7 +9,7 @@ These commands apply to the checkout containing this guide. Run them from the re
 | `BUILD_TESTING` | `ON` | Build and register the CTest suite, including the two-venue demo acceptance test and installed-package consumer. |
 | `SORX_ENABLE_QUICKFIX` | `OFF` | Build the QuickFIX session adapter and concrete MockX venue runtime. With testing enabled, also build the QuickFIX-specific tests. |
 
-Both configurations build `sorxd`, `sorxctl`, and the in-process `sorx_multi_mockx_demo`. You can turn off testing and still run all three. The demo uses the checked-in fixtures and needs no external MockX service.
+Both configurations build `sorxd` and `sorxctl`. Enable testing and QuickFIX to build the embedded exchange runner.
 
 ## Windows
 
@@ -29,7 +29,6 @@ The Release executables are in `build\dependency-free-msvc\Release`. For an expl
 cmake -S . -B build-wiki-linux -DCMAKE_BUILD_TYPE=Release
 cmake --build build-wiki-linux --parallel
 ctest --test-dir build-wiki-linux --output-on-failure
-./build-wiki-linux/sorx_multi_mockx_demo configs/multi_mockx/sorx.yaml
 ./build-wiki-linux/sorxctl --check-config configs/appliance/sorx-verdin.yaml
 ```
 

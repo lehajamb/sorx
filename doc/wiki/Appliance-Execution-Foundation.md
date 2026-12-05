@@ -4,10 +4,7 @@ Use this page when integrating or reviewing the bounded appliance libraries.
 They implement routing, risk, dispatch and recovery contracts, but the shipped
 process shells do not yet compose them into an operational appliance.
 
-The embedded `SorCore`/`SorRuntime` remains the behavioral reference. Its
-coordinator, journal and adapter queues are a separate execution path; they
-are not inserted into the proposed appliance hot path. For that model, start
-with [Embedded C++ API](https://github.com/lehajamb/sorx/wiki/Embedded-Cpp-API).
+`SorRuntime` and the native dispatch components use the same startup-sized forwarding owner. A host selects the runtime interface, provides validated configuration and venue adapters, and opens the recovery gate after reconciliation. Live daemon activation is tracked in [#17](https://github.com/lehajamb/sorx/issues/17). [Embedded C++ API](https://github.com/lehajamb/sorx/wiki/Embedded-Cpp-API)
 
 ## Prepare dependencies before routing
 
@@ -17,17 +14,12 @@ encoders, recorder and queues before admitting commands.
 
 | Component | Integration contract |
 | --- | --- |
-| `dataplane::RouteKernel` | Plans against pinned books, credits and generations; commits the bounded route/ownership delta separately. |
-| `risk::RiskKernel` | Plans client/account risk without mutation, binds the delta to generations, and maintains reservations and bounded deduplication. |
-| `fastpath::RiskDispatchPipeline` | Composes risk, route planning, one durable batch, commits and native TX queueing. |
-| `fastpath::VenueTxQueues` | One coordinator producer and one TX-owner consumer; separate normal and cancel rings. |
-| Recorder and TX gate | Authorize an exact recorded effect before it can reach the transport. |
+| `dataplane::RouteKernel` | Owns parent, child and risk transitions against pinned books, credits and generations. |
+| `risk::RiskKernel` | Provides bounded client/account limits, open-risk accounting and deduplication to the forwarding owner. |
+| `fastpath::DispatchPipeline` | Plans and records the native dispatch, commits the risk and route updates, and queues encoded frames. |
+| `fastpath::VenueTxQueues` | Carries frames and commit sequences in reserved normal and cancel rings. |
 
-`RouteKernel` defaults to `AdaptivePolicyMode::Required` and
-`WireIdentityMode::RequireRegistered`. Each candidate venue needs a registered
-identity planner. Startup rejects incomplete planner coverage. Optional
-adaptive policy and generic reference identities are explicit simulation/test
-choices, not production defaults.
+An instrument must have an explicit `price_priority` or `adaptive` assignment before it can create children. Each production venue registers a planner for its wire identities. Feed and order-entry readiness independently determine whether the venue is eligible.
 
 Adaptive policy evaluates integer-valued, effective-dated evidence. Protected
 quotes, permissions, health, capability, risk, throttles and credits constrain
@@ -38,43 +30,21 @@ metric, weight and compliance generations used.
 
 ```text
 pin books, credits and generations
-  -> plan client/account risk and route ownership
-  -> encode exact venue frames; preflight queue capacity
-  -> append one atomic durable batch
-  -> validate durable token, durability domain and fence
-  -> commit bounded risk and route state
-  -> derive one exact-effect permit per frame
-  -> enqueue frame plus permit for the venue TX owner
-  -> revalidate the permit at the transport boundary
+  -> plan risk and child ownership
+  -> encode frames and preflight venue queue capacity
+  -> commit the compact dispatch intent
+  -> verify the commit receipt
+  -> commit risk and route updates
+  -> enqueue each native frame with its commit sequence
 ```
 
-The current route-only and composite dispatch records use schema **v3**.
-The composite batch includes the command, authenticated risk delta, risk
-projections, routing inputs, adaptive evidence, native frames and their
-external-effect authorization list. An authorization binds the venue,
-child/attempt, session ID and epoch, ownership generation, dispatch class,
-frame size and SHA-256.
-
-Inspect `RiskDispatchResult`, including its status and recovery requirement.
-`Dispatched` means the pipeline completed its commits and queueing; it does
-not mean the venue acknowledged or filled the order.
+Each v2 native dispatch record identifies its child and venue. The optional audit batch carries pinned inputs, adaptive evidence and exact frames. A successful `DispatchPipelineResult` reports local queueing. Venue acknowledgements and fills arrive through the session adapter.
 
 ## Handle failures without losing ownership
 
-Before durable authorization, rejected planning, encoding or capacity checks
-leave active risk and TX queues unchanged. A recorder that reports a commit
-without enough token material still creates a recovery obligation; absence
-of a usable token is not proof that no durable record exists.
+A failed capacity check leaves the child available for a later authorized dispatch. In the embedded runtime an egress poll retains the head on journal backpressure, and a later poll can deliver a reserved cancel first.
 
-After durable authorization, a failed risk/route commit or queue invariant
-latches recovery-only state. The durable batch is authoritative. Do not retry
-through another venue, attempt an in-process rollback, or clear the failure
-flag to resume routing. Preserve the recovery requirement and reconstruct
-ownership through durable replay and reconciliation.
-
-The default required durability domain is `HardwarePersistent`. The checked-in
-volatile recorder reports `VolatileSoftwareReference`; production gates reject
-it. Portable tests select reference policies explicitly.
+A failure after durable authorization creates a recovery obligation. Replay restores the recorded venue, session epoch, wire ID and risk reservation. Reconcile uncertain quantity before routing can resume for it. Target power-cut tests establish physical persistence.
 
 ## Cancel, replace and recover
 
@@ -84,15 +54,7 @@ before transition and queueing. Normal-lane saturation must not consume the
 separate cancel reservation. Duplicate cancels are idempotent; mass cancel is
 cursor-bounded. Replacement waits for terminal or reconciled ownership.
 
-Current checkpoints are **v2** and preserve pending-cancel identity. The
-composite recovery ledger also reads checkpoint v1 and frozen dispatch v1/v2
-records for migration. Historical `LegacyRangeV0` authorization envelopes are
-replay-only; only `ExactEffectsV1` can produce an effect permit. Recovery
-ledgers expose no TX or authorization interface.
-
-Production composite-checkpoint restoration requires external provenance by
-default. The signed-manifest/TPM/HSM verifier is not supplied. CRC/SHA-only
-self-check is a reference-test option, not a production trust substitute.
+Native recovery checkpoints use version 2 and preserve pending-cancel identity. The embedded runtime can also resume from a complete committed base and subsequent packed state deltas on its file journal or bounded recorder. Reconciliation resolves uncertain children using their recorded venue/session identity before their reserved quantity becomes available. [Persistence and recovery](https://github.com/lehajamb/sorx/wiki/Persistence-and-Recovery)
 
 ## Verify an integration
 

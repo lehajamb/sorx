@@ -1009,6 +1009,11 @@ ConfigurationResult ConfigurationLoader::parse_yaml(const std::string_view text)
     };
     const std::initializer_list<std::string_view> sorx_optional{
         "device_id",
+        "maximum_active_parents",
+        "execution_dedup_capacity",
+        "completed_child_capacity",
+        "completed_parent_capacity",
+        "audit_payload_bytes",
     };
     const std::initializer_list<std::string_view> persistence_required{
         "journal_path",
@@ -1095,7 +1100,7 @@ ConfigurationResult ConfigurationLoader::parse_yaml(const std::string_view text)
             *raw.daemon, daemon_required, daemon_optional, result.errors);
     }
     for (const auto& section : raw.instruments) {
-        validate_fields(section, instrument_required, {}, result.errors);
+        validate_fields(section, instrument_required, {"algorithm"}, result.errors);
     }
     for (const auto& section : raw.venues) {
         validate_fields(section, venue_required, venue_optional, result.errors);
@@ -1157,6 +1162,22 @@ ConfigurationResult ConfigurationLoader::parse_yaml(const std::string_view text)
         1,
         size_t_max_as_u64(),
         result.errors);
+    KernelCapacities capacities;
+    const auto read_capacity = [&](const char* key, std::size_t& target,
+                                   std::uint64_t minimum, std::uint64_t maximum_value) {
+        if (find_field(raw.sorx, key)) {
+            if (const auto value = parse_unsigned_field(raw.sorx, key, minimum,
+                                                         maximum_value, result.errors)) {
+                target = static_cast<std::size_t>(*value);
+            }
+        }
+    };
+    read_capacity("maximum_active_parents", capacities.parents, 1, KernelCapacities::maximum_parents);
+    read_capacity("execution_dedup_capacity", capacities.executions, 1, size_t_max_as_u64());
+    read_capacity("completed_child_capacity", capacities.archived_children, 0, size_t_max_as_u64());
+    read_capacity("completed_parent_capacity", capacities.completed_parents, 0, size_t_max_as_u64());
+    read_capacity("audit_payload_bytes", capacities.audit_payload_bytes, 1,
+                  KernelCapacities::maximum_audit_payload_bytes);
     const auto risk_generation = parse_unsigned_field(
         raw.sorx,
         "risk_generation",
@@ -1259,6 +1280,7 @@ ConfigurationResult ConfigurationLoader::parse_yaml(const std::string_view text)
     }
 
     std::vector<InstrumentConfiguration> instruments;
+    std::vector<InstrumentAlgorithm> algorithms;
     std::map<InstrumentId, std::size_t> instrument_indexes;
     std::map<InstrumentId, const RawSection*> instrument_sources;
     std::map<std::string, InstrumentId> instrument_symbols;
@@ -1336,6 +1358,17 @@ ConfigurationResult ConfigurationLoader::parse_yaml(const std::string_view text)
             continue;
         }
         const InstrumentId id{static_cast<std::uint32_t>(*raw_id)};
+
+        if (const auto* field = find_field(section, "algorithm")) {
+            if (field->value == "price_priority") {
+                algorithms.push_back({id, RoutingAlgorithm::PricePriority});
+            } else if (field->value == "adaptive") {
+                algorithms.push_back({id, RoutingAlgorithm::Adaptive});
+            } else {
+                add_error(result.errors, ConfigurationErrorCode::InvalidValue, field->line,
+                          section.label, "algorithm", "expected price_priority or adaptive");
+            }
+        }
 
         if (*maximum_child_quantity > *maximum_parent_quantity) {
             add_semantic_error(
@@ -1921,6 +1954,8 @@ ConfigurationResult ConfigurationLoader::parse_yaml(const std::string_view text)
     configuration.core = CoreConfiguration{
         std::move(risk),
         *maximum_aggressive_venues,
+        std::move(algorithms),
+        capacities,
     };
     configuration.instruments = std::move(instruments);
     configuration.venues = std::move(venues);
@@ -1978,6 +2013,21 @@ Sha256Digest compute_route_critical_hash(
     writer.put_u64(static_cast<std::uint64_t>(
         configuration.core.maximum_aggressive_venues));
     writer.put_u64(configuration.core.risk.generation);
+    writer.put_u64(configuration.core.capacities.parents);
+    writer.put_u64(configuration.core.capacities.executions);
+    writer.put_u64(configuration.core.capacities.archived_children);
+    writer.put_u64(configuration.core.capacities.completed_parents);
+    writer.put_u64(configuration.core.capacities.audit_payload_bytes);
+
+    auto assignments = configuration.core.algorithms;
+    std::sort(assignments.begin(), assignments.end(), [](const auto& a, const auto& b) {
+        return a.instrument < b.instrument;
+    });
+    writer.put_u64(static_cast<std::uint64_t>(assignments.size()));
+    for (const auto& assignment : assignments) {
+        writer.put_u32(assignment.instrument.value());
+        writer.put_u32(static_cast<std::uint32_t>(assignment.algorithm));
+    }
 
     std::vector<const InstrumentConfiguration*> instruments;
     instruments.reserve(configuration.instruments.size());

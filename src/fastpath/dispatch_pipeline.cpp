@@ -1,6 +1,7 @@
 #include "sorx/fastpath/dispatch_pipeline.hpp"
 
 #include "sorx/support/endian_io.hpp"
+#include "sorx/support/crc32c.hpp"
 
 #include <algorithm>
 #include <array>
@@ -263,6 +264,16 @@ using BatchWriter =
 
 }  // namespace
 
+std::uint32_t dispatch_child_binding_crc(std::span<const std::byte> frame,
+                                        std::span<const std::byte> cancel_wire) noexcept {
+    support::Crc32c checksum;
+    checksum.update(frame);
+    checksum.update(cancel_wire);
+    const auto length = static_cast<std::byte>(cancel_wire.size());
+    checksum.update({&length, 1});
+    return checksum.finish();
+}
+
 std::size_t encode_dispatch_commit_intent(
     const DispatchCommitIntent& intent,
     const std::span<std::byte> destination) noexcept {
@@ -310,7 +321,7 @@ std::size_t encode_dispatch_commit_intent(
         if (child.venue_id == 0U || child.quantity_units == 0U ||
             !writer.u32(child.venue_id) ||
             !writer.u64(child.quantity_units) ||
-            !writer.u32(child.frame_crc32c)) {
+            !writer.u32(child.binding_crc32c)) {
             return 0U;
         }
     }
@@ -405,13 +416,11 @@ std::size_t FixedVenueRegistry::size() const noexcept {
 }
 
 DispatchPipeline::DispatchPipeline(
-    risk::RiskKernel& account_risk,
     dataplane::RouteKernel& route_kernel,
     recorder::ICommitLog& commit_log,
     const FixedVenueRegistry& venues,
     const DispatchPipelinePolicy policy) noexcept
-    : account_risk_(&account_risk),
-      route_kernel_(&route_kernel),
+    : route_kernel_(&route_kernel),
       commit_log_(&commit_log),
       venues_(&venues),
       policy_(policy) {}
@@ -463,7 +472,7 @@ DispatchPipelineResult DispatchPipeline::try_dispatch(
         result.recovery = recovery_;
         return result;
     }
-    if (account_risk_ == nullptr || route_kernel_ == nullptr ||
+    if (route_kernel_ == nullptr || route_kernel_->account_risk() == nullptr ||
         commit_log_ == nullptr || venues_ == nullptr || !valid_policy(policy_) ||
         !command_matches_parent(command, parent) ||
         metadata.producer_sequence == 0U || metadata.decision_time_ns == 0U ||
@@ -477,7 +486,7 @@ DispatchPipelineResult DispatchPipeline::try_dispatch(
     }
 
     const risk::RiskPlanResult risk_plan =
-        account_risk_->plan(command, metadata.decision_time_ns);
+        route_kernel_->account_risk()->plan(command, metadata.decision_time_ns);
     result.risk_disposition = risk_plan.disposition;
     result.risk_verdict = risk_plan.verdict;
     if (risk_plan.disposition == risk::RiskPlanDisposition::DuplicateReplay) {
@@ -665,7 +674,7 @@ DispatchPipelineResult DispatchPipeline::try_dispatch(
         commit_intent.children[index] = DispatchCommitIntentChild{
             plan.allocations[index].venue.value(),
             plan.allocations[index].quantity.units,
-            recorder::crc32c(frames[index].bytes()),
+            dispatch_child_binding_crc(frames[index].bytes(), plan.planned_children[index].cancel_wire.value()),
         };
     }
     std::array<std::byte, recorder::kMaximumCommitIntentBytes> intent_storage{};
@@ -713,7 +722,7 @@ DispatchPipelineResult DispatchPipeline::try_dispatch(
         commit_log_->export_tca_batch(result.receipt, tca_batch);
     }
 
-    result.risk_commit_status = account_risk_->commit(risk_plan.delta);
+    result.risk_commit_status = route_kernel_->account_risk()->commit(risk_plan.delta);
     if (result.risk_commit_status != risk::RiskCommitStatus::Committed) {
         result.status = DispatchPipelineStatus::RiskCommitRejectedFailStop;
         require_recovery(
@@ -732,7 +741,7 @@ DispatchPipelineResult DispatchPipeline::try_dispatch(
         RecoveryCommitPhase::RiskCommitted;
     if (plan.remainder) {
         const risk::RiskAccountingStatus release_status =
-            account_risk_->release(parent.id, plan.remainder);
+            route_kernel_->account_risk()->release(parent.id, plan.remainder);
         result.remainder_accounting_status = remainder_status(release_status);
         if (release_status != risk::RiskAccountingStatus::Applied) {
             result.status =
@@ -797,7 +806,7 @@ bool DispatchPipeline::build_tca_batch(
     const std::span<const EncodedFrame> frames,
     const DispatchRequestMetadata metadata,
     recorder::DurableBatch& batch) const noexcept {
-    if (account_risk_ == nullptr || route_kernel_ == nullptr ||
+    if (route_kernel_ == nullptr || route_kernel_->account_risk() == nullptr ||
         frames.size() != route_plan.allocation_count) {
         return false;
     }
@@ -818,11 +827,11 @@ bool DispatchPipeline::build_tca_batch(
         return false;
     }
 
-    const risk::RiskKernelMetadata risk_metadata = account_risk_->metadata();
+    const risk::RiskKernelMetadata risk_metadata = route_kernel_->account_risk()->metadata();
     const risk::ScopeRiskCounters client_before =
-        account_risk_->client_counters(risk_delta.command.client_id);
+        route_kernel_->account_risk()->client_counters(risk_delta.command.client_id);
     const risk::ScopeRiskCounters account_before =
-        account_risk_->account_counters(risk_delta.command.account_id);
+        route_kernel_->account_risk()->account_counters(risk_delta.command.account_id);
     const auto planned_total = checked_add(
         route_plan.allocated, route_plan.remainder);
     const auto reservation_notional = checked_notional(
@@ -1068,6 +1077,7 @@ bool DispatchPipeline::build_tca_batch(
         const auto venue_after = checked_add(
             venue_before.outstanding, allocation.quantity);
         if (!venue_before.found || !venue_after ||
+            child.cancel_wire.size > child.cancel_wire.bytes.size() ||
             child.wire_identity.size > child.wire_identity.bytes.size() ||
             !writer.put_u32(allocation.venue.value()) ||
             !writer.put_u64(allocation.quantity.units) ||
@@ -1087,6 +1097,7 @@ bool DispatchPipeline::build_tca_batch(
             !writer.put_u8(child.wire_identity.size) ||
             !writer.put_bytes({
                 child.wire_identity.bytes.data(), child.wire_identity.size}) ||
+            !writer.put_u8(child.cancel_wire.size) || !writer.put_bytes(child.cancel_wire.value()) ||
             !writer.put_u64(child.tx_credit_generation) ||
             !writer.put_u64(child.throttle_generation) ||
             !writer.put_u16(child.normal_tx_credit_delta) ||

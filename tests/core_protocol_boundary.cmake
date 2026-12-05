@@ -10,6 +10,10 @@ get_filename_component(
 # Runtime, persistence, feed profiles, and venue adapters are intentionally
 # separate ownership boundaries.
 set(SORX_CORE_FILES
+    "src/embedded_forwarder.hpp"
+    "src/dataplane/route_kernel_checkpoint.inc"
+    "include/sorx/dataplane/route_kernel.hpp"
+    "include/sorx/dataplane/book_slot.hpp"
     "include/sorx/support/endian_io.hpp"
     "include/sorx/support/sha256.hpp"
     "include/sorx/support/crc32c.hpp"
@@ -25,8 +29,8 @@ set(SORX_CORE_FILES
     "include/sorx/marketdata/fixed_l3_book.hpp"
     "include/sorx/marketdata/feed_arbiter.hpp"
     "src/route_rib.cpp"
-    "src/routing_policy.cpp"
-    "src/order_core.cpp"
+    "src/embedded_forwarder.cpp"
+    "src/dataplane/route_kernel.cpp"
     "src/transcript.cpp"
     "src/policy/adaptive_policy.cpp"
     "src/risk/risk_kernel.cpp"
@@ -35,8 +39,8 @@ set(SORX_CORE_FILES
 
 set(SORX_CORE_TARGET_SOURCES
     "src/route_rib.cpp"
-    "src/routing_policy.cpp"
-    "src/order_core.cpp"
+    "src/embedded_forwarder.cpp"
+    "src/dataplane/route_kernel.cpp"
     "src/transcript.cpp"
     "src/policy/adaptive_policy.cpp"
     "src/risk/risk_kernel.cpp"

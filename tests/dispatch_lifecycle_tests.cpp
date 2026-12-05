@@ -1,6 +1,7 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include "../src/embedded_forwarder.hpp"
 #include <cassert>
 
 #include "sorx/order_core.hpp"
@@ -53,6 +54,7 @@ CoreConfiguration configuration() {
     CoreConfiguration value;
     value.maximum_aggressive_venues = 1U;
     value.risk.generation = 17U;
+    value.algorithms.push_back({kInstrument, RoutingAlgorithm::PricePriority});
     value.risk.instruments.push_back(InstrumentRiskLimit{
         kInstrument,
         true,
@@ -119,14 +121,14 @@ CandidateRuntimeView runtime_view(
 
 template <typename Event>
 ApplyResult apply_event(
-    SorCore& core,
+    detail::EmbeddedForwarder& core,
     std::uint64_t& sequence,
     Event event) {
     return core.apply(CoreEvent{++sequence, std::move(event)});
 }
 
 void publish_ready(
-    SorCore& core,
+    detail::EmbeddedForwarder& core,
     std::uint64_t& sequence,
     const std::uint64_t epoch = kSessionEpoch) {
     assert(apply_event(
@@ -214,7 +216,7 @@ struct SubmittedChild final {
 };
 
 SubmittedChild submit_child(
-    SorCore& core,
+    detail::EmbeddedForwarder& core,
     std::uint64_t& sequence,
     const ParentOrder& parent) {
     const auto submitted = apply_event(
@@ -297,7 +299,7 @@ void assert_active_attempt(
 
 void new_dispatch_retry_and_persistence_test() {
     const auto table = make_table();
-    SorCore core(configuration(), table);
+    detail::EmbeddedForwarder core(configuration(), table);
     std::uint64_t sequence = 0U;
     publish_ready(core, sequence);
     const SubmittedChild submitted = submit_child(core, sequence, order(1U));
@@ -343,7 +345,7 @@ void new_dispatch_retry_and_persistence_test() {
     // DispatchStarted is part of the core state image, not an out-of-band
     // runtime marker.
     const auto saved = core.save_state();
-    SorCore recovered(configuration(), table);
+    detail::EmbeddedForwarder recovered(configuration(), table);
     recovered.restore_state(saved);
     state = recovered.snapshot();
     sequence = state.last_ingress_sequence;
@@ -428,7 +430,7 @@ void new_dispatch_retry_and_persistence_test() {
 }
 
 void cancel_dispatch_retry_and_terminal_test() {
-    SorCore core(configuration(), make_table());
+    detail::EmbeddedForwarder core(configuration(), make_table());
     std::uint64_t sequence = 0U;
     publish_ready(core, sequence);
     const SubmittedChild submitted = submit_child(core, sequence, order(10U));
@@ -595,7 +597,7 @@ void cancel_dispatch_retry_and_terminal_test() {
 
 void unknown_and_typed_reconciliation_test() {
     {
-        SorCore core(configuration(), make_table());
+        detail::EmbeddedForwarder core(configuration(), make_table());
         std::uint64_t sequence = 0U;
         publish_ready(core, sequence);
         const SubmittedChild submitted =
@@ -621,7 +623,7 @@ void unknown_and_typed_reconciliation_test() {
     }
 
     {
-        SorCore core(configuration(), make_table());
+        detail::EmbeddedForwarder core(configuration(), make_table());
         std::uint64_t sequence = 0U;
         publish_ready(core, sequence);
         const SubmittedChild submitted =
@@ -686,7 +688,7 @@ void unknown_and_typed_reconciliation_test() {
     }
 
     {
-        SorCore core(configuration(), make_table());
+        detail::EmbeddedForwarder core(configuration(), make_table());
         std::uint64_t sequence = 0U;
         publish_ready(core, sequence);
         const SubmittedChild submitted =
@@ -747,7 +749,7 @@ void unknown_and_typed_reconciliation_test() {
 
 void cancel_before_and_during_new_dispatch_test() {
     {
-        SorCore core(configuration(), make_table());
+        detail::EmbeddedForwarder core(configuration(), make_table());
         std::uint64_t sequence = 0U;
         publish_ready(core, sequence);
         const SubmittedChild submitted =
@@ -775,7 +777,7 @@ void cancel_before_and_during_new_dispatch_test() {
     }
 
     {
-        SorCore core(configuration(), make_table());
+        detail::EmbeddedForwarder core(configuration(), make_table());
         std::uint64_t sequence = 0U;
         publish_ready(core, sequence);
         const SubmittedChild submitted =
@@ -813,7 +815,7 @@ void cancel_before_and_during_new_dispatch_test() {
     }
 
     {
-        SorCore core(configuration(), make_table());
+        detail::EmbeddedForwarder core(configuration(), make_table());
         std::uint64_t sequence = 0U;
         publish_ready(core, sequence);
         const SubmittedChild submitted =
@@ -846,7 +848,7 @@ void cancel_before_and_during_new_dispatch_test() {
 }
 
 void session_and_runtime_version_monotonicity_test() {
-    SorCore core(configuration(), make_table());
+    detail::EmbeddedForwarder core(configuration(), make_table());
     std::uint64_t sequence = 0U;
 
     // Without authoritative session state, an embedded Ready value is ignored.
@@ -971,7 +973,7 @@ void session_and_runtime_version_monotonicity_test() {
 
 void fail_closed_public_enum_test() {
     {
-        SorCore core(configuration(), make_table());
+        detail::EmbeddedForwarder core(configuration(), make_table());
         std::uint64_t sequence = 0U;
         ParentOrder invalid = order(50U);
         invalid.side = static_cast<Side>(255U);
@@ -984,7 +986,7 @@ void fail_closed_public_enum_test() {
         assert(core.snapshot().parents.empty());
     }
     {
-        SorCore core(configuration(), make_table());
+        detail::EmbeddedForwarder core(configuration(), make_table());
         std::uint64_t sequence = 0U;
         ParentOrder invalid = order(51U);
         invalid.intent = static_cast<RoutingIntent>(255U);
@@ -1003,7 +1005,7 @@ void expect_invalid_trade(
     const Price last_price,
     const Quantity cumulative,
     const Quantity leaves) {
-    SorCore core(configuration(), make_table());
+    detail::EmbeddedForwarder core(configuration(), make_table());
     std::uint64_t sequence = 0U;
     publish_ready(core, sequence);
     const SubmittedChild submitted =
@@ -1050,7 +1052,7 @@ void expect_invalid_trade(
 
 void reordered_trade_persistence_test() {
     const auto table = make_table();
-    SorCore core(configuration(), table);
+    detail::EmbeddedForwarder core(configuration(), table);
     std::uint64_t sequence = 0U;
     publish_ready(core, sequence);
 
@@ -1113,7 +1115,7 @@ void reordered_trade_persistence_test() {
            Quantity{});
 
     const auto pending_image = core.save_state();
-    SorCore restored(configuration(), table);
+    detail::EmbeddedForwarder restored(configuration(), table);
     restored.restore_state(pending_image);
     assert(!restored.recovery_consistent());
     state = restored.snapshot();
@@ -1167,7 +1169,7 @@ void reordered_trade_persistence_test() {
            Quantity{15U});
 
     const auto terminal_image = restored.save_state();
-    SorCore terminal_restored(configuration(), table);
+    detail::EmbeddedForwarder terminal_restored(configuration(), table);
     terminal_restored.restore_state(terminal_image);
     state = terminal_restored.snapshot();
     assert(find_child(state, submitted.child.id).filled == Quantity{15U});

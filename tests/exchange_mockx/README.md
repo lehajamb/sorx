@@ -23,8 +23,13 @@ $runner = "build-exchange/Release/sorx_exchange_runner.exe"
 python tests/exchange_mockx/run.py --runner $runner --case a --output build-exchange/evidence/a
 python tests/exchange_mockx/run.py --runner $runner --case split --output build-exchange/evidence/split
 python tests/exchange_mockx/run.py --runner $runner --case gap --output build-exchange/evidence/gap
+python tests/exchange_mockx/report_order.py --runner $runner --output build-exchange/evidence/orders
 ```
 
 Run one case at a time because they share published ports. Use a fresh output directory for each run. Each invocation generates its own Compose project, starts only the selected exchange(s), waits for readiness, resets and seeds the books over dedicated FIX sessions, and starts the SORX runner. A-only selects both the A seed session and A liquidity from the pinned seeder. The gap relay drops an observed A data packet after the initial LIVE snapshot, forwards later packets, and holds the next upstream GLIMPSE connection while B executes the protected order.
 
 The case directory contains the exact Compose, seed, runner and teardown commands in `commands.log`, the Docker image ID, both source revisions, the runner executable hash, before/after HTTP books, the runner's parent, child and risk state, and both sides of each execution flow from the venues' QuickFIX logs. `reconciliation.log` records the independent calculation. The gap case also writes the dropped and forwarded sequences and the two snapshot cuts in `gap-control/gap-evidence.json`. The harness tears down its Compose project in a `finally` block.
+
+The report-order case runs the split twice. Its host FIX relay holds one venue's terminal report until the other venue's terminal report appears in the committed journal. `A-first/terminal-order.json` and `B-first/terminal-order.json` preserve the observed ingress sequence, order ID and execution ID. `comparison.json` records the identical final state and economics.
+
+[Embedded baseline evidence](evidence/embedded.json) preserves all three initial runs, including timestamped application messages from each venue and the independently calculated results. In the archived commands, `<SORX>` and `<MOCKX>` stand for the two checkout roots. FIX field separators are displayed as `|`.

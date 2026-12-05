@@ -936,6 +936,12 @@ RiskAccountingStatus RiskKernel::terminal(
     return impl_->account_quantity(parent, found->remaining_quantity);
 }
 
+// The owner supplies its previous committed image while rolling back a rejected
+// transition. The existing snapshot importer replaces our startup-sized slots.
+void RiskKernel::begin_trusted_restore() noexcept {
+    impl_->recovery_only = true;
+}
+
 bool RiskKernel::begin_recovery() noexcept {
     if (impl_->recovery_only || impl_->state_generation != 1U ||
         impl_->last_committed_time_ns != 0U ||

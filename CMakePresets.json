@@ -9,7 +9,7 @@
     {
       "name": "msvc-dependency-free",
       "displayName": "MSVC dependency-free",
-      "description": "Build the appliance tools, in-process multi-MockX demo, and tests without QuickFIX.",
+      "description": "Build the appliance tools and in-process tests without QuickFIX.",
       "generator": "Visual Studio 18 2026",
       "architecture": "x64",
       "binaryDir": "${sourceDir}/build/dependency-free-msvc",

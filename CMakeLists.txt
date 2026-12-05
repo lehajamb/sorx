@@ -45,8 +45,8 @@ add_library(
     sorx_core
     STATIC
         src/route_rib.cpp
-        src/routing_policy.cpp
-        src/order_core.cpp
+        src/embedded_forwarder.cpp
+        src/dataplane/route_kernel.cpp
         src/transcript.cpp
         src/policy/adaptive_policy.cpp
         src/risk/risk_kernel.cpp
@@ -61,8 +61,9 @@ add_library(
     STATIC
         src/config.cpp
         src/persistence/journal.cpp
+        src/persistence/transition_journal.cpp
+        src/persistence/state_delta.cpp
         src/recorder/flight_recorder.cpp
-        src/dataplane/route_kernel.cpp
         src/fastpath/contracts.cpp
         src/fastpath/dispatch_pipeline.cpp
         src/fastpath/cancel_pipeline.cpp
@@ -136,10 +137,6 @@ if(SORX_ENABLE_QUICKFIX)
     endif()
 endif()
 
-add_executable(sorx_multi_mockx_demo examples/multi_mockx/main.cpp)
-sorx_target_defaults(sorx_multi_mockx_demo)
-target_link_libraries(sorx_multi_mockx_demo PRIVATE sorx_runtime sorx_adapters)
-
 foreach(app IN ITEMS sorxd sorxctl)
     add_executable(${app} apps/${app}.cpp)
     sorx_target_defaults(${app})
@@ -170,12 +167,16 @@ if(BUILD_TESTING)
         sorx_support_primitives_tests
         tests/support_primitives_tests.cpp
         sorx_core)
-    sorx_add_test(sorx_routing_tests tests/routing_tests.cpp sorx_core)
+    sorx_add_test(sorx_routing_tests tests/routing_tests.cpp sorx_runtime)
+    sorx_add_test(sorx_transition_journal_tests tests/transition_journal_tests.cpp sorx_runtime)
     sorx_add_test(
         sorx_allocation_property_tests
         tests/allocation_property_tests.cpp
-        sorx_core)
+        sorx_runtime)
     sorx_add_test(sorx_config_tests tests/config_tests.cpp sorx_runtime)
+    sorx_add_test(sorx_runtime_allocation_tests tests/runtime_allocation_tests.cpp sorx_runtime sorx_adapters)
+    target_compile_definitions(sorx_runtime_allocation_tests PRIVATE
+        SORX_TEST_CONFIG="${CMAKE_CURRENT_SOURCE_DIR}/configs/multi_mockx/sorx.yaml")
     sorx_add_test(sorx_order_core_tests tests/order_core_tests.cpp sorx_core)
     sorx_add_test(
         sorx_dispatch_lifecycle_tests
@@ -212,6 +213,13 @@ if(BUILD_TESTING)
     set_tests_properties(
         sorx_crash_matrix_tests
         PROPERTIES TIMEOUT 120)
+    add_custom_target(sorx_fram_cancel_pressure
+        COMMAND $<TARGET_FILE:sorx_crash_matrix_tests> --fram-cancel-pressure
+        DEPENDS sorx_crash_matrix_tests
+        COMMENT "Exercise reserved cancel progress on the Verdin FRAM profile"
+        VERBATIM)
+    add_test(NAME sorx_fram_cancel_pressure COMMAND sorx_crash_matrix_tests --fram-cancel-pressure)
+    set_tests_properties(sorx_fram_cancel_pressure PROPERTIES TIMEOUT 120)
     sorx_add_test(
         sorx_mockx_fix44_tests
         tests/mockx_fix44_tests.cpp
@@ -272,9 +280,11 @@ if(BUILD_TESTING)
         tests/dataplane_foundation_tests.cpp
         sorx_runtime)
     sorx_add_test(
-        sorx_dataplane_equivalence_tests
-        tests/dataplane_equivalence_tests.cpp
+        sorx_route_corpus_tests
+        tests/route_corpus_tests.cpp
         sorx_runtime)
+    target_compile_definitions(sorx_route_corpus_tests PRIVATE
+        SORX_ROUTE_CORPUS="${CMAKE_CURRENT_SOURCE_DIR}/tests/data/route_decisions.txt")
     sorx_add_test(
         sorx_marketdata_foundation_tests
         tests/marketdata_foundation_tests.cpp

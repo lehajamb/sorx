@@ -8,6 +8,8 @@
 #include <memory>
 #include <span>
 
+namespace sorx::dataplane { class RouteKernel; }
+
 namespace sorx::risk {
 
 using ClientId = std::uint64_t;
@@ -432,6 +434,9 @@ public:
     [[nodiscard]] RiskKernelMetadata metadata() const noexcept;
 
 private:
+    friend class sorx::dataplane::RouteKernel;
+    void begin_trusted_restore() noexcept;
+
     [[nodiscard]] RiskCommitStatus commit_impl(
         const RiskDelta& delta) noexcept;
 

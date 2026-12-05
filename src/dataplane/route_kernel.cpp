@@ -1,12 +1,17 @@
 #include "sorx/dataplane/route_kernel.hpp"
+#include "sorx/support/endian_io.hpp"
+#include <bit>
+#include <cstring>
 
 #include <algorithm>
 #include <array>
 #include <limits>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 namespace sorx::dataplane {
 namespace {
@@ -68,11 +73,13 @@ struct WireIdentityKey final {
     return WireIdentityKey{hash == 0U ? 1U : hash};
 }
 
-template <typename Id, std::size_t Capacity>
+template <typename Id, std::size_t DefaultCapacity>
 class FixedIndexMap final {
-    static_assert((Capacity & (Capacity - 1U)) == 0U);
-
 public:
+    explicit FixedIndexMap(std::size_t requested = DefaultCapacity)
+        : Capacity(std::bit_ceil(std::max(std::size_t{2}, requested))), entries_(Capacity) {}
+    void clear() noexcept { std::fill(entries_.begin(), entries_.end(), Entry{}); }
+
     [[nodiscard]] bool insert(const Id id, const std::size_t index) noexcept {
         std::size_t slot = static_cast<std::size_t>(mix_id(id.value())) &
                            (Capacity - 1U);
@@ -159,7 +166,8 @@ private:
         EntryState state{EntryState::Empty};
     };
 
-    std::array<Entry, Capacity> entries_{};
+    std::size_t Capacity;
+    std::vector<Entry> entries_;
 };
 
 struct NumericCandidate final {
@@ -172,6 +180,14 @@ struct NumericCandidate final {
     std::uint32_t passive_priority{};
     std::uint64_t configured_latency_ns{};
     AdminState admin_state{AdminState::Up};
+
+    static NumericCandidate from(const CandidateHandle& candidate) noexcept {
+        return {candidate.venue, candidate.price_conversion, candidate.quantity_conversion,
+                candidate.capabilities, candidate.allocation_cap, candidate.aggressive_priority,
+                candidate.passive_priority, candidate.configured_latency_ns, candidate.admin_state};
+    }
+
+    bool operator==(const NumericCandidate&) const = default;
 };
 
 struct FixedCandidateSet final {
@@ -182,6 +198,7 @@ struct FixedCandidateSet final {
 
 struct InstrumentSlot final {
     InstrumentRiskLimit limit{};
+    RoutingAlgorithm algorithm{RoutingAlgorithm::Unassigned};
     Quantity outstanding{};
     std::uint64_t open_parents{};
     std::uint64_t open_children{};
@@ -330,7 +347,7 @@ void exclude_once(
         const PlannedChild& right = rhs.planned_children[index];
         if (left.child_order_id != right.child_order_id ||
             left.dispatch_attempt_id != right.dispatch_attempt_id ||
-            left.wire_identity != right.wire_identity ||
+            left.wire_identity != right.wire_identity || left.cancel_wire != right.cancel_wire ||
             left.venue_session_id != right.venue_session_id ||
             left.venue_session_epoch != right.venue_session_epoch ||
             left.ownership_generation != right.ownership_generation) {
@@ -343,17 +360,9 @@ void exclude_once(
 }  // namespace
 
 struct RouteKernel::Impl final {
-    struct Reservation final {
-        ChildOrderId child{};
-        std::uint64_t dispatch_attempt_id{};
-        std::uint64_t last_dispatch_attempt_id{};
-        VenueId venue{};
-        std::uint64_t venue_session_id{};
-        std::uint64_t venue_session_epoch{};
+    struct Reservation final : LiveChild {
         std::uint64_t ownership_generation{};
-        InlineWireIdentity wire_identity{};
         WireIdentityKey wire_identity_key{};
-        Quantity quantity{};
         std::uint16_t venue_index{};
         std::uint64_t tx_credit_generation{};
         std::uint64_t throttle_generation{};
@@ -368,6 +377,7 @@ struct RouteKernel::Impl final {
         std::uint64_t pending_client_sequence{};
         std::uint64_t pending_client_session_epoch{};
         std::uint64_t pending_cancel_attempt_id{};
+        std::size_t pending_reports{};
     };
 
     enum class ParentSlotState : std::uint8_t {
@@ -379,21 +389,42 @@ struct RouteKernel::Impl final {
     struct ParentReservation final {
         ParentSlotState state{ParentSlotState::Empty};
         ParentOrderId parent{};
+        LiveParent live{};
         std::uint16_t instrument_index{};
         std::uint16_t child_count{};
         std::uint16_t released_count{};
         std::array<Reservation, kMaximumCandidatesPerInstrument> children{};
     };
 
-    std::array<InstrumentSlot, kMaximumDataplaneInstruments> instruments{};
-    std::array<VenueSlot, kMaximumDataplaneVenues> venues{};
-    std::array<FixedCandidateSet, kMaximumDataplaneInstruments> candidate_sets{};
+    struct Execution final {
+        VenueId venue{};
+        std::uint64_t epoch{};
+        std::array<char, 128> id{};
+        std::uint8_t id_size{};
+        ChildOrderId child{};
+        adapters::ExecutionKind kind{};
+        NormalizedOrderStatus status{};
+        Quantity cumulative{};
+        Quantity last{};
+        Price price{};
+        bool pending{};
+    };
+
+    std::vector<InstrumentSlot> instruments;
+    std::vector<VenueSlot> venues;
+    std::vector<FixedCandidateSet> candidate_sets;
     FixedIndexMap<InstrumentId, kInstrumentMapCapacity> instrument_index{};
     FixedIndexMap<VenueId, kVenueMapCapacity> venue_index{};
     FixedIndexMap<InstrumentId, kInstrumentMapCapacity> candidate_set_index{};
     FixedIndexMap<ChildOrderId, kChildMapCapacity> child_index{};
     FixedIndexMap<WireIdentityKey, kChildMapCapacity> wire_identity_index{};
-    std::array<ParentReservation, kMaximumActiveParents> parents{};
+    FixedIndexMap<WireIdentityKey, kChildMapCapacity> identities{};
+    std::vector<ParentReservation> parents;
+    std::vector<Execution> executions;
+    risk::RiskKernel* account_limits{};
+    std::vector<LiveChild> archived;
+    std::vector<LiveParent> completed;
+    FixedIndexMap<ParentOrderId, kMaximumActiveParents> completed_index;
     std::array<WireIdentityPlannerBinding, kMaximumDataplaneVenues>
         wire_identity_planners{};
     std::size_t instrument_count{};
@@ -406,8 +437,8 @@ struct RouteKernel::Impl final {
     std::uint64_t state_generation{1U};
     std::uint64_t next_child_order_id{1U};
     std::uint64_t next_dispatch_attempt_id{1U};
+    std::uint64_t last_started_attempt{};
     std::size_t unreconciled_children{};
-    AdaptivePolicyMode adaptive_policy_mode{AdaptivePolicyMode::Required};
     WireIdentityMode wire_identity_mode{WireIdentityMode::RequireRegistered};
     std::size_t wire_identity_planner_count{};
     bool kill_switch{};
@@ -417,31 +448,38 @@ struct RouteKernel::Impl final {
     Impl(
         const CoreConfiguration& configuration,
         const CandidateTable& candidate_table,
-        const AdaptivePolicyMode configured_adaptive_policy_mode,
         const WireIdentityMode configured_wire_identity_mode,
         const std::span<const WireIdentityPlannerBinding>
-            configured_wire_identity_planners)
-        : maximum_aggressive_venues(configuration.maximum_aggressive_venues),
+            configured_wire_identity_planners,
+        const KernelCapacities capacities)
+        : instruments(configuration.risk.instruments.size()),
+          venues(configuration.risk.venues.size()),
+          candidate_sets(candidate_table.entries().size()),
+          child_index(bound_parents(capacities.parents) * kMaximumCandidatesPerInstrument * 2),
+          wire_identity_index(bound_parents(capacities.parents) * kMaximumCandidatesPerInstrument * 2),
+          identities(identity_capacity(capacities)),
+          parents(bound_parents(capacities.parents)), executions(capacities.executions),
+          completed_index(completed_map_capacity(capacities.completed_parents)),
+          maximum_aggressive_venues(configuration.maximum_aggressive_venues),
           candidate_generation(candidate_table.generation()),
           configured_risk_generation(configuration.risk.generation),
-          adaptive_policy_mode(configured_adaptive_policy_mode),
           wire_identity_mode(configured_wire_identity_mode) {
-        if (maximum_aggressive_venues == 0U ||
+        if (capacities.executions == 0 || maximum_aggressive_venues == 0U ||
             maximum_aggressive_venues > kMaximumCandidatesPerInstrument ||
             candidate_generation == 0U || configured_risk_generation == 0U ||
             configuration.risk.instruments.empty() ||
             configuration.risk.venues.empty() ||
-            configuration.risk.instruments.size() > instruments.size() ||
-            configuration.risk.venues.size() > venues.size() ||
-            candidate_table.entries().size() > candidate_sets.size() ||
-             (adaptive_policy_mode != AdaptivePolicyMode::Optional &&
-              adaptive_policy_mode != AdaptivePolicyMode::Required) ||
+            instruments.size() > kMaximumDataplaneInstruments ||
+            venues.size() > kMaximumDataplaneVenues ||
+            candidate_sets.size() > kMaximumDataplaneInstruments ||
              (wire_identity_mode != WireIdentityMode::ReferenceGeneric &&
               wire_identity_mode != WireIdentityMode::RequireRegistered) ||
              configured_wire_identity_planners.size() >
                  wire_identity_planners.size()) {
             throw std::invalid_argument("dataplane configuration exceeds bounds");
         }
+        archived.reserve(capacities.archived_children);
+        completed.reserve(capacities.completed_parents);
 
         for (const InstrumentRiskLimit& limit : configuration.risk.instruments) {
             if (!limit.instrument || !limit.maximum_parent_quantity ||
@@ -457,6 +495,16 @@ struct RouteKernel::Impl final {
                 throw std::invalid_argument("invalid or duplicate instrument risk limit");
             }
             instruments[instrument_count++].limit = limit;
+        }
+
+        for (const InstrumentAlgorithm& binding : configuration.algorithms) {
+            auto* slot = find_instrument(binding.instrument);
+            if (slot == nullptr || slot->algorithm != RoutingAlgorithm::Unassigned ||
+                (binding.algorithm != RoutingAlgorithm::PricePriority &&
+                 binding.algorithm != RoutingAlgorithm::Adaptive)) {
+                throw std::invalid_argument("invalid or duplicate instrument algorithm");
+            }
+            slot->algorithm = binding.algorithm;
         }
 
         for (const VenueRiskLimit& limit : configuration.risk.venues) {
@@ -493,17 +541,7 @@ struct RouteKernel::Impl final {
                         throw std::invalid_argument("duplicate candidate venue");
                     }
                 }
-                target_set.candidates[index] = NumericCandidate{
-                    source.venue,
-                    source.price_conversion,
-                    source.quantity_conversion,
-                    source.capabilities,
-                    source.allocation_cap,
-                    source.aggressive_priority,
-                    source.passive_priority,
-                    source.configured_latency_ns,
-                    source.admin_state,
-                };
+                target_set.candidates[index] = NumericCandidate::from(source);
             }
         }
 
@@ -592,10 +630,228 @@ struct RouteKernel::Impl final {
         return nullptr;
     }
 
+    static std::size_t bound_parents(std::size_t requested) {
+        if (!requested || requested > kMaximumActiveParents)
+            throw std::invalid_argument("invalid route kernel parent capacity");
+        return requested;
+    }
+
+    static std::size_t identity_capacity(KernelCapacities limits) {
+        const auto live = bound_parents(limits.parents) * kMaximumCandidatesPerInstrument;
+        if (limits.archived_children >= std::numeric_limits<std::size_t>::max() / 8 - live)
+            throw std::invalid_argument("wire identity retention capacity too large");
+        return 4U * (live + limits.archived_children);
+    }
+
+    void reset_identities() noexcept { identities.clear(); }
+
+    static WireIdentityKey key(const LiveChild& c, const InlineWireIdentity& id) noexcept {
+        return make_wire_identity_key(c.venue, c.venue_session_id, c.venue_session_epoch, id);
+    }
+
+    bool remember_identities(const LiveChild& c) noexcept {
+        if (!identities.insert(key(c, c.wire_identity), 0)) return false;
+        if (!c.cancel_wire.size || identities.insert(key(c, c.cancel_wire), 0)) return true;
+        static_cast<void>(identities.erase(key(c, c.wire_identity)));
+        return false;
+    }
+
+    // Finalize wire history only once every active index is installed, and
+    // before modifying counters. Preserve both sets of indexes on failed admission.
+    bool finish_child_indexes(const ParentReservation& row) noexcept {
+        for (std::size_t i = 0; i < row.child_count; ++i) {
+            if (remember_identities(row.children[i])) continue;
+            for (std::size_t n = 0; n < i; ++n) {
+                const auto& prior = row.children[n];
+                static_cast<void>(identities.erase(key(prior, prior.wire_identity)));
+                if (prior.cancel_wire.size) static_cast<void>(identities.erase(key(prior, prior.cancel_wire)));
+            }
+            for (std::size_t n = 0; n < row.child_count; ++n) {
+                static_cast<void>(child_index.erase(row.children[n].child));
+                static_cast<void>(wire_identity_index.erase(row.children[n].wire_identity_key));
+            }
+            return false;
+        }
+        return true;
+    }
+
+    static std::size_t completed_map_capacity(std::size_t count) {
+        if (count > std::numeric_limits<std::size_t>::max() / 4)
+            throw std::invalid_argument("completed parent capacity exceeds addressable index");
+        return std::max(std::size_t{2}, count * 2);
+    }
+
+    bool can_archive(const ParentReservation& row) const noexcept {
+        return row.released_count == row.child_count &&
+               (row.live.state == ParentState::Canceled || row.live.state == ParentState::Filled ||
+                row.live.state == ParentState::Rejected) &&
+               completed.size() < completed.capacity() && row.child_count <= archived.capacity() - archived.size();
+    }
+
+    void archive_for_reuse(const ParentReservation& row) noexcept {
+        if (row.state != ParentSlotState::Occupied) return;
+        // insertion_slot reserved the complete historical image before commit.
+        completed.push_back(row.live);
+        (void)completed_index.insert(row.parent, completed.size() - 1);
+        for (std::size_t i = 0; i < row.child_count; ++i) archived.push_back(row.children[i]);
+    }
+
+    [[nodiscard]] bool replacing(const ParentOrder& order) const noexcept {
+        const auto i = parent_slot(order.id);
+        if (i == kInvalidIndex) return false;
+        const auto& row = parents[i];
+        return row.released_count == row.child_count && row.live.state == ParentState::Routing &&
+               row.live.pending_replace && row.live.current == order;
+    }
+
+    Reservation* active_child(ChildOrderId id) noexcept {
+        const auto location = child_index.find(id);
+        if (!location) return nullptr;
+        auto& row = parents[*location / kMaximumCandidatesPerInstrument];
+        auto& reservation = row.children[*location % kMaximumCandidatesPerInstrument];
+        return reservation.child == id && !reservation.released ? &reservation : nullptr;
+    }
+
+    Reservation* from_wire(VenueId venue, std::uint64_t epoch, std::string_view wire) noexcept {
+        if (wire.empty() || wire.size() > kInlineWireIdentityBytes) return nullptr;
+        InlineWireIdentity identity;
+        identity.size = static_cast<std::uint8_t>(wire.size());
+        std::memcpy(identity.bytes.data(), wire.data(), wire.size());
+        const auto* binding = find_wire_identity_planner(venue);
+        const auto key = make_wire_identity_key(venue, binding ? binding->venue_session_id : 1,
+                                                epoch, identity);
+        if (const auto i = wire_identity_index.find(key)) {
+            auto& r = parents[*i / kMaximumCandidatesPerInstrument].children[*i % kMaximumCandidatesPerInstrument];
+            if (r.venue == venue && r.venue_session_epoch == epoch && r.wire_identity == identity && !r.released)
+                return &r;
+        }
+        // A cancel reject can name the cancel ClOrdID. Reconnects may also
+        // deliver a report for an earlier session binding.
+        for (auto& row : parents) {
+            if (row.state != ParentSlotState::Occupied) continue;
+            for (std::size_t i = 0; i < row.child_count; ++i) {
+                auto& r = row.children[i];
+                if (!r.released && r.venue == venue && r.venue_session_epoch == epoch &&
+                    (r.wire_identity == identity || r.cancel_wire == identity)) return &r;
+            }
+        }
+        return nullptr;
+    }
+
+    std::size_t execution_slot(VenueId venue, std::uint64_t epoch, std::string_view id) const noexcept {
+        auto hash = mix_id(static_cast<std::uint64_t>(venue.value()) ^ mix_id(epoch));
+        for (const unsigned char ch : id) hash = (hash ^ ch) * 1099511628211ULL;
+        auto pos = static_cast<std::size_t>(hash % executions.size());
+        for (std::size_t i = 0; i < executions.size(); ++i) {
+            const auto& e = executions[pos];
+            if (!e.venue || (e.venue == venue && e.epoch == epoch &&
+                std::string_view(e.id.data(), e.id_size) == id)) return pos;
+            pos = (pos + 1) % executions.size();
+        }
+        return kInvalidIndex;
+    }
+
+    bool release_account_quantity(ParentOrderId parent, Quantity amount, bool fill, LiveResult& result) noexcept {
+        if (!account_limits || !amount) return true;
+        const auto status = fill ? account_limits->fill(parent, amount) : account_limits->release(parent, amount);
+        if (status == risk::RiskAccountingStatus::Applied) return true;
+        recovery_only = true;
+        routing_enabled = false;
+        result.status = LiveStatus::Rejected;
+        result.error = CommandError::InvalidCommand;
+        return false;
+    }
+
+    void book_fill(ParentReservation& p, Reservation& r, Quantity delta, LiveResult& result) noexcept {
+        if (!release_account_quantity(p.parent, delta, true, result)) return;
+        r.filled.units += delta.units;
+        p.live.filled.units += delta.units;
+        r.quantity.units -= delta.units;
+        instruments[p.instrument_index].outstanding.units -= delta.units;
+        venues[r.venue_index].outstanding.units -= delta.units;
+        result.fill_delta.units += delta.units;
+        result.risk_released.units += delta.units;
+    }
+
+    static void refresh_recovered_parent(ParentReservation& p) noexcept {
+        if (p.released_count == p.child_count) {
+            p.live.remainder = Quantity{p.live.requested_total.units - p.live.filled.units};
+            p.live.state = p.live.remainder ? ParentState::Canceled : ParentState::Filled;
+            return;
+        }
+        p.live.state = ParentState::Active;
+        for (std::size_t i = 0; i < p.child_count; ++i) {
+            const auto& child = p.children[i];
+            if (child.released) continue;
+            if (!child.reconciled) {
+                p.live.state = ParentState::Suspended;
+                return;
+            }
+            if (child.cancel_pending) p.live.state = ParentState::CancelPending;
+        }
+    }
+
+    void terminal(ParentReservation& p, Reservation& r, ChildState state, LiveResult& result) noexcept {
+        if (!release_account_quantity(p.parent, r.quantity, false, result)) return;
+        auto& inst = instruments[p.instrument_index];
+        inst.outstanding.units -= r.quantity.units;
+        venues[r.venue_index].outstanding.units -= r.quantity.units;
+        result.risk_released.units += r.quantity.units;
+        r.quantity = Quantity{};
+        --inst.open_children;
+        r.released = true;
+        r.state = state;
+        r.dispatch_pending = false;
+        r.cancel_pending = false;
+        (void)child_index.erase(r.child);
+        (void)wire_identity_index.erase(r.wire_identity_key);
+        ++p.released_count;
+        if (r.recovered && !r.reconciled) { --unreconciled_children; r.reconciled = true; }
+        if (p.released_count != p.child_count) return;
+        --inst.open_parents;
+        --active_parents;
+        if (p.live.pending_replace) {
+            const auto target = *p.live.pending_replace;
+            if (target.new_total_quantity > p.live.filled) {
+                ++p.live.revision;
+                p.live.requested_total = target.new_total_quantity;
+                p.live.current.quantity = Quantity{target.new_total_quantity.units - p.live.filled.units};
+                p.live.current.limit_price = target.new_limit_price;
+                p.live.remainder = p.live.current.quantity;
+                p.live.state = ParentState::Routing;
+                result.replacement = p.live.current;
+                return;
+            }
+            p.live.requested_total = p.live.filled;
+            p.live.pending_replace.reset();
+        }
+        p.live.remainder = Quantity{p.live.requested_total.units - p.live.filled.units};
+        p.live.state = p.live.remainder ? ParentState::Canceled : ParentState::Filled;
+    }
+
+    LiveResult request_cancels(ParentReservation& p) noexcept {
+        LiveResult result;
+        result.status = LiveStatus::Applied;
+        result.parent = p.parent;
+        for (std::size_t i = 0; i < p.child_count; ++i) {
+            auto& r = p.children[i];
+            if (r.released || r.cancel_pending) continue;
+            if (r.state == ChildState::Prepared) {
+                terminal(p, r, ChildState::Canceled, result);
+                if (result.status == LiveStatus::Rejected) return result;
+            } else {
+                r.cancel_pending = true;
+                r.state = ChildState::CancelPending;
+                if (!r.dispatch_pending) result.cancel_children[result.cancel_count++] = r.child;
+            }
+        }
+        ++state_generation;
+        return result;
+    }
+
     [[nodiscard]] std::size_t parent_slot(
         const ParentOrderId parent) const noexcept {
-        std::size_t slot = static_cast<std::size_t>(mix_id(parent.value())) &
-                           (parents.size() - 1U);
+        std::size_t slot = static_cast<std::size_t>(mix_id(parent.value())) % parents.size();
         for (std::size_t probe = 0U; probe < parents.size(); ++probe) {
             const ParentReservation& record = parents[slot];
             if (record.state == ParentSlotState::Empty) {
@@ -605,7 +861,7 @@ struct RouteKernel::Impl final {
                 record.parent == parent) {
                 return slot;
             }
-            slot = (slot + 1U) & (parents.size() - 1U);
+            slot = (slot + 1U) % parents.size();
         }
         return kInvalidIndex;
     }
@@ -615,8 +871,8 @@ struct RouteKernel::Impl final {
         bool& duplicate) const noexcept {
         duplicate = false;
         std::size_t first_tombstone = kInvalidIndex;
-        std::size_t slot = static_cast<std::size_t>(mix_id(parent.value())) &
-                           (parents.size() - 1U);
+        std::size_t reusable = kInvalidIndex;
+        std::size_t slot = static_cast<std::size_t>(mix_id(parent.value())) % parents.size();
         for (std::size_t probe = 0U; probe < parents.size(); ++probe) {
             const ParentReservation& record = parents[slot];
             if (record.state == ParentSlotState::Occupied &&
@@ -628,12 +884,14 @@ struct RouteKernel::Impl final {
                 first_tombstone == kInvalidIndex) {
                 first_tombstone = slot;
             }
+            if (record.state == ParentSlotState::Occupied && reusable == kInvalidIndex && can_archive(record))
+                reusable = slot;
             if (record.state == ParentSlotState::Empty) {
                 return first_tombstone == kInvalidIndex ? slot : first_tombstone;
             }
-            slot = (slot + 1U) & (parents.size() - 1U);
+            slot = (slot + 1U) % parents.size();
         }
-        return first_tombstone;
+        return first_tombstone != kInvalidIndex ? first_tombstone : reusable;
     }
 };
 
@@ -687,11 +945,12 @@ template <typename ImplType>
         applied_count += view->adaptive_policy.applied ? 1U : 0U;
     }
     if (applied_count == 0U) {
-        return impl.adaptive_policy_mode == AdaptivePolicyMode::Required
-            ? AdaptiveOverlaySetStatus::Invalid
-            : AdaptiveOverlaySetStatus::Legacy;
+        return impl.find_instrument(parent.instrument)->algorithm == RoutingAlgorithm::PricePriority
+            ? AdaptiveOverlaySetStatus::Legacy
+            : AdaptiveOverlaySetStatus::Invalid;
     }
-    if (present_count != candidates.count || applied_count != candidates.count) {
+    if (impl.find_instrument(parent.instrument)->algorithm != RoutingAlgorithm::Adaptive ||
+        present_count != candidates.count || applied_count != candidates.count) {
         return AdaptiveOverlaySetStatus::Invalid;
     }
 
@@ -1442,7 +1701,8 @@ template <typename ImplType>
     if (impl.kill_switch) {
         return CommandError::KillSwitchActive;
     }
-    if (impl.parent_slot(parent.id) != kInvalidIndex) {
+    if (impl.completed_index.find(parent.id) ||
+        (impl.parent_slot(parent.id) != kInvalidIndex && !impl.replacing(parent))) {
         return CommandError::ConflictingParentId;
     }
     const InstrumentSlot* instrument = impl.find_instrument(parent.instrument);
@@ -1587,34 +1847,44 @@ template <typename ImplType>
                 attempt,
                 binding->venue_session_id,
                 binding->venue_session_epoch,
+                plan.parent.id,
+                impl.replacing(plan.parent) ? impl.parents[impl.parent_slot(plan.parent.id)].live.revision : 1,
+                binding->context,
             };
             const WireIdentityPlanStatus planned_status =
                 binding->planner(request, planned.wire_identity);
             if (planned_status != WireIdentityPlanStatus::Planned) {
                 return planned_status;
             }
+            if (binding->cancel_planner) {
+                const auto status = binding->cancel_planner(request, planned.cancel_wire);
+                if (status != WireIdentityPlanStatus::Planned) return status;
+                if (!planned.cancel_wire.size || planned.cancel_wire.size > planned.cancel_wire.bytes.size())
+                    return WireIdentityPlanStatus::InvalidOutput;
+            }
         }
         if (planned.wire_identity.size == 0U ||
             planned.wire_identity.size > planned.wire_identity.bytes.size()) {
             return WireIdentityPlanStatus::InvalidOutput;
         }
-        const WireIdentityKey identity_key = make_wire_identity_key(
-            allocation.venue,
-            planned.venue_session_id,
-            planned.venue_session_epoch,
-            planned.wire_identity);
-        if (impl.wire_identity_index.find(identity_key)) {
+        const auto key = [&](const InlineWireIdentity& id) {
+            return make_wire_identity_key(allocation.venue, planned.venue_session_id, planned.venue_session_epoch, id);
+        };
+        const auto new_key = key(planned.wire_identity);
+        const auto cancel_key = planned.cancel_wire.size ? key(planned.cancel_wire) : WireIdentityKey{};
+        if (impl.identities.find(new_key) || (cancel_key && (new_key == cancel_key || impl.identities.find(cancel_key))))
             return WireIdentityPlanStatus::InvalidOutput;
-        }
-        for (std::size_t prior{}; prior < index; ++prior) {
-            const PlannedChild& prior_child = plan.planned_children[prior];
-            if (make_wire_identity_key(
-                    plan.allocations[prior].venue,
-                    prior_child.venue_session_id,
-                    prior_child.venue_session_epoch,
-                    prior_child.wire_identity) == identity_key) {
+        // A plan contains at most one child per venue. Compare any same-session
+        // peers as well, so future split-child algorithms retain the identity contract.
+        for (std::size_t prior = 0; prior < index; ++prior) {
+            const auto& peer = plan.planned_children[prior];
+            if (plan.allocations[prior].venue != allocation.venue || peer.venue_session_id != planned.venue_session_id ||
+                peer.venue_session_epoch != planned.venue_session_epoch) continue;
+            const auto peer_new = key(peer.wire_identity);
+            const auto peer_cancel = peer.cancel_wire.size ? key(peer.cancel_wire) : WireIdentityKey{};
+            if (new_key == peer_new || new_key == peer_cancel ||
+                (cancel_key && (cancel_key == peer_new || cancel_key == peer_cancel)))
                 return WireIdentityPlanStatus::InvalidOutput;
-            }
         }
     }
     return WireIdentityPlanStatus::Planned;
@@ -1625,15 +1895,13 @@ template <typename ImplType>
 RouteKernel::RouteKernel(
     const CoreConfiguration& configuration,
     const CandidateTable& candidates,
-    const AdaptivePolicyMode adaptive_policy_mode,
     const WireIdentityMode wire_identity_mode,
     const std::span<const WireIdentityPlannerBinding> wire_identity_planners)
     : impl_(std::make_unique<Impl>(
           configuration,
           candidates,
-          adaptive_policy_mode,
           wire_identity_mode,
-          wire_identity_planners)) {}
+          wire_identity_planners, configuration.capacities)) {}
 
 RouteKernel::~RouteKernel() = default;
 RouteKernel::RouteKernel(RouteKernel&&) noexcept = default;
@@ -1672,7 +1940,16 @@ PlanResult RouteKernel::plan(
         result.status = PlanStatus::HardRejected;
         return result;
     }
-    if (impl_->active_parents >= impl_->parents.size()) {
+    if (impl_->find_instrument(parent.instrument)->algorithm == RoutingAlgorithm::Unassigned) {
+        result.status = PlanStatus::HardRejected;
+        result.hard_error = CommandError::AlgorithmUnassigned;
+        result.plan.reject_reason = RouteRejectReason::AlgorithmUnassigned;
+        result.plan.remainder_reason = RemainderReason::NoEligibleCandidate;
+        return result;
+    }
+    bool duplicate = false;
+    if (impl_->insertion_slot(parent.id, duplicate) == kInvalidIndex ||
+        impl_->active_parents >= impl_->parents.size()) {
         result.status = PlanStatus::CapacityExceeded;
         result.hard_error = CommandError::IngressSaturated;
         return result;
@@ -1788,6 +2065,14 @@ CommitResult RouteKernel::commit(
         result.status = CommitStatus::StalePlan;
         return result;
     }
+    if (impl_->account_limits && proposed.allocated) {
+        const auto reserved = impl_->account_limits->active_parent(proposed.parent.id);
+        if (!reserved.found || reserved.instrument != proposed.parent.instrument ||
+            reserved.limit_price != proposed.parent.limit_price || reserved.remaining_quantity != proposed.allocated) {
+            result.status = CommitStatus::RiskViolation;
+            return result;
+        }
+    }
     if (proposed.candidate_table_generation != impl_->candidate_generation) {
         result.status = CommitStatus::CandidateGenerationMismatch;
         return result;
@@ -1800,7 +2085,8 @@ CommitResult RouteKernel::commit(
         result.status = CommitStatus::StalePlan;
         return result;
     }
-    if (impl_->parent_slot(proposed.parent.id) != kInvalidIndex) {
+    const bool replacing = impl_->replacing(proposed.parent);
+    if (impl_->parent_slot(proposed.parent.id) != kInvalidIndex && !replacing) {
         result.status = CommitStatus::DuplicateParent;
         return result;
     }
@@ -1905,11 +2191,13 @@ CommitResult RouteKernel::commit(
     bool duplicate{};
     const std::size_t parent_slot =
         impl_->insertion_slot(proposed.parent.id, duplicate);
-    if (duplicate) {
+    if (duplicate && !replacing) {
         result.status = CommitStatus::DuplicateParent;
         return result;
     }
     if (parent_slot == kInvalidIndex ||
+        (replacing && impl_->parents[parent_slot].child_count >
+            impl_->archived.capacity() - impl_->archived.size()) ||
         impl_->active_parents >= impl_->parents.size()) {
         result.status = CommitStatus::ReservationCapacityExceeded;
         return result;
@@ -1925,6 +2213,15 @@ CommitResult RouteKernel::commit(
     Impl::ParentReservation record;
     record.state = Impl::ParentSlotState::Occupied;
     record.parent = proposed.parent.id;
+    if (replacing) record.live = impl_->parents[parent_slot].live;
+    else {
+        record.live.original = proposed.parent;
+        record.live.requested_total = proposed.parent.quantity;
+    }
+    record.live.current = proposed.parent;
+    record.live.state = ParentState::Active;
+    record.live.remainder = proposed.remainder;
+    record.live.pending_replace.reset();
     record.instrument_index = static_cast<std::uint16_t>(*instrument_index);
     record.child_count = proposed.allocation_count;
     for (std::size_t index = 0U; index < proposed.allocation_count; ++index) {
@@ -1936,6 +2233,19 @@ CommitResult RouteKernel::commit(
             return result;
         }
         Impl::Reservation& child = record.children[index];
+        child.parent = record.parent;
+        child.parent_revision = record.live.revision;
+        child.ordered = allocation.quantity;
+        child.venue_ordered = allocation.venue_quantity;
+        child.limit_price = allocation.limit_price;
+        child.venue_limit_price = allocation.venue_limit_price;
+        const auto& set = impl_->candidate_sets[*impl_->candidate_set_index.find(proposed.parent.instrument)];
+        for (std::size_t j = 0; j < set.count; ++j) {
+            if (set.candidates[j].venue != allocation.venue) continue;
+            child.price_conversion = set.candidates[j].price_conversion;
+            child.quantity_conversion = set.candidates[j].quantity_conversion;
+            break;
+        }
         child.child = proposed.planned_children[index].child_order_id;
         child.dispatch_attempt_id =
             proposed.planned_children[index].dispatch_attempt_id;
@@ -1948,6 +2258,7 @@ CommitResult RouteKernel::commit(
         child.ownership_generation =
             proposed.planned_children[index].ownership_generation;
         child.wire_identity = proposed.planned_children[index].wire_identity;
+        child.cancel_wire = proposed.planned_children[index].cancel_wire;
         child.wire_identity_key = make_wire_identity_key(
             allocation.venue,
             child.venue_session_id,
@@ -1995,6 +2306,10 @@ CommitResult RouteKernel::commit(
         ++inserted_children;
     }
 
+    if (!impl_->finish_child_indexes(record)) {
+        result.status = CommitStatus::ReservationCapacityExceeded;
+        return result;
+    }
     InstrumentSlot& instrument = impl_->instruments[*instrument_index];
     Quantity next_instrument = instrument.outstanding;
     for (std::size_t index = 0U; index < proposed.allocation_count; ++index) {
@@ -2041,6 +2356,11 @@ CommitResult RouteKernel::commit(
         venue.reserved_throttle_credits +=
             proposed.planned_children[index].throttle_credit_delta;
     }
+    if (replacing) {
+        const auto& old = impl_->parents[parent_slot];
+        for (std::size_t i = 0; i < old.child_count; ++i)
+            impl_->archived.push_back(old.children[i]);
+    } else impl_->archive_for_reuse(impl_->parents[parent_slot]);
     impl_->parents[parent_slot] = record;
     ++impl_->active_parents;
     impl_->next_child_order_id += proposed.allocation_count;
@@ -2065,6 +2385,7 @@ ReleaseStatus RouteKernel::release_child(
         return ReleaseStatus::ParentNotFound;
     }
     Impl::ParentReservation& record = impl_->parents[slot];
+    if (record.released_count == record.child_count) return ReleaseStatus::ParentNotFound;
     std::size_t child_index = kInvalidIndex;
     for (std::size_t index = 0U; index < record.child_count; ++index) {
         if (record.children[index].venue == venue &&
@@ -2100,26 +2421,10 @@ ReleaseStatus RouteKernel::release_child(
          instrument.open_parents == 0U)) {
         return ReleaseStatus::InvariantViolation;
     }
-    instrument.outstanding = *checked_subtract(
-        instrument.outstanding,
-        reservation.quantity);
-    venue_slot.outstanding = *checked_subtract(
-        venue_slot.outstanding,
-        reservation.quantity);
-    --instrument.open_children;
-    if (!impl_->child_index.erase(reservation.child)) {
-        return ReleaseStatus::InvariantViolation;
-    }
-    if (!impl_->wire_identity_index.erase(reservation.wire_identity_key)) {
-        return ReleaseStatus::InvariantViolation;
-    }
-    record.children[child_index].released = true;
-    ++record.released_count;
-    if (record.released_count == record.child_count) {
-        --instrument.open_parents;
-        --impl_->active_parents;
-        record.state = Impl::ParentSlotState::Tombstone;
-    }
+    LiveResult released;
+    released.status = LiveStatus::Applied;
+    impl_->terminal(record, reservation, ChildState::Canceled, released);
+    if (released.status == LiveStatus::Rejected) return ReleaseStatus::InvariantViolation;
     ++impl_->state_generation;
     return ReleaseStatus::Released;
 }
@@ -2238,6 +2543,483 @@ ActiveChildTransitionStatus RouteKernel::mark_cancel_pending(
     return ActiveChildTransitionStatus::Marked;
 }
 
+RequestStatus RouteKernel::request_status(const ParentOrder& order) const noexcept {
+    const auto existing = parent(order.id);
+    if (!existing) return RequestStatus::New;
+    return existing->original == order ? RequestStatus::Replay : RequestStatus::Conflict;
+}
+
+std::optional<LiveParent> RouteKernel::parent(ParentOrderId id) const noexcept {
+    const auto slot = impl_->parent_slot(id);
+    if (slot != kInvalidIndex) return impl_->parents[slot].live;
+    if (const auto i = impl_->completed_index.find(id)) return impl_->completed[*i];
+    return {};
+}
+
+std::optional<LiveChild> RouteKernel::child(ChildOrderId id) const noexcept {
+    if (const auto* active = impl_->active_child(id)) return *active;
+    for (const auto& p : impl_->parents) {
+        if (p.state != Impl::ParentSlotState::Occupied) continue;
+        for (std::size_t i = 0; i < p.child_count; ++i)
+            if (p.children[i].child == id) return p.children[i];
+    }
+    for (const auto& archived : impl_->archived)
+        if (archived.child == id) return archived;
+    return {};
+}
+
+bool RouteKernel::bind_session(VenueId venue, std::uint64_t session_id, std::uint64_t epoch) noexcept {
+    if (!venue || !session_id || !epoch) return false;
+    for (std::size_t i = 0; i < impl_->wire_identity_planner_count; ++i) {
+        auto& binding = impl_->wire_identity_planners[i];
+        if (binding.venue != venue) continue;
+        if (binding.venue_session_id == session_id && binding.venue_session_epoch == epoch) return true;
+        binding.venue_session_id = session_id;
+        binding.venue_session_epoch = epoch;
+        ++impl_->state_generation;
+        return true;
+    }
+    return false;
+}
+
+LiveResult RouteKernel::reject_parent(const ParentOrder& request, RemainderReason) noexcept {
+    LiveResult r;
+    r.parent = request.id;
+    bool duplicate = false;
+    const auto i = impl_->insertion_slot(request.id, duplicate);
+    if (duplicate || impl_->completed_index.find(request.id)) {
+        if (request_status(request) == RequestStatus::Replay) r.status = LiveStatus::Duplicate;
+        else r.error = CommandError::ConflictingParentId;
+        return r;
+    }
+    if (i == kInvalidIndex) { r.status = LiveStatus::CapacityExceeded; return r; }
+    auto& p = impl_->parents[i];
+    impl_->archive_for_reuse(p);
+    p = Impl::ParentReservation{};
+    p.parent = request.id;
+    p.state = Impl::ParentSlotState::Occupied;
+    p.live.original = p.live.current = request;
+    p.live.remainder = p.live.requested_total = request.quantity;
+    p.live.state = ParentState::Rejected;
+    ++impl_->state_generation;
+    r.status = LiveStatus::Applied;
+    return r;
+}
+
+LiveResult RouteKernel::cancel(ParentOrderId id) noexcept {
+    LiveResult result;
+    result.parent = id;
+    const auto i = impl_->parent_slot(id);
+    if (i == kInvalidIndex) {
+        result.error = impl_->completed_index.find(id) ? CommandError::ParentTerminal : CommandError::ParentNotFound;
+        return result;
+    }
+    auto& p = impl_->parents[i];
+    if (p.released_count == p.child_count) { result.error = CommandError::ParentTerminal; return result; }
+    if (p.live.state == ParentState::CancelPending) { result.status = LiveStatus::Duplicate; return result; }
+    p.live.pending_replace.reset();
+    p.live.state = ParentState::CancelPending;
+    return impl_->request_cancels(p);
+}
+
+LiveResult RouteKernel::replace(const ParentReplace& request) noexcept {
+    LiveResult result;
+    result.parent = request.id;
+    const auto i = impl_->parent_slot(request.id);
+    if (i == kInvalidIndex) {
+        result.error = impl_->completed_index.find(request.id) ? CommandError::ParentTerminal : CommandError::ParentNotFound;
+        return result;
+    }
+    auto& p = impl_->parents[i];
+    if (p.live.pending_replace == request) { result.status = LiveStatus::Duplicate; return result; }
+    if (p.released_count == p.child_count) { result.error = CommandError::ParentTerminal; return result; }
+    if (!request.new_total_quantity || request.new_limit_price.units <= 0 ||
+        p.live.pending_replace || impl_->recovery_only || !impl_->routing_enabled || impl_->kill_switch) {
+        result.error = impl_->kill_switch ? CommandError::KillSwitchActive : CommandError::InvalidCommand;
+        return result;
+    }
+    if (request.new_total_quantity < p.live.filled) { result.error = CommandError::ReplacementBelowFilled; return result; }
+    const auto& risk = impl_->instruments[p.instrument_index].limit;
+    const auto notional = checked_notional(request.new_limit_price, request.new_total_quantity);
+    if (request.new_total_quantity > risk.maximum_parent_quantity) result.error = CommandError::ParentQuantityLimit;
+    else if (!notional || *notional > risk.maximum_parent_notional) result.error = CommandError::ParentNotionalLimit;
+    else if (request.new_limit_price < risk.minimum_price || request.new_limit_price > risk.maximum_price)
+        result.error = CommandError::PriceCollar;
+    if (result.error != CommandError::None) return result;
+    if (p.child_count > impl_->archived.capacity() - impl_->archived.size()) {
+        result.status = LiveStatus::CapacityExceeded;
+        return result;
+    }
+    p.live.pending_replace = request;
+    p.live.state = ParentState::ReplacePending;
+    return impl_->request_cancels(p);
+}
+
+void RouteKernel::replacement_rejected(ParentOrderId id) noexcept {
+    const auto i = impl_->parent_slot(id);
+    if (i == kInvalidIndex) return;
+    auto& p = impl_->parents[i].live;
+    if (p.state != ParentState::Routing || !p.pending_replace) return;
+    p.pending_replace.reset();
+    p.state = ParentState::Rejected;
+    ++impl_->state_generation;
+}
+
+bool RouteKernel::set_cancel_wire(ChildOrderId id, InlineWireIdentity wire) noexcept {
+    auto* r = impl_->active_child(id);
+    if (!r || !r->cancel_pending || wire.size == 0 || wire.size > wire.bytes.size()) return false;
+    if (r->cancel_wire.size != 0) return r->cancel_wire == wire;
+    const auto key = make_wire_identity_key(r->venue, r->venue_session_id, r->venue_session_epoch, wire);
+    if (!impl_->identities.insert(key, 0)) return false;
+    r->cancel_wire = wire;
+    ++impl_->state_generation;
+    return true;
+}
+
+std::uint64_t RouteKernel::begin_dispatch(ChildOrderId id, adapters::DispatchAttemptKind kind,
+                                          InlineWireIdentity cancel_wire, std::uint64_t expected_attempt) noexcept {
+    auto* r = impl_->active_child(id);
+    if (!r || (impl_->recovery_only && !(r->recovered && r->reconciled)) ||
+        r->dispatch_pending || kind > adapters::DispatchAttemptKind::Cancel) return 0;
+    if (impl_->last_started_attempt >= UINT64_MAX - 1U) return 0;
+    // A prepared child may sit on another venue's queue while a proven-unsent
+    // sibling retries. Number actual dispatch authorizations in commit order.
+    const auto attempt = impl_->last_started_attempt + 1U;
+    if (expected_attempt && expected_attempt != attempt) return 0;
+    if (kind == adapters::DispatchAttemptKind::New) {
+        if (r->state != ChildState::Prepared) return 0;
+        if (!r->has_dispatched) r->dispatch_attempt_id = attempt;
+        r->state = ChildState::DispatchStarted;
+    } else {
+        if (!r->cancel_pending || r->pending_cancel_attempt_id) return 0;
+        if (cancel_wire.size && !set_cancel_wire(id, cancel_wire)) return 0;
+        if (!r->cancel_wire.size) return 0;
+        r->pending_cancel_attempt_id = attempt;
+    }
+    r->dispatch_pending = true;
+    r->has_dispatched = true;
+    r->dispatch_kind = kind;
+    r->last_dispatch_attempt_id = impl_->last_started_attempt = attempt;
+    impl_->next_dispatch_attempt_id = std::max(impl_->next_dispatch_attempt_id, attempt + 1);
+    ++impl_->state_generation;
+    return r->last_dispatch_attempt_id;
+}
+
+LiveResult RouteKernel::dispatch_timeout(ChildOrderId id) noexcept {
+    LiveResult out;
+    auto* r = impl_->active_child(id);
+    if (!r) { out.error = CommandError::InvalidCommand; return out; }
+    auto& p = impl_->parents[impl_->parent_slot(r->parent)];
+    r->state = ChildState::Ambiguous;
+    p.live.state = ParentState::Suspended;
+    out.parent = r->parent;
+    out.status = LiveStatus::Applied;
+    ++impl_->state_generation;
+    return out;
+}
+
+LiveResult RouteKernel::dispatch_result(const adapters::LocalDispatchResult& event) noexcept {
+    LiveResult out;
+    auto* r = impl_->active_child(event.child);
+    if (!r) { out.error = CommandError::InvalidCommand; return out; }
+    out.parent = r->parent;
+    const auto& wire = event.kind == adapters::DispatchAttemptKind::Cancel ? r->cancel_wire : r->wire_identity;
+    if (r->last_dispatch_attempt_id != event.attempt_id || event.kind != r->dispatch_kind ||
+        event.venue != r->venue || event.session_epoch != r->venue_session_epoch ||
+        event.wire_order_id.size() != wire.size ||
+        std::memcmp(event.wire_order_id.data(), wire.bytes.data(), wire.size) != 0 ||
+        !r->dispatch_pending || event.state > adapters::LocalDispatchState::Unknown) {
+        out.error = CommandError::InvalidCommand;
+        return out;
+    }
+    r->dispatch_pending = false;
+    auto& p = impl_->parents[impl_->parent_slot(r->parent)];
+    if (event.state == adapters::LocalDispatchState::Unknown) return dispatch_timeout(r->child);
+    out.status = LiveStatus::Applied;
+    if (event.state == adapters::LocalDispatchState::DefinitelyUnsent) {
+        if (event.kind == adapters::DispatchAttemptKind::Cancel) {
+            r->pending_cancel_attempt_id = 0;
+            out.cancel_children[out.cancel_count++] = r->child;
+        } else if (r->filled || r->state == ChildState::Working) return dispatch_timeout(r->child);
+        else if (r->cancel_pending) impl_->terminal(p, *r, ChildState::Canceled, out);
+        else {
+            r->state = ChildState::Prepared;
+            out.retry_new = r->child;
+        }
+    } else if (event.kind == adapters::DispatchAttemptKind::New) {
+        if (r->cancel_pending) out.cancel_children[out.cancel_count++] = r->child;
+        else if (r->state == ChildState::DispatchStarted) r->state = ChildState::PendingAcknowledgement;
+    }
+    ++impl_->state_generation;
+    return out;
+}
+
+LiveResult RouteKernel::execution(const adapters::NormalizedExecutionReport& report) noexcept {
+    LiveResult out;
+    if (!report.venue || !report.session_epoch || report.wire_order_id.empty() ||
+        report.kind > adapters::ExecutionKind::CancelRejected || report.status > NormalizedOrderStatus::Rejected ||
+        report.value_domain > adapters::ExecutionValueDomain::Venue) {
+        out.error = CommandError::InvalidCommand;
+        return out;
+    }
+    auto* r = impl_->from_wire(report.venue, report.session_epoch, report.wire_order_id);
+    if (!r) { out.status = LiveStatus::Ignored; return out; }
+    out.parent = r->parent;
+    auto& p = impl_->parents[impl_->parent_slot(r->parent)];
+    const auto& id = report.execution_id.empty() ? report.durable_report_key : report.execution_id;
+    if (id.empty() || id.size() > Impl::Execution{}.id.size()) return dispatch_timeout(r->child);
+    const auto pos = impl_->execution_slot(report.venue, report.session_epoch, id);
+    if (pos == kInvalidIndex) {
+        (void)dispatch_timeout(r->child);
+        out.status = LiveStatus::CapacityExceeded;
+        return out;
+    }
+    auto& e = impl_->executions[pos];
+    if (e.venue) { out.status = LiveStatus::Duplicate; return out; }
+    const auto qty = report.value_domain == adapters::ExecutionValueDomain::Venue
+        ? *RationalConversion::create(r->quantity_conversion.denominator(), r->quantity_conversion.numerator())
+        : RationalConversion{};
+    const auto px = report.value_domain == adapters::ExecutionValueDomain::Venue
+        ? *RationalConversion::create(r->price_conversion.denominator(), r->price_conversion.numerator())
+        : RationalConversion{};
+    const auto cumulative = qty.convert_exact(report.cumulative_quantity);
+    const auto last = qty.convert_exact(report.last_quantity.value_or(Quantity{}));
+    const auto price = px.convert_exact(report.last_price.value_or(Price{}));
+    if (!cumulative || !last || !price || *cumulative > r->ordered ||
+        (report.kind == adapters::ExecutionKind::Trade &&
+         (!*last || *last > *cumulative || price->units <= 0 ||
+          (p.live.current.side == Side::Buy ? *price > r->limit_price : *price < r->limit_price))))
+        return dispatch_timeout(r->child);
+    const auto leaves = report.leaves_quantity ? qty.convert_exact(*report.leaves_quantity) : std::optional<Quantity>{};
+    if (report.leaves_quantity && (!leaves || leaves->units > r->ordered.units - cumulative->units))
+        return dispatch_timeout(r->child);
+    if (report.kind == adapters::ExecutionKind::Trade &&
+        ((leaves && leaves->units != r->ordered.units - cumulative->units) ||
+         (report.status != NormalizedOrderStatus::PartiallyFilled && report.status != NormalizedOrderStatus::Filled)))
+        return dispatch_timeout(r->child);
+    if (report.status == NormalizedOrderStatus::Filled && *cumulative != r->ordered)
+        return dispatch_timeout(r->child);
+    e.venue = r->venue;
+    e.epoch = r->venue_session_epoch;
+    e.child = r->child;
+    std::memcpy(e.id.data(), id.data(), id.size());
+    e.id_size = static_cast<std::uint8_t>(id.size());
+    e.kind = report.kind;
+    e.status = report.status;
+    e.cumulative = *cumulative;
+    e.last = *last;
+    e.price = *price;
+    out.status = LiveStatus::Applied;
+    out.canonicalized = true;
+    if (e.kind == adapters::ExecutionKind::Trade) {
+        if (e.cumulative <= r->filled) return out;
+        const auto start = e.cumulative.units - e.last.units;
+        if (start < r->filled.units) return dispatch_timeout(r->child);
+        if (r->pending_reports) {
+            for (const auto& pending : impl_->executions) {
+                if (!pending.pending || pending.child != r->child || pending.kind != adapters::ExecutionKind::Trade) continue;
+                const auto pending_start = pending.cumulative.units - pending.last.units;
+                if (start >= pending.cumulative.units || pending_start >= e.cumulative.units) continue;
+                if (pending_start == start && pending.cumulative == e.cumulative &&
+                    pending.status == e.status && pending.price == e.price) return out;
+                return dispatch_timeout(r->child);
+            }
+        }
+    }
+
+    auto apply = [&](Impl::Execution& event) {
+        if (event.kind == adapters::ExecutionKind::Trade) {
+            if (event.cumulative.units - event.last.units != r->filled.units) return false;
+            impl_->book_fill(p, *r, event.last, out);
+            if (out.status == LiveStatus::Rejected) return false;
+        } else if (event.cumulative > r->filled) return false;
+        else if (event.status == NormalizedOrderStatus::Canceled || event.status == NormalizedOrderStatus::Rejected) {
+            if (r->pending_reports && std::any_of(impl_->executions.begin(), impl_->executions.end(),
+                [&](const auto& pending) {
+                    return pending.child == r->child && pending.pending && pending.kind == adapters::ExecutionKind::Trade;
+                })) return false;
+        }
+        if (event.status == NormalizedOrderStatus::Filled)
+            impl_->terminal(p, *r, ChildState::Filled, out);
+        else if (event.status == NormalizedOrderStatus::Canceled || event.status == NormalizedOrderStatus::Rejected)
+            impl_->terminal(p, *r, event.status == NormalizedOrderStatus::Canceled ?
+                            ChildState::Canceled : ChildState::Rejected, out);
+        else {
+            if (event.kind == adapters::ExecutionKind::CancelRejected) {
+                r->cancel_pending = false;
+                r->pending_cancel_attempt_id = 0;
+                r->cancel_wire = {};
+                p.live.pending_replace.reset();
+                p.live.state = ParentState::Active;
+            }
+            r->state = r->cancel_pending ? ChildState::CancelPending : ChildState::Working;
+        }
+        return out.status != LiveStatus::Rejected;
+    };
+    if (!apply(e)) {
+        if (out.status == LiveStatus::Rejected) return out;
+        e.pending = true;
+        ++r->pending_reports;
+        (void)dispatch_timeout(r->child);
+        return out;
+    }
+    while (r->pending_reports && !r->released) {
+        const auto count = r->pending_reports;
+        for (auto& pending : impl_->executions) {
+            if (!pending.pending || pending.child != r->child) continue;
+            if (!apply(pending)) {
+                if (out.status == LiveStatus::Rejected) return out;
+                continue;
+            }
+            pending.pending = false;
+            --r->pending_reports;
+            if (r->released) break;
+        }
+        if (count == r->pending_reports) {
+            (void)dispatch_timeout(r->child);
+            return out;
+        }
+    }
+    if (!r->released && p.live.state == ParentState::Suspended &&
+        std::none_of(p.children.begin(), p.children.begin() + p.child_count,
+            [](const auto& c) { return !c.released && (c.state == ChildState::Ambiguous || c.pending_reports); })) {
+        p.live.state = p.live.pending_replace ? ParentState::ReplacePending :
+                       (r->cancel_pending ? ParentState::CancelPending : ParentState::Active);
+    }
+    ++impl_->state_generation;
+    return out;
+}
+
+LiveResult RouteKernel::reconcile(const ReconciliationEvent& event) noexcept {
+    LiveResult out;
+    auto* r = impl_->active_child(event.child);
+    if (!r) { out.error = CommandError::InvalidCommand; return out; }
+    auto& p = impl_->parents[impl_->parent_slot(r->parent)];
+    out.parent = r->parent;
+    if (r->state == ChildState::Prepared && event.disposition != ReconciliationDisposition::DefinitelyUnsent) {
+        out.error = CommandError::InvalidCommand;
+        return out;
+    }
+    if (event.disposition == ReconciliationDisposition::Unresolved) return dispatch_timeout(r->child);
+    if (event.disposition > ReconciliationDisposition::Unresolved) {
+        out.error = CommandError::InvalidCommand;
+        return out;
+    }
+    if (event.disposition == ReconciliationDisposition::DefinitelyUnsent) {
+        if (r->state != ChildState::Prepared &&
+            (!(r->state == ChildState::DispatchStarted || r->state == ChildState::Ambiguous) || !r->has_dispatched)) {
+            out.error = CommandError::InvalidCommand;
+            return out;
+        }
+        if (event.cumulative_quantity != r->filled || (r->filled && r->dispatch_kind == adapters::DispatchAttemptKind::New))
+            return out;
+        r->dispatch_pending = false;
+        if (r->recovered && !r->reconciled) { --impl_->unreconciled_children; r->reconciled = true; }
+        if (r->dispatch_kind == adapters::DispatchAttemptKind::Cancel) {
+            r->cancel_pending = true;
+            r->state = ChildState::CancelPending;
+            r->pending_cancel_attempt_id = 0;
+            out.cancel_children[out.cancel_count++] = r->child;
+        } else if (r->cancel_pending) impl_->terminal(p, *r, ChildState::Canceled, out);
+        else {
+            r->state = ChildState::Prepared;
+            p.live.state = ParentState::Active;
+            out.retry_new = r->child;
+        }
+        if (out.error != CommandError::None) return out;
+        ++impl_->state_generation;
+        out.status = LiveStatus::Applied;
+        return out;
+    }
+    // A status observation cannot supply the missing execution price or prove
+    // the individual missing fills. Keep that quantity reserved for execution replay.
+    if (r->pending_reports || event.cumulative_quantity != r->filled ||
+        (event.disposition == ReconciliationDisposition::TerminalFilled && event.cumulative_quantity != r->ordered))
+        return dispatch_timeout(r->child);
+    if (event.disposition == ReconciliationDisposition::Working) {
+        r->state = r->cancel_pending ? ChildState::CancelPending : ChildState::Working;
+        if (r->recovered && !r->reconciled) { --impl_->unreconciled_children; r->reconciled = true; }
+        r->dispatch_pending = false;
+        if (r->cancel_pending) {
+            r->pending_cancel_attempt_id = 0;
+            out.cancel_children[out.cancel_count++] = r->child;
+        }
+        p.live.state = p.live.pending_replace ? ParentState::ReplacePending :
+                       (r->cancel_pending ? ParentState::CancelPending : ParentState::Active);
+    } else {
+        const auto state = event.disposition == ReconciliationDisposition::TerminalFilled ? ChildState::Filled :
+            (event.disposition == ReconciliationDisposition::TerminalCanceled ? ChildState::Canceled : ChildState::Rejected);
+        impl_->terminal(p, *r, state, out);
+    }
+    if (out.error != CommandError::None) return out;
+    out.status = LiveStatus::Applied;
+    ++impl_->state_generation;
+    return out;
+}
+
+SorSnapshot RouteKernel::inspect() const {
+    SorSnapshot result;
+    result.candidate_table_generation = impl_->candidate_generation;
+    result.risk_generation = impl_->configured_risk_generation;
+    result.routing_enabled = impl_->routing_enabled && !impl_->recovery_only;
+    result.kill_switch = impl_->kill_switch;
+    result.last_dispatch_attempt_id = impl_->last_started_attempt;
+    auto emit = [&](const LiveChild& c, ParentSnapshot& parent_snapshot) {
+        ChildSnapshot child_snapshot;
+        child_snapshot.id = c.child;
+        child_snapshot.parent = c.parent;
+        child_snapshot.parent_revision = c.parent_revision;
+        child_snapshot.venue = c.venue;
+        child_snapshot.session_epoch = c.venue_session_epoch;
+        child_snapshot.wire_order_id.assign(reinterpret_cast<const char*>(c.wire_identity.bytes.data()), c.wire_identity.size);
+        child_snapshot.cancel_wire_order_id.assign(reinterpret_cast<const char*>(c.cancel_wire.bytes.data()), c.cancel_wire.size);
+        child_snapshot.ordered = c.ordered;
+        child_snapshot.venue_ordered = c.venue_ordered;
+        child_snapshot.filled = c.filled;
+        child_snapshot.limit_price = c.limit_price;
+        child_snapshot.venue_limit_price = c.venue_limit_price;
+        child_snapshot.state = c.state;
+        child_snapshot.risk_reservation = c.quantity;
+        child_snapshot.quantity_conversion = c.quantity_conversion;
+        child_snapshot.price_conversion = c.price_conversion;
+        if (c.dispatch_pending) {
+            child_snapshot.active_dispatch_attempt = DispatchAttemptSnapshot{
+                c.dispatch_kind, c.last_dispatch_attempt_id, c.venue, c.venue_session_epoch,
+                c.dispatch_kind == adapters::DispatchAttemptKind::New ? child_snapshot.wire_order_id : child_snapshot.cancel_wire_order_id};
+        }
+        parent_snapshot.children.push_back(c.child);
+        result.children.push_back(std::move(child_snapshot));
+    };
+    auto emit_parent = [&](const LiveParent& p, std::span<const Impl::Reservation> children) {
+        ParentSnapshot snapshot;
+        snapshot.order = p.current;
+        snapshot.revision = p.revision;
+        snapshot.requested_total = p.requested_total;
+        snapshot.cumulative_filled = p.filled;
+        snapshot.explicit_remainder = p.remainder;
+        snapshot.state = p.state;
+        snapshot.pending_replace = p.pending_replace;
+        for (const auto& c : children) emit(c, snapshot);
+        result.parents.push_back(std::move(snapshot));
+    };
+    for (const auto& row : impl_->parents) {
+        if (row.state == Impl::ParentSlotState::Occupied)
+            emit_parent(row.live, std::span{row.children}.first(row.child_count));
+    }
+    for (const auto& p : impl_->completed) emit_parent(p, {});
+    std::sort(result.parents.begin(), result.parents.end(), [](const auto& a, const auto& b) { return a.order.id < b.order.id; });
+    for (const auto& c : impl_->archived) {
+        const auto position = std::lower_bound(result.parents.begin(), result.parents.end(), c.parent,
+            [](const auto& p, ParentOrderId id) { return p.order.id < id; });
+        if (position == result.parents.end() || position->order.id != c.parent)
+            throw std::logic_error("archived child has no retained parent");
+        emit(c, *position);
+    }
+    for (auto& p : result.parents) std::sort(p.children.begin(), p.children.end());
+    std::sort(result.children.begin(), result.children.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+    return result;
+}
+
 bool RouteKernel::begin_recovery() noexcept {
     if (!impl_ || impl_->recovery_only || impl_->active_parents != 0U) {
         return false;
@@ -2257,10 +3039,13 @@ RecoveryImportStatus RouteKernel::restore_recovered_parent(
     if (!source.parent.id || !source.parent.instrument ||
         !source.parent.quantity || source.parent.limit_price.units <= 0 ||
         !valid_side(source.parent.side) || !valid_intent(source.parent.intent) ||
+        source.filled > source.parent.quantity ||
+        source.remainder.units > source.parent.quantity.units - source.filled.units ||
         source.child_count == 0U ||
         source.child_count > source.children.size()) {
         return RecoveryImportStatus::InvalidReservation;
     }
+    if (impl_->completed_index.find(source.parent.id)) return RecoveryImportStatus::DuplicateParent;
     if (source.candidate_table_generation != impl_->candidate_generation ||
         source.risk_generation != impl_->configured_risk_generation) {
         return RecoveryImportStatus::ConfigurationMismatch;
@@ -2288,7 +3073,7 @@ RecoveryImportStatus RouteKernel::restore_recovered_parent(
                 left.venue_session_id != right.venue_session_id ||
                 left.venue_session_epoch != right.venue_session_epoch ||
                 left.ownership_generation != right.ownership_generation ||
-                left.wire_identity != right.wire_identity ||
+                left.wire_identity != right.wire_identity || left.cancel_wire != right.cancel_wire ||
                 left.quantity != right.remaining_quantity ||
                 left.cancel_pending != right.cancel_pending ||
                 left.pending_client_request_id !=
@@ -2362,7 +3147,9 @@ RecoveryImportStatus RouteKernel::restore_recovered_parent(
             child.ownership_generation == 0U ||
             child.wire_identity.size == 0U ||
             child.wire_identity.size > child.wire_identity.bytes.size() ||
-            !pending_shape || !child.remaining_quantity ||
+            child.cancel_wire.size > child.cancel_wire.bytes.size() ||
+            !pending_shape || !child.remaining_quantity || child.remaining_quantity > child.ordered ||
+            !child.venue_ordered || child.limit_price.units <= 0 || child.venue_limit_price.units <= 0 ||
             child.tx_credit_generation == 0U ||
             child.throttle_generation == 0U ||
             child.normal_tx_credit_delta == 0U ||
@@ -2388,7 +3175,7 @@ RecoveryImportStatus RouteKernel::restore_recovered_parent(
             child.venue_session_id,
             child.venue_session_epoch,
             child.wire_identity);
-        if (impl_->wire_identity_index.find(identity_key)) {
+        if (impl_->identities.find(identity_key)) {
             return RecoveryImportStatus::InvalidReservation;
         }
         for (std::size_t prior{}; prior < index; ++prior) {
@@ -2415,12 +3202,18 @@ RecoveryImportStatus RouteKernel::restore_recovered_parent(
                 child.child_order_id,
                 child.dispatch_attempt_id,
                 child.venue_session_id,
-                child.venue_session_epoch,
+                child.venue_session_epoch, source.parent.id, 1, binding->context,
             };
             if (binding->planner(request, expected_identity) !=
                     WireIdentityPlanStatus::Planned ||
                 expected_identity != child.wire_identity) {
                 return RecoveryImportStatus::InvalidReservation;
+            }
+            if (binding->cancel_planner) {
+                InlineWireIdentity expected_cancel;
+                if (binding->cancel_planner(request, expected_cancel) != WireIdentityPlanStatus::Planned ||
+                    expected_cancel != child.cancel_wire)
+                    return RecoveryImportStatus::InvalidReservation;
             }
         }
         const auto venue_index = impl_->venue_index.find(child.venue);
@@ -2487,7 +3280,8 @@ RecoveryImportStatus RouteKernel::restore_recovered_parent(
     }
     const auto expected_instrument_after = checked_add(
         source.instrument_outstanding_before, added);
-    if (!expected_instrument_after ||
+    if (added.units > source.parent.quantity.units - source.filled.units - source.remainder.units ||
+        !expected_instrument_after ||
         *expected_instrument_after != source.instrument_outstanding_after ||
         source.instrument_outstanding_after >
             instrument.limit.maximum_gross_outstanding ||
@@ -2512,6 +3306,10 @@ RecoveryImportStatus RouteKernel::restore_recovered_parent(
     Impl::ParentReservation target;
     target.state = Impl::ParentSlotState::Occupied;
     target.parent = source.parent.id;
+    target.live.original = target.live.current = source.parent;
+    target.live.requested_total = source.parent.quantity;
+    target.live.filled = source.filled;
+    target.live.remainder = source.remainder;
     target.instrument_index = static_cast<std::uint16_t>(*instrument_index);
     target.child_count = source.child_count;
     for (std::size_t index{}; index < source.child_count; ++index) {
@@ -2519,6 +3317,28 @@ RecoveryImportStatus RouteKernel::restore_recovered_parent(
         const auto venue_index = impl_->venue_index.find(source_child.venue);
         Impl::Reservation& child = target.children[index];
         child.child = source_child.child_order_id;
+        child.parent = target.parent;
+        child.ordered = source_child.ordered;
+        child.venue_ordered = source_child.venue_ordered;
+        child.filled = Quantity{child.ordered.units - source_child.remaining_quantity.units};
+        child.limit_price = source_child.limit_price;
+        child.venue_limit_price = source_child.venue_limit_price;
+        const auto set_index = impl_->candidate_set_index.find(source.parent.instrument);
+        if (!set_index) return RecoveryImportStatus::ConfigurationMismatch;
+        const auto& set = impl_->candidate_sets[*set_index];
+        const auto candidate = std::find_if(set.candidates.begin(), set.candidates.begin() + set.count,
+            [&](const auto& entry) { return entry.venue == source_child.venue; });
+        if (candidate == set.candidates.begin() + set.count ||
+            candidate->price_conversion.convert_exact(child.limit_price) != child.venue_limit_price ||
+            candidate->quantity_conversion.convert_exact(child.ordered) != child.venue_ordered)
+            return RecoveryImportStatus::ConfigurationMismatch;
+        child.price_conversion = candidate->price_conversion;
+        child.quantity_conversion = candidate->quantity_conversion;
+        child.has_dispatched = true;
+        child.dispatch_kind = source_child.cancel_pending ? adapters::DispatchAttemptKind::Cancel
+                                                         : adapters::DispatchAttemptKind::New;
+        child.state = !source_child.reconciled ? ChildState::Ambiguous :
+            (source_child.cancel_pending ? ChildState::CancelPending : ChildState::Working);
         child.dispatch_attempt_id = source_child.dispatch_attempt_id;
         child.last_dispatch_attempt_id =
             source_child.last_dispatch_attempt_id;
@@ -2527,6 +3347,7 @@ RecoveryImportStatus RouteKernel::restore_recovered_parent(
         child.venue_session_epoch = source_child.venue_session_epoch;
         child.ownership_generation = source_child.ownership_generation;
         child.wire_identity = source_child.wire_identity;
+        child.cancel_wire = source_child.cancel_wire;
         child.wire_identity_key = make_wire_identity_key(
             source_child.venue,
             source_child.venue_session_id,
@@ -2577,6 +3398,7 @@ RecoveryImportStatus RouteKernel::restore_recovered_parent(
         ++inserted_children;
     }
 
+    if (!impl_->finish_child_indexes(target)) return RecoveryImportStatus::DuplicateParent;
     instrument.outstanding = source.instrument_outstanding_after;
     instrument.open_parents = source.instrument_open_parents_after;
     instrument.open_children = source.instrument_open_children_after;
@@ -2609,6 +3431,9 @@ RecoveryImportStatus RouteKernel::restore_recovered_parent(
             ++impl_->unreconciled_children;
         }
     }
+    Impl::refresh_recovered_parent(target);
+    impl_->last_started_attempt = std::max(impl_->last_started_attempt, maximum_attempt);
+    impl_->archive_for_reuse(impl_->parents[parent_slot]);
     impl_->parents[parent_slot] = target;
     ++impl_->active_parents;
     impl_->next_child_order_id = std::max(
@@ -2680,6 +3505,9 @@ RecoveryAccountingStatus RouteKernel::apply_recovered_fill(
     venue.outstanding = *checked_subtract(venue.outstanding, filled_quantity);
     reservation->quantity = *checked_subtract(
         reservation->quantity, filled_quantity);
+    reservation->filled.units += filled_quantity.units;
+    parent_record.live.filled.units += filled_quantity.units;
+    if (terminal) reservation->state = ChildState::Filled;
     if (terminal) {
         --instrument.open_children;
         if (!impl_->child_index.erase(reservation->child)) {
@@ -2698,9 +3526,10 @@ RecoveryAccountingStatus RouteKernel::apply_recovered_fill(
         if (parent_record.released_count == parent_record.child_count) {
             --instrument.open_parents;
             --impl_->active_parents;
-            parent_record.state = Impl::ParentSlotState::Tombstone;
+
         }
     }
+    Impl::refresh_recovered_parent(parent_record);
     ++impl_->state_generation;
     return RecoveryAccountingStatus::Applied;
 }
@@ -2755,6 +3584,9 @@ RecoveryAccountingStatus RouteKernel::note_recovered_cancel(
             return RecoveryAccountingStatus::GenerationExhausted;
         }
         reservation.cancel_pending = true;
+        reservation.state = ChildState::CancelPending;
+        reservation.dispatch_kind = adapters::DispatchAttemptKind::Cancel;
+        Impl::refresh_recovered_parent(parent_record);
         reservation.pending_client_request_id = client_request_id;
         reservation.pending_client_sequence = client_sequence;
         reservation.pending_client_session_epoch = client_session_epoch;
@@ -2810,6 +3642,8 @@ RecoveryAccountingStatus RouteKernel::reconcile_recovered_child(
             return RecoveryAccountingStatus::GenerationExhausted;
         }
         reservation->reconciled = true;
+        reservation->state = reservation->cancel_pending ? ChildState::CancelPending : ChildState::Working;
+        Impl::refresh_recovered_parent(parent_record);
         --impl_->unreconciled_children;
         ++impl_->state_generation;
         return RecoveryAccountingStatus::Applied;
@@ -2844,6 +3678,7 @@ RecoveryAccountingStatus RouteKernel::reconcile_recovered_child(
         return RecoveryAccountingStatus::InvariantViolation;
     }
     reservation->released = true;
+    reservation->state = ChildState::Canceled;
     if (!reservation->reconciled) {
         --impl_->unreconciled_children;
         reservation->reconciled = true;
@@ -2852,8 +3687,8 @@ RecoveryAccountingStatus RouteKernel::reconcile_recovered_child(
     if (parent_record.released_count == parent_record.child_count) {
         --instrument.open_parents;
         --impl_->active_parents;
-        parent_record.state = Impl::ParentSlotState::Tombstone;
     }
+    Impl::refresh_recovered_parent(parent_record);
     ++impl_->state_generation;
     return RecoveryAccountingStatus::Applied;
 }
@@ -2974,6 +3809,20 @@ std::size_t RouteKernel::unreconciled_child_count() const noexcept {
     return impl_ ? impl_->unreconciled_children : 0U;
 }
 
+bool RouteKernel::execution_consistent() const noexcept {
+    if (!impl_ || impl_->unreconciled_children != 0) return false;
+    for (const auto& parent : impl_->parents) {
+        if (parent.state != Impl::ParentSlotState::Occupied) continue;
+        for (std::size_t i = 0; i < parent.child_count; ++i) {
+            const auto& c = parent.children[i];
+            if (c.pending_reports || c.dispatch_pending) return false;
+            if (!c.released && c.state != ChildState::Working && c.state != ChildState::CancelPending)
+                return false;
+        }
+    }
+    return true;
+}
+
 RecoveryIdentifierState RouteKernel::recovery_identifiers() const noexcept {
     if (!impl_) {
         return {};
@@ -3015,6 +3864,34 @@ std::uint64_t RouteKernel::candidate_table_generation() const noexcept {
     return impl_ ? impl_->candidate_generation : 0U;
 }
 
+bool RouteKernel::publish_candidates(const CandidateTable& table) noexcept {
+    if (!impl_ || table.generation() < impl_->candidate_generation ||
+        table.entries().size() != impl_->candidate_set_count) return false;
+    const bool replay = table.generation() == impl_->candidate_generation;
+    // FibCompiler orders instruments and venues. Verify every slot before
+    // publishing any change; active reservations retain their pinned values.
+    for (std::size_t i{}; i < table.entries().size(); ++i) {
+        const auto& supplied = table.entries()[i];
+        const auto& current = impl_->candidate_sets[i];
+        if (supplied.instrument != current.instrument ||
+            supplied.candidates.size() != current.count) return false;
+        for (std::size_t j{}; j < current.count; ++j) {
+            const auto next = NumericCandidate::from(supplied.candidates[j]);
+            if (next.venue != current.candidates[j].venue ||
+                (replay && next != current.candidates[j])) return false;
+        }
+    }
+    if (!replay) {
+        for (std::size_t i{}; i < table.entries().size(); ++i) {
+            const auto& supplied = table.entries()[i];
+            std::transform(supplied.candidates.begin(), supplied.candidates.end(),
+                           impl_->candidate_sets[i].candidates.begin(), NumericCandidate::from);
+        }
+        impl_->candidate_generation = table.generation();
+    }
+    return true;
+}
+
 std::uint64_t RouteKernel::risk_generation() const noexcept {
     return impl_ ? impl_->configured_risk_generation : 0U;
 }
@@ -3023,8 +3900,34 @@ std::size_t RouteKernel::active_parent_count() const noexcept {
     return impl_ ? impl_->active_parents : 0U;
 }
 
-AdaptivePolicyMode RouteKernel::adaptive_policy_mode() const noexcept {
-    return impl_ ? impl_->adaptive_policy_mode : AdaptivePolicyMode::Required;
+std::size_t RouteKernel::completion_image_growth_bound() const noexcept {
+    // Reserve room for a different ExecID on each remaining one-unit trade,
+    // an acknowledgement and a separate terminal per live child. Each sparse
+    // execution row has 11 scalars and up to 128 identity bytes. Allow framing
+    // and changes to the packed active child, parent and credit counters.
+    constexpr std::size_t execution_bytes = 224;
+    constexpr std::size_t child_bytes = 1024 + execution_bytes;
+    std::size_t growth{};
+    const auto charge = [&](std::uint64_t count, std::size_t bytes) {
+        if (count > (UINT32_MAX - growth) / bytes) growth = UINT32_MAX;
+        else growth += static_cast<std::size_t>(count) * bytes;
+    };
+    for (const auto& p : impl_->parents) {
+        if (p.state != Impl::ParentSlotState::Occupied) continue;
+        for (std::size_t index = 0; index < p.child_count; ++index) {
+            const auto& c = p.children[index];
+            if (c.released) continue;
+            charge(c.quantity.units, execution_bytes);
+            charge(1, child_bytes);
+            if (c.state == ChildState::Prepared || c.state == ChildState::DispatchStarted ||
+                c.state == ChildState::PendingAcknowledgement) charge(1, execution_bytes);
+        }
+        if (!p.live.pending_replace) continue;
+        const auto total = p.live.pending_replace->new_total_quantity.units;
+        if (total > p.live.filled.units) charge(total - p.live.filled.units, execution_bytes);
+        charge(impl_->maximum_aggressive_venues, child_bytes + execution_bytes);
+    }
+    return growth;
 }
 
 InstrumentRiskCounters RouteKernel::instrument_counters(
@@ -3061,5 +3964,7 @@ VenueRiskCounters RouteKernel::venue_counters(const VenueId venue) const noexcep
     }
     return output;
 }
+
+#include "route_kernel_checkpoint.inc"
 
 }  // namespace sorx::dataplane

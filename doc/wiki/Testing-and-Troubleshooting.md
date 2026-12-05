@@ -8,7 +8,6 @@ After [Getting Started](https://github.com/lehajamb/sorx/wiki/Getting-Started):
 
 ```powershell
 ctest --test-dir build-wiki -C Release --output-on-failure
-.\build-wiki\Release\sorx_multi_mockx_demo.exe configs\multi_mockx\sorx.yaml
 .\build-wiki\Release\sorxctl.exe --check-config configs\appliance\sorx-verdin.yaml
 node doc/.interaction-smoke.cjs
 ```

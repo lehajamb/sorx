@@ -261,9 +261,9 @@
         </details>
 
         <p class="source-line section-source">
-          Sources: <a href="../src/routing_policy.cpp">RoutingPolicy::aggressive_ioc / passive_gtc</a> ·
+          Sources: <a href="../src/dataplane/route_kernel.cpp">RouteKernel::plan</a> ·
           <a href="../tests/routing_tests.cpp">routing_tests.cpp</a> ·
-          <a href="../examples/multi_mockx/main.cpp">multi_mockx demo</a>
+          <a href="../tests/exchange_mockx/runner.cpp">exchange runner</a>
         </p>
       </div>
     </section>
@@ -382,7 +382,7 @@
         </details>
 
         <p class="source-line section-source">
-          Sources: <a href="../src/order_core.cpp">order_core.cpp</a> ·
+          Sources: <a href="../src/embedded_forwarder.cpp">embedded_forwarder.cpp</a> ·
           <a href="../src/runtime.cpp">runtime.cpp</a> ·
           <a href="../tests/dispatch_lifecycle_tests.cpp">dispatch_lifecycle_tests.cpp</a> ·
           <a href="../tests/risk_conservation_tests.cpp">risk_conservation_tests.cpp</a>
@@ -422,7 +422,7 @@
             SORX supports the former; the bounded tier can consume supplied quality metrics, but does not learn them itself.</p>
         </div>
         <p class="source-line section-source">Implementation:
-          <a href="../src/routing_policy.cpp">reference routing policy</a> ·
+          <a href="../src/dataplane/route_kernel.cpp">instrument routing policy</a> ·
           <a href="../src/policy/adaptive_policy.cpp">adaptive scoring</a> ·
           <a href="../src/dataplane/route_kernel.cpp">bounded route kernel</a> ·
           <a href="../docs/APPLIANCE_IMPLEMENTATION.md">integration status and remaining release gates</a></p>
@@ -594,7 +594,7 @@
         </div>
 
         <div class="ownership-rail" role="list" aria-label="Cross-cutting SORX boundaries">
-          <div role="listitem"><span class="rail-dot forwarding"></span><strong>SorCore</strong><small>sole mutable order owner</small></div>
+          <div role="listitem"><span class="rail-dot forwarding"></span><strong>RouteKernel</strong><small>sole mutable order owner</small></div>
           <div role="listitem"><span class="rail-dot persistence"></span><strong>Journal</strong><small>durable batch before effects</small></div>
           <div role="listitem"><span class="rail-dot control"></span><strong>Adapters</strong><small>protocol-neutral events and intents</small></div>
         </div>
@@ -643,13 +643,13 @@
           <a class="source-card management-card" href="../include/sorx/config.hpp"><span>Management</span><strong>config.hpp</strong><small>strict schema, route-critical hash, risk and identities</small></a>
           <a class="source-card management-card" href="../include/sorx/route_rib.hpp"><span>Management</span><strong>route_rib.hpp</strong><small>RouteRib, CandidateTable, FibCompiler</small></a>
           <a class="source-card forwarding-card" href="../include/sorx/order_core.hpp"><span>Forwarding</span><strong>order_core.hpp</strong><small>events, states, effects, reports, snapshots</small></a>
-          <a class="source-card forwarding-card" href="../src/routing_policy.cpp"><span>Policy</span><strong>routing_policy.cpp</strong><small>IOC sweep, passive ranking, exclusions, remainder</small></a>
+          <a class="source-card forwarding-card" href="../src/dataplane/route_kernel.cpp"><span>Policy</span><strong>route_kernel.cpp</strong><small>IOC sweep, passive ranking, exclusions, remainder</small></a>
           <a class="source-card persistence-card" href="../src/runtime.cpp"><span>Coordinator</span><strong>runtime.cpp</strong><small>queues, durable batches, reports, egress release</small></a>
           <a class="source-card persistence-card" href="../src/persistence/journal.cpp"><span>Persistence</span><strong>journal.cpp</strong><small>canonical batches, checksum, lock, replay, checkpoint</small></a>
           <a class="source-card control-card" href="../include/sorx/md/feed_engine.hpp"><span>Market data</span><strong>feed_engine.hpp</strong><small>snapshot, stitch, continuity, owned BookView publication</small></a>
           <a class="source-card control-card" href="../include/sorx/adapters/order_entry.hpp"><span>Boundary</span><strong>order_entry.hpp</strong><small>neutral intents, reports, dispatch ownership states</small></a>
           <a class="source-card success-card" href="../configs/multi_mockx/sorx.yaml"><span>Concrete fixture</span><strong>multi_mockx/sorx.yaml</strong><small>strict two-venue YAML configuration used by acceptance</small></a>
-          <a class="source-card success-card" href="../examples/multi_mockx/main.cpp"><span>End-to-end</span><strong>multi_mockx/main.cpp</strong><small>4 + 6 sweep, FIX rendering, fills, conservation</small></a>
+          <a class="source-card success-card" href="../tests/exchange_mockx/runner.cpp"><span>End-to-end</span><strong>multi_mockx/main.cpp</strong><small>4 + 6 sweep, FIX rendering, fills, conservation</small></a>
           <a class="source-card neutral-card" href="../docs/SORX_TARGET_ARCHITECTURE.md"><span>Design contract</span><strong>SORX_TARGET_ARCHITECTURE.md</strong><small>authoritative target architecture and acceptance plan</small></a>
           <a class="source-card neutral-card" href="../tests/crash_matrix_tests.cpp"><span>Acceptance</span><strong>crash_matrix_tests.cpp</strong><small>journal/wire crash points and deterministic recovery</small></a>
         </div>
