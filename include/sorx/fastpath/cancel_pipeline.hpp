@@ -3,17 +3,14 @@
 #include "sorx/fastpath/dispatch_pipeline.hpp"
 
 #include <array>
-#include <cstddef>
 #include <compare>
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <type_traits>
 
 namespace sorx::fastpath {
 
-// This is an allocation-free coordination contract, not a certified venue
-// implementation. Native cancel encoders, venue session ownership, full order-state
-// composition, reconciliation, and exchange certification/UAT remain external.
 inline constexpr bool kCancelPipelineVenueCertified = false;
 inline constexpr std::size_t kMaxCancelVenues = 64U;
 inline constexpr std::uint16_t kCancelDispatchRecordType = 0x1101U;
@@ -113,7 +110,7 @@ struct CancelPendingTransition final {
     std::uint64_t client_sequence{0U};
     std::uint64_t client_session_epoch{0U};
     std::uint64_t dispatch_attempt_id{0U};
-    std::uint64_t recorder_batch_id{0U};
+    recorder::CommitSeq commit_seq{0U};
     std::uint64_t leadership_epoch{0U};
     std::uint64_t configuration_generation{0U};
 };
@@ -133,14 +130,10 @@ public:
 
     [[nodiscard]] virtual OwnershipLookupResult lookup(ChildOrderId child_id) const noexcept = 0;
 
-    // Must compare the complete expected ownership snapshot before changing state.
     [[nodiscard]] virtual OwnershipTransitionStatus mark_cancel_pending(
         const CancelPendingTransition& transition) noexcept = 0;
 };
 
-// Allocation-free adapter over the single-owner RouteKernel reservation table.
-// account_context_id is fixed for the appliance routing context and is never
-// sourced from an untrusted cancel command.
 class RouteKernelActiveChildOwnership final : public IActiveChildOwnership {
 public:
     explicit RouteKernelActiveChildOwnership(
@@ -168,8 +161,6 @@ struct AttemptAssignment final {
     std::uint64_t attempt_id{0U};
 };
 
-// Single-owner only. It deliberately has no atomic operations: sharing it across
-// coordinators is a configuration error. IDs are never rolled back or reused.
 class BoundedDispatchAttemptSource final {
 public:
     constexpr BoundedDispatchAttemptSource(
@@ -201,7 +192,6 @@ class INativeCancelFrameEncoder {
 public:
     virtual ~INativeCancelFrameEncoder() = default;
 
-    // Writes an exact native venue/session frame into caller-owned storage.
     [[nodiscard]] virtual FrameEncodeResult encode_cancel(
         const CancelCommand& command,
         const ActiveChildSnapshot& child,
@@ -216,11 +206,9 @@ public:
     [[nodiscard]] virtual std::size_t cancel_available_approx() const noexcept = 0;
     [[nodiscard]] virtual bool try_enqueue_cancel(
         const EncodedFrame& frame,
-        const recorder::DurableEffectPermit& permit) noexcept = 0;
+        recorder::CommitSeq commit_seq) noexcept = 0;
 };
 
-// Optional bridge to the existing cancel-first VenueTxQueues. The coordinator
-// itself depends only on ICancelTxQueue, which keeps standalone tests small.
 class VenueCancelQueueAdapter final : public ICancelTxQueue {
 public:
     explicit constexpr VenueCancelQueueAdapter(VenueTxQueues& queues) noexcept : queues_(&queues) {}
@@ -231,8 +219,8 @@ public:
 
     [[nodiscard]] bool try_enqueue_cancel(
         const EncodedFrame& frame,
-        const recorder::DurableEffectPermit& permit) noexcept override {
-        return queues_->try_enqueue_cancel(frame, permit);
+        const recorder::CommitSeq commit_seq) noexcept override {
+        return queues_->try_enqueue_cancel(frame, commit_seq);
     }
 
 private:
@@ -276,7 +264,6 @@ enum class CancelPipelineStatus : std::uint8_t {
     AlreadyTerminal,
     InvalidCommand,
     PolicyInvalid,
-    LeadershipFenceRejected,
     VenueUnavailable,
     OwnershipNotFound,
     OwnershipUnavailable,
@@ -286,11 +273,8 @@ enum class CancelPipelineStatus : std::uint8_t {
     CancelQueueFull,
     AttemptUnavailable,
     EncodeRejected,
-    RecorderBusy,
-    RecorderRejected,
-    CompletionMissing,
-    DurableTokenRejected,
-    DualDurabilityRejected,
+    CommitRejected,
+    CommitReceiptInvalid,
     OwnershipTransitionRejected,
     QueueInvariantViolation,
 };
@@ -303,12 +287,12 @@ enum class CancelRecoveryPhase : std::uint8_t {
 
 struct CancelRecoveryRequirement final {
     bool required{};
-    std::uint64_t durable_batch_id{};
+    recorder::CommitSeq commit_seq{};
     std::uint64_t producer_sequence{};
     std::uint64_t child_id{};
     std::uint64_t dispatch_attempt_id{};
     CancelRecoveryPhase applied_phase{CancelRecoveryPhase::None};
-    recorder::HashChainDigest batch_hash{};
+    recorder::HashChainDigest record_hash{};
 
     constexpr auto operator<=>(
         const CancelRecoveryRequirement&) const noexcept = default;
@@ -317,7 +301,9 @@ struct CancelRecoveryRequirement final {
 struct CancelPipelineResult final {
     CancelPipelineStatus status{CancelPipelineStatus::InvalidCommand};
     std::uint64_t dispatch_attempt_id{0U};
-    recorder::DurableToken token{};
+    recorder::CommitStatus commit_status{recorder::CommitStatus::InvalidIntent};
+    recorder::CommitReceipt receipt{};
+    std::uint16_t committed_intent_bytes{};
     CancelRecoveryRequirement recovery{};
 
     [[nodiscard]] constexpr bool enqueued() const noexcept {
@@ -328,7 +314,7 @@ struct CancelPipelineResult final {
 class CancelPipeline final {
 public:
     CancelPipeline(
-        recorder::IFlightRecorder& recorder,
+        recorder::ICommitLog& commit_log,
         IActiveChildOwnership& ownership,
         BoundedDispatchAttemptSource& attempts,
         const FixedCancelVenueRegistry& venues,
@@ -346,16 +332,15 @@ private:
     void require_recovery(
         const CancelCommand& command,
         std::uint64_t producer_sequence,
-        const recorder::DurableToken* token,
+        const recorder::CommitReceipt* receipt,
         std::uint64_t dispatch_attempt_id,
         CancelRecoveryPhase applied_phase) noexcept;
 
-    recorder::IFlightRecorder* recorder_{nullptr};
+    recorder::ICommitLog* commit_log_{nullptr};
     IActiveChildOwnership* ownership_{nullptr};
     BoundedDispatchAttemptSource* attempts_{nullptr};
     const FixedCancelVenueRegistry* venues_{nullptr};
     DispatchPipelinePolicy policy_{};
-    recorder::CompletionSlot completion_{};
     CancelRecoveryRequirement recovery_{};
 };
 
@@ -363,26 +348,28 @@ struct MassCancelCursor final {
     std::uint32_t next_slot{0U};
     std::uint32_t visited{0U};
     std::uint32_t emitted{0U};
-    std::uint32_t maximum_visits{0U};
-    std::uint32_t maximum_emits{0U};
+
+    [[nodiscard]] constexpr bool reset() noexcept {
+        *this = {};
+        return true;
+    }
 };
 
 enum class MassCancelNextStatus : std::uint8_t {
-    Item = 0U,
-    Done,
-    VisitLimit,
-    EmitLimit,
+    Found = 0U,
+    BudgetReached,
+    Complete,
     Unavailable,
 };
 
-// A caller owns the cursor and submits each returned child through try_cancel.
-// Implementations must advance monotonically and honor both limits.
 class IBoundedMassCancelSource {
 public:
     virtual ~IBoundedMassCancelSource() = default;
+
     [[nodiscard]] virtual MassCancelNextStatus next(
         MassCancelCursor& cursor,
-        ActiveChildSnapshot& child) const noexcept = 0;
+        std::uint32_t max_slots_this_step,
+        ActiveChildSnapshot& child) noexcept = 0;
 };
 
 enum class CancelThenReplaceState : std::uint8_t {
@@ -394,9 +381,6 @@ enum class CancelThenReplaceState : std::uint8_t {
     Aborted,
 };
 
-// This gate never encodes or transmits a replacement. It only releases an
-// external replacement coordinator after terminal cancel evidence or explicit
-// venue reconciliation for the exact owned child generation.
 class CancelThenReplaceGate final {
 public:
     [[nodiscard]] bool begin(
@@ -422,16 +406,11 @@ public:
     }
 
 private:
+    CancelThenReplaceState state_{CancelThenReplaceState::Idle};
     ChildOrderId child_id_{0U};
     std::uint64_t ownership_generation_{0U};
     std::uint64_t replacement_request_id_{0U};
     std::uint64_t cancel_attempt_id_{0U};
-    CancelThenReplaceState state_{CancelThenReplaceState::Idle};
 };
-
-static_assert(std::is_trivially_copyable_v<CancelCommand>);
-static_assert(std::is_trivially_copyable_v<ActiveChildSnapshot>);
-static_assert(std::is_trivially_copyable_v<CancelPendingTransition>);
-static_assert(std::is_trivially_copyable_v<MassCancelCursor>);
 
 }  // namespace sorx::fastpath

@@ -245,13 +245,10 @@ using BatchWriter =
         writer.put_u32(counters.cancel_tokens);
 }
 
-[[nodiscard]] bool valid_policy(const DispatchPipelinePolicy policy) noexcept {
-    const bool valid_domain =
-        policy.required_domain ==
-            recorder::DurabilityDomain::VolatileSoftwareReference ||
-        policy.required_domain == recorder::DurabilityDomain::HardwarePersistent;
+[[nodiscard]] constexpr bool valid_policy(
+    const DispatchPipelinePolicy policy) noexcept {
     return policy.leadership_epoch != 0U &&
-        policy.configuration_generation != 0U && valid_domain;
+           policy.configuration_generation != 0U;
 }
 
 [[nodiscard]] bool command_matches_parent(
@@ -266,44 +263,76 @@ using BatchWriter =
 
 }  // namespace
 
+std::size_t encode_dispatch_commit_intent(
+    const DispatchCommitIntent& intent,
+    const std::span<std::byte> destination) noexcept {
+    if (intent.child_count == 0U ||
+        intent.child_count > intent.children.size() ||
+        intent.producer_sequence == 0U || intent.leadership_epoch == 0U ||
+        intent.configuration_generation == 0U ||
+        intent.parent_order_id == 0U || intent.account_id == 0U ||
+        intent.client_id == 0U || intent.instrument_id == 0U ||
+        intent.parent_quantity_units == 0U ||
+        intent.limit_price_units <= 0 || intent.first_child_id == 0U ||
+        intent.first_attempt_id == 0U) {
+        return 0U;
+    }
+    const std::size_t required = kDispatchCommitIntentHeaderBytes +
+        static_cast<std::size_t>(intent.child_count) *
+            kDispatchCommitIntentChildBytes;
+    if (destination.size() < required) {
+        return 0U;
+    }
+    const std::uint8_t flags = static_cast<std::uint8_t>(
+        (static_cast<std::uint8_t>(intent.side) & 0x01U) |
+        ((static_cast<std::uint8_t>(intent.routing_intent) & 0x07U) << 1U));
+    support::SpanWriter writer{destination.first(required)};
+    if (!writer.u32(kCommitIntentMagic) ||
+        !writer.u8(kCommitIntentVersion) ||
+        !writer.u8(kDispatchCommitIntentKind) ||
+        !writer.u8(flags) ||
+        !writer.u8(intent.child_count) ||
+        !writer.u64(intent.producer_sequence) ||
+        !writer.u64(intent.leadership_epoch) ||
+        !writer.u64(intent.configuration_generation) ||
+        !writer.u64(intent.parent_order_id) ||
+        !writer.u64(intent.account_id) ||
+        !writer.u64(intent.client_id) ||
+        !writer.u32(intent.instrument_id) ||
+        !writer.u64(intent.parent_quantity_units) ||
+        !writer.i64(intent.limit_price_units) ||
+        !writer.u64(intent.first_child_id) ||
+        !writer.u64(intent.first_attempt_id)) {
+        return 0U;
+    }
+    for (std::size_t index = 0U; index < intent.child_count; ++index) {
+        const DispatchCommitIntentChild& child = intent.children[index];
+        if (child.venue_id == 0U || child.quantity_units == 0U ||
+            !writer.u32(child.venue_id) ||
+            !writer.u64(child.quantity_units) ||
+            !writer.u32(child.frame_crc32c)) {
+            return 0U;
+        }
+    }
+    return writer.position() == required ? required : 0U;
+}
+
 bool VenueTxQueues::try_enqueue_normal(
     const EncodedFrame& frame,
-    const recorder::DurableEffectPermit& permit) noexcept {
-    return frame.valid() && static_cast<bool>(permit) &&
+    const recorder::CommitSeq commit_seq) noexcept {
+    return frame.valid() && commit_seq != recorder::kInvalidCommitSeq &&
            frame.dispatch_class == DispatchClass::NewOrReplace &&
-           permit.leadership_epoch == frame.leadership_epoch &&
-           permit.configuration_generation ==
-               frame.configuration_generation &&
-           permit.authorizes_external_effect(
-               frame.venue_id,
-               frame.child_id,
-               frame.dispatch_attempt_id,
-               frame.venue_session_id,
-               frame.venue_session_epoch,
-               frame.ownership_generation,
-               static_cast<std::uint8_t>(frame.dispatch_class),
-               frame.bytes()) &&
-           normal_.try_push(AuthorizedFrame{frame, permit});
+           normal_.try_push(AuthorizedFrame{
+               frame, commit_seq, recorder::DurabilityLane::Normal});
 }
 
 bool VenueTxQueues::try_enqueue_cancel(
     const EncodedFrame& frame,
-    const recorder::DurableEffectPermit& permit) noexcept {
-    return frame.valid() && static_cast<bool>(permit) &&
+    const recorder::CommitSeq commit_seq) noexcept {
+    return frame.valid() && commit_seq != recorder::kInvalidCommitSeq &&
            frame.dispatch_class == DispatchClass::CancelOrReconcile &&
-           permit.leadership_epoch == frame.leadership_epoch &&
-           permit.configuration_generation ==
-               frame.configuration_generation &&
-           permit.authorizes_external_effect(
-               frame.venue_id,
-               frame.child_id,
-               frame.dispatch_attempt_id,
-               frame.venue_session_id,
-               frame.venue_session_epoch,
-               frame.ownership_generation,
-               static_cast<std::uint8_t>(frame.dispatch_class),
-               frame.bytes()) &&
-           cancel_.try_push(AuthorizedFrame{frame, permit});
+           cancel_.try_push(AuthorizedFrame{
+               frame, commit_seq, recorder::DurabilityLane::Cancel});
 }
 
 bool VenueTxQueues::try_pop_normal(AuthorizedFrame& output) noexcept {
@@ -378,12 +407,12 @@ std::size_t FixedVenueRegistry::size() const noexcept {
 DispatchPipeline::DispatchPipeline(
     risk::RiskKernel& account_risk,
     dataplane::RouteKernel& route_kernel,
-    recorder::IFlightRecorder& flight_recorder,
+    recorder::ICommitLog& commit_log,
     const FixedVenueRegistry& venues,
     const DispatchPipelinePolicy policy) noexcept
     : account_risk_(&account_risk),
       route_kernel_(&route_kernel),
-      recorder_(&flight_recorder),
+      commit_log_(&commit_log),
       venues_(&venues),
       policy_(policy) {}
 
@@ -397,7 +426,7 @@ DispatchPipeline::recovery_requirement() const noexcept {
 }
 
 void DispatchPipeline::require_recovery(
-    const recorder::DurableToken& token,
+    const recorder::CommitReceipt& receipt,
     const std::uint64_t fallback_producer_sequence,
     const RecoveryCommitPhase applied_phase,
     const risk::RiskCommitStatus risk_status,
@@ -406,20 +435,21 @@ void DispatchPipeline::require_recovery(
     const RemainderAccountingStatus remainder_accounting_status) noexcept {
     recovery_.required = true;
     recovery_.durable_locator_complete =
-        token.batch_id != 0U && std::any_of(
-            token.batch_hash.begin(),
-            token.batch_hash.end(),
+        receipt.commit_seq != recorder::kInvalidCommitSeq &&
+        std::any_of(
+            receipt.record_hash.begin(),
+            receipt.record_hash.end(),
             [](const std::byte value) noexcept { return value != std::byte{}; });
-    recovery_.durable_batch_id = token.batch_id;
-    recovery_.producer_sequence = token.producer_sequence != 0U
-        ? token.producer_sequence
+    recovery_.commit_seq = receipt.commit_seq;
+    recovery_.producer_sequence = receipt.producer_sequence != 0U
+        ? receipt.producer_sequence
         : fallback_producer_sequence;
     recovery_.applied_phase = applied_phase;
     recovery_.risk_commit_status = risk_status;
     recovery_.route_commit_status = route_status;
     recovery_.unrouted_remainder = unrouted_remainder;
     recovery_.remainder_accounting_status = remainder_accounting_status;
-    recovery_.batch_hash = token.batch_hash;
+    recovery_.record_hash = receipt.record_hash;
 }
 
 DispatchPipelineResult DispatchPipeline::try_dispatch(
@@ -434,7 +464,7 @@ DispatchPipelineResult DispatchPipeline::try_dispatch(
         return result;
     }
     if (account_risk_ == nullptr || route_kernel_ == nullptr ||
-        recorder_ == nullptr || venues_ == nullptr || !valid_policy(policy_) ||
+        commit_log_ == nullptr || venues_ == nullptr || !valid_policy(policy_) ||
         !command_matches_parent(command, parent) ||
         metadata.producer_sequence == 0U || metadata.decision_time_ns == 0U ||
         metadata.commit_time_ns < metadata.decision_time_ns ||
@@ -591,78 +621,85 @@ DispatchPipelineResult DispatchPipeline::try_dispatch(
         }
     }
 
-    recorder::DurableBatch batch(
+    // Build optional TCA / full-replay batch BEFORE commit_sync so any capacity
+    // error fails cleanly prior to advancing the durable commit log.
+    recorder::DurableBatch tca_batch(
         recorder::DurabilityLane::Normal, metadata.producer_sequence);
-    batch.set_leadership_epoch(policy_.leadership_epoch);
-    batch.set_configuration_generation(policy_.configuration_generation);
-    if (!batch.set_dispatch_authorization(recorder::DispatchAuthorization{
-            first_child, first_attempt, plan.allocation_count})) {
-        result.status = DispatchPipelineStatus::DurableBatchCapacityExceeded;
-        return result;
-    }
-    for (std::size_t index{}; index < plan.allocation_count; ++index) {
-        const EncodedFrame& frame = frames[index];
-        if (!batch.try_add_external_effect_authorization(
-                frame.venue_id,
-                frame.child_id,
-                frame.dispatch_attempt_id,
-                frame.venue_session_id,
-                frame.venue_session_epoch,
-                frame.ownership_generation,
-                static_cast<std::uint8_t>(frame.dispatch_class),
-                frame.bytes())) {
-            result.status = DispatchPipelineStatus::DurableBatchCapacityExceeded;
+    const bool capture_tca = commit_log_->captures_tca_batches();
+    if (capture_tca) {
+        tca_batch.set_leadership_epoch(policy_.leadership_epoch);
+        tca_batch.set_configuration_generation(policy_.configuration_generation);
+        if (!tca_batch.set_dispatch_authorization(
+                recorder::DispatchAuthorization{
+                    first_child, first_attempt, plan.allocation_count}) ||
+            !build_tca_batch(
+                risk_plan.delta,
+                plan,
+                pinned_views,
+                std::span<const EncodedFrame>{
+                    frames.data(), plan.allocation_count},
+                metadata,
+                tca_batch)) {
+            result.status =
+                DispatchPipelineStatus::CommitIntentCapacityExceeded;
             return result;
         }
     }
-    if (!build_durable_batch(
-            risk_plan.delta,
-            plan,
-            pinned_views,
-            std::span<const EncodedFrame>{
-                frames.data(), plan.allocation_count},
-            metadata,
-            batch)) {
-        result.status = DispatchPipelineStatus::DurableBatchCapacityExceeded;
+
+    DispatchCommitIntent commit_intent{};
+    commit_intent.producer_sequence = metadata.producer_sequence;
+    commit_intent.leadership_epoch = policy_.leadership_epoch;
+    commit_intent.configuration_generation = policy_.configuration_generation;
+    commit_intent.parent_order_id = parent.id.value();
+    commit_intent.account_id = command.account_id;
+    commit_intent.client_id = command.client_id;
+    commit_intent.instrument_id = parent.instrument.value();
+    commit_intent.side = parent.side;
+    commit_intent.routing_intent = parent.intent;
+    commit_intent.parent_quantity_units = parent.quantity.units;
+    commit_intent.limit_price_units = parent.limit_price.units;
+    commit_intent.first_child_id = first_child;
+    commit_intent.first_attempt_id = first_attempt;
+    commit_intent.child_count = static_cast<std::uint8_t>(plan.allocation_count);
+    for (std::size_t index = 0U; index < plan.allocation_count; ++index) {
+        commit_intent.children[index] = DispatchCommitIntentChild{
+            plan.allocations[index].venue.value(),
+            plan.allocations[index].quantity.units,
+            recorder::crc32c(frames[index].bytes()),
+        };
+    }
+    std::array<std::byte, recorder::kMaximumCommitIntentBytes> intent_storage{};
+    const std::size_t intent_bytes_size =
+        encode_dispatch_commit_intent(commit_intent, intent_storage);
+    if (intent_bytes_size == 0U) {
+        result.status = DispatchPipelineStatus::CommitIntentCapacityExceeded;
         return result;
     }
-    if (!completion_.reset()) {
-        result.status = DispatchPipelineStatus::DurableTokenUnavailable;
+    result.committed_intent_bytes = static_cast<std::uint16_t>(intent_bytes_size);
+    const std::span<const std::byte> intent_bytes{
+        intent_storage.data(), intent_bytes_size};
+
+    result.commit_status = commit_log_->try_commit_sync(
+        recorder::DurabilityLane::Normal,
+        metadata.producer_sequence,
+        policy_.leadership_epoch,
+        policy_.configuration_generation,
+        intent_bytes,
+        result.receipt);
+    if (result.commit_status != recorder::CommitStatus::Committed) {
+        result.status = DispatchPipelineStatus::CommitRejected;
         return result;
     }
-    result.append_status = recorder_->try_append(batch, completion_);
-    if (result.append_status != recorder::AppendStatus::Committed) {
-        result.status = DispatchPipelineStatus::RecorderAppendRejected;
-        return result;
-    }
-    const std::optional<recorder::DurableToken> token = completion_.token();
-    if (!token) {
-        result.status = DispatchPipelineStatus::DurableTokenUnavailable;
-        require_recovery(
-            {},
-            metadata.producer_sequence,
-            RecoveryCommitPhase::DurableOnly,
-            result.risk_commit_status,
-            result.route_commit_status,
-            result.unrouted_remainder,
-            result.remainder_accounting_status);
-        result.recovery = recovery_;
-        return result;
-    }
-    result.token = *token;
-    const recorder::DispatchAuthorization expected{
-        first_child, first_attempt, plan.allocation_count};
-    if (!static_cast<bool>(result.token) ||
-        result.token.producer_sequence != metadata.producer_sequence ||
-        result.token.leadership_epoch != policy_.leadership_epoch ||
-        result.token.configuration_generation !=
+    if (!static_cast<bool>(result.receipt) ||
+        result.receipt.commit_seq > commit_log_->durable_high_water() ||
+        result.receipt.producer_sequence != metadata.producer_sequence ||
+        result.receipt.leadership_epoch != policy_.leadership_epoch ||
+        result.receipt.configuration_generation !=
             policy_.configuration_generation ||
-        result.token.dispatch_authorization != expected ||
-        !recorder_->authorizes_external_effect(
-            result.token, policy_.required_domain)) {
-        result.status = DispatchPipelineStatus::DurableTokenRejected;
+        !recorder::verify_commit_receipt(result.receipt, intent_bytes)) {
+        result.status = DispatchPipelineStatus::CommitReceiptInvalid;
         require_recovery(
-            result.token,
+            result.receipt,
             metadata.producer_sequence,
             RecoveryCommitPhase::DurableOnly,
             result.risk_commit_status,
@@ -672,36 +709,15 @@ DispatchPipelineResult DispatchPipeline::try_dispatch(
         result.recovery = recovery_;
         return result;
     }
-    for (std::size_t index{}; index < plan.allocation_count; ++index) {
-        const EncodedFrame& frame = frames[index];
-        if (!result.token.authorizes_external_effect(
-                frame.venue_id,
-                frame.child_id,
-                frame.dispatch_attempt_id,
-                frame.venue_session_id,
-                frame.venue_session_epoch,
-                frame.ownership_generation,
-                static_cast<std::uint8_t>(frame.dispatch_class),
-                frame.bytes())) {
-            result.status = DispatchPipelineStatus::DurableTokenRejected;
-            require_recovery(
-                result.token,
-                metadata.producer_sequence,
-                RecoveryCommitPhase::DurableOnly,
-                result.risk_commit_status,
-                result.route_commit_status,
-                result.unrouted_remainder,
-                result.remainder_accounting_status);
-            result.recovery = recovery_;
-            return result;
-        }
+    if (capture_tca) {
+        commit_log_->export_tca_batch(result.receipt, tca_batch);
     }
 
     result.risk_commit_status = account_risk_->commit(risk_plan.delta);
     if (result.risk_commit_status != risk::RiskCommitStatus::Committed) {
         result.status = DispatchPipelineStatus::RiskCommitRejectedFailStop;
         require_recovery(
-            result.token,
+            result.receipt,
             metadata.producer_sequence,
             RecoveryCommitPhase::DurableOnly,
             result.risk_commit_status,
@@ -722,7 +738,7 @@ DispatchPipelineResult DispatchPipeline::try_dispatch(
             result.status =
                 DispatchPipelineStatus::RemainderReleaseRejectedFailStop;
             require_recovery(
-                result.token,
+                result.receipt,
                 metadata.producer_sequence,
                 RecoveryCommitPhase::RiskCommitted,
                 result.risk_commit_status,
@@ -741,7 +757,7 @@ DispatchPipelineResult DispatchPipeline::try_dispatch(
     if (!route_commit.committed()) {
         result.status = DispatchPipelineStatus::RouteCommitRejectedFailStop;
         require_recovery(
-            result.token,
+            result.receipt,
             metadata.producer_sequence,
             route_failure_phase,
             result.risk_commit_status,
@@ -753,13 +769,12 @@ DispatchPipelineResult DispatchPipeline::try_dispatch(
     }
 
     for (std::size_t index = 0U; index < plan.allocation_count; ++index) {
-        const auto permit = result.token.effect_permit(index);
         if (!bindings[index]->queues->try_enqueue_normal(
-                frames[index], permit ? *permit : recorder::DurableEffectPermit{})) {
+                frames[index], result.receipt.commit_seq)) {
             result.status =
                 DispatchPipelineStatus::QueueOwnershipInvariantFailStop;
             require_recovery(
-                result.token,
+                result.receipt,
                 metadata.producer_sequence,
                 RecoveryCommitPhase::RiskAndRouteCommitted,
                 result.risk_commit_status,
@@ -775,7 +790,7 @@ DispatchPipelineResult DispatchPipeline::try_dispatch(
     return result;
 }
 
-bool DispatchPipeline::build_durable_batch(
+bool DispatchPipeline::build_tca_batch(
     const risk::RiskDelta& risk_delta,
     const dataplane::RoutePlan& route_plan,
     const std::span<const dataplane::BookSlotView> pinned_views,
@@ -796,7 +811,6 @@ bool DispatchPipeline::build_durable_batch(
         !writer.put_u64(metadata.decision_time_ns) ||
         !writer.put_u64(metadata.commit_time_ns) ||
         !writer.put_u64(metadata.fence_time_ns) ||
-        !writer.put_u8(static_cast<std::uint8_t>(policy_.required_domain)) ||
         !write_risk_command(writer, risk_delta.command) ||
         !writer.put_u8(static_cast<std::uint8_t>(route_plan.parent.intent)) ||
         !append_record(
@@ -1142,7 +1156,7 @@ bool DispatchPipeline::build_durable_batch(
 
 TxOwner::TxOwner(
     VenueTxQueues& queues,
-    TokenGatedOrderEntrySession& session) noexcept
+    IOrderEntrySession& session) noexcept
     : queues_(&queues), session_(&session) {}
 
 TxPollResult TxOwner::try_pending(
@@ -1152,7 +1166,8 @@ TxPollResult TxOwner::try_pending(
     if (!has_pending || session_ == nullptr) {
         return TxPollResult::Idle;
     }
-    const SendResult sent = session_->try_send(pending.frame, pending.permit);
+    const SendResult sent =
+        session_->try_send(pending.frame, pending.commit_seq);
     if (sent == SendResult::Sent) {
         has_pending = false;
         if (cancel) {
@@ -1239,22 +1254,17 @@ void TxOwner::require_recovery(
             rejection == SendResult::TransportFailure,
         rejection == SendResult::WrongVenue,
         cancel,
-        frame.permit.batch_id,
-        frame.permit.producer_sequence,
-        frame.permit.leadership_epoch,
-        frame.permit.configuration_generation,
+        frame.commit_seq,
+        frame.frame.leadership_epoch,
+        frame.frame.configuration_generation,
         frame.frame.venue_id,
         frame.frame.child_id,
         frame.frame.dispatch_attempt_id,
         frame.frame.venue_session_id,
         frame.frame.venue_session_epoch,
         frame.frame.ownership_generation,
-        frame.permit.effect_ordinal,
-        frame.permit.lane,
-        frame.permit.domain,
+        frame.lane,
         rejection,
-        frame.permit.authorization.frame_hash,
-        frame.permit.batch_hash,
     };
 }
 

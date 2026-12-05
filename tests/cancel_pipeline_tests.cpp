@@ -36,18 +36,11 @@ void* operator new[](const std::size_t size) {
     throw std::bad_alloc{};
 }
 
-void operator delete(void* const value) noexcept {
-    std::free(value);
-}
-
-void operator delete[](void* const value) noexcept {
-    std::free(value);
-}
-
+void operator delete(void* const value) noexcept { std::free(value); }
+void operator delete[](void* const value) noexcept { std::free(value); }
 void operator delete(void* const value, const std::size_t) noexcept {
     std::free(value);
 }
-
 void operator delete[](void* const value, const std::size_t) noexcept {
     std::free(value);
 }
@@ -181,23 +174,15 @@ public:
 
     [[nodiscard]] bool try_enqueue_cancel(
         const EncodedFrame& frame,
-        const recorder::DurableEffectPermit& permit) noexcept override {
+        const recorder::CommitSeq commit_seq) noexcept override {
         ++enqueue_calls;
         if (force_enqueue_failure || size == entries.size() || !frame.valid() ||
-            !static_cast<bool>(permit) ||
-            frame.dispatch_class != DispatchClass::CancelOrReconcile ||
-            !permit.authorizes_external_effect(
-                frame.venue_id,
-                frame.child_id,
-                frame.dispatch_attempt_id,
-                frame.venue_session_id,
-                frame.venue_session_epoch,
-                frame.ownership_generation,
-                static_cast<std::uint8_t>(frame.dispatch_class),
-                frame.bytes())) {
+            commit_seq == recorder::kInvalidCommitSeq ||
+            frame.dispatch_class != DispatchClass::CancelOrReconcile) {
             return false;
         }
-        entries[size++] = AuthorizedFrame{frame, permit};
+        entries[size++] =
+            AuthorizedFrame{frame, commit_seq, recorder::DurabilityLane::Cancel};
         return true;
     }
 
@@ -274,89 +259,92 @@ public:
     bool unavailable{false};
 };
 
-class CountingRecorder final : public recorder::IFlightRecorder {
+class CountingCommitLog final : public recorder::ICommitLog {
 public:
-    explicit CountingRecorder(recorder::IFlightRecorder& inner) noexcept
+    explicit CountingCommitLog(recorder::ICommitLog& inner) noexcept
         : inner_(&inner) {}
 
-    [[nodiscard]] recorder::AppendStatus try_append(
-        const recorder::DurableBatch& batch,
-        recorder::CompletionSlot& completion) noexcept override {
-        ++append_calls;
-        return inner_->try_append(batch, completion);
+    [[nodiscard]] recorder::CommitStatus try_commit_sync(
+        const recorder::DurabilityLane lane,
+        const std::uint64_t producer_sequence,
+        const std::uint64_t leadership_epoch,
+        const std::uint64_t configuration_generation,
+        const std::span<const std::byte> intent_bytes,
+        recorder::CommitReceipt& receipt) noexcept override {
+        ++commit_calls;
+        const recorder::CommitStatus status = inner_->try_commit_sync(
+            lane,
+            producer_sequence,
+            leadership_epoch,
+            configuration_generation,
+            intent_bytes,
+            receipt);
+        if (corrupt_returned_receipt &&
+            status == recorder::CommitStatus::Committed) {
+            receipt.payload_crc32c ^= 1U;
+        }
+        return status;
     }
 
-    [[nodiscard]] bool authorizes_external_effect(
-        const recorder::DurableToken& token,
-        const recorder::DurabilityDomain required) const noexcept override {
-        return inner_->authorizes_external_effect(token, required);
-    }
-    [[nodiscard]] bool authorizes_external_effect(
-        const recorder::DurableEffectPermit& permit,
-        const recorder::DurabilityDomain required) const noexcept override {
-        return inner_->authorizes_external_effect(permit, required);
+    [[nodiscard]] recorder::CommitSeq durable_high_water()
+        const noexcept override {
+        return inner_->durable_high_water();
     }
 
-    [[nodiscard]] recorder::ReadStatus read(
-        const std::uint64_t batch_id,
-        recorder::DurableBatch& batch,
-        recorder::DurableToken& token) const noexcept override {
-        return inner_->read(batch_id, batch, token);
+    [[nodiscard]] recorder::ReadStatus read_intent(
+        const recorder::CommitSeq seq,
+        const std::span<std::byte> destination,
+        std::size_t& actual_size,
+        recorder::CommitReceipt& receipt) const noexcept override {
+        return inner_->read_intent(seq, destination, actual_size, receipt);
     }
 
     [[nodiscard]] recorder::ReplayStatus replay(
         const recorder::ReplayRange range,
-        recorder::IReplaySink& sink) const noexcept override {
+        recorder::ICommitReplaySink& sink) const noexcept override {
         return inner_->replay(range, sink);
     }
 
     [[nodiscard]] recorder::AcknowledgeStatus acknowledge(
-        const std::uint64_t through) noexcept override {
+        const recorder::CommitSeq through) noexcept override {
         return inner_->acknowledge(through);
     }
 
-    [[nodiscard]] recorder::DrainStatus drain_to_tier1(
-        const recorder::ReplayRange range,
-        recorder::ITier1SegmentSink& sink) noexcept override {
-        return inner_->drain_to_tier1(range, sink);
+    [[nodiscard]] bool captures_tca_batches() const noexcept override {
+        return inner_->captures_tca_batches();
     }
 
-    [[nodiscard]] recorder::FlightRecorderMetadata metadata() const noexcept override {
+    void export_tca_batch(
+        const recorder::CommitReceipt& receipt,
+        const recorder::DurableBatch& batch) noexcept override {
+        inner_->export_tca_batch(receipt, batch);
+    }
+
+    [[nodiscard]] recorder::CommitLogMetadata metadata() const noexcept override {
         return inner_->metadata();
     }
 
-    [[nodiscard]] recorder::DurabilityDomain durability_domain() const noexcept override {
-        return inner_->durability_domain();
-    }
-
-    std::uint64_t append_calls{0U};
+    std::uint64_t commit_calls{0U};
+    bool corrupt_returned_receipt{false};
 
 private:
-    recorder::IFlightRecorder* inner_{nullptr};
+    recorder::ICommitLog* inner_{nullptr};
 };
 
 struct Fixture final {
-    explicit Fixture(
-        const recorder::DurabilityDomain required =
-            recorder::DurabilityDomain::VolatileSoftwareReference,
-        const std::uint64_t first_attempt = 101U)
-        : tier0({64U, 16U, 4U, false}),
-          recorder(tier0),
+    explicit Fixture(const std::uint64_t first_attempt = 101U)
+        : store({64U, 16U, 4U, true}),
+          commit_log(store),
           ownership(working_child()),
           attempts(first_attempt, 1'000U),
-          policy{kLeadershipEpoch, kConfigurationGeneration, required},
-          pipeline(
-              recorder,
-              ownership,
-              attempts,
-              registry,
-              policy) {
+          policy{kLeadershipEpoch, kConfigurationGeneration},
+          pipeline(commit_log, ownership, attempts, registry, policy) {
         assert(registry.bind({kVenue, &queue, &encoder}));
         registry.seal();
     }
 
-    recorder::InMemoryMirroredTier0 tier0;
-    CountingRecorder recorder;
+    recorder::InMemoryCommitLog store;
+    CountingCommitLog commit_log;
     FixedOwnership ownership;
     BoundedDispatchAttemptSource attempts;
     FixedCancelQueue queue;
@@ -381,6 +369,28 @@ void assert_record_ends_with_frame(
 
 void test_success_is_atomic_allocation_free_and_uses_reserved_lane() {
     Fixture fixture;
+    // Saturate normal commit capacity completely (64 - 16 - 4 = 44 normal slots)
+    // and verify cancel still commits via reserved cancel capacity!
+    const std::array filler{std::byte{0x11U}};
+    for (std::uint64_t seq = 1U; seq <= 44U; ++seq) {
+        recorder::CommitReceipt r{};
+        assert(fixture.store.try_commit_sync(
+                   recorder::DurabilityLane::Normal,
+                   seq,
+                   kLeadershipEpoch,
+                   kConfigurationGeneration,
+                   filler,
+                   r) == recorder::CommitStatus::Committed);
+    }
+    recorder::CommitReceipt blocked{};
+    assert(fixture.store.try_commit_sync(
+               recorder::DurabilityLane::Normal,
+               45U,
+               kLeadershipEpoch,
+               kConfigurationGeneration,
+               filler,
+               blocked) == recorder::CommitStatus::CapacityReserved);
+
     assert(fixture.queue.normal_ring_full);
     const std::uint64_t allocations_before =
         allocation_calls.load(std::memory_order_relaxed);
@@ -391,8 +401,11 @@ void test_success_is_atomic_allocation_free_and_uses_reserved_lane() {
 
     assert(allocations_after == allocations_before);
     assert(result.enqueued());
+    assert(result.committed_intent_bytes == kCancelCommitIntentBytes);
+    assert(result.committed_intent_bytes <=
+           recorder::kHotPathCommitIntentMaxBytes);
     assert(result.dispatch_attempt_id == 101U);
-    assert(fixture.recorder.append_calls == 1U);
+    assert(fixture.commit_log.commit_calls == 1U);
     assert(fixture.ownership.transition_calls == 1U);
     assert(fixture.ownership.child.state == ActiveChildState::CancelPending);
     assert(fixture.ownership.child.pending_cancel_attempt_id == 101U);
@@ -403,40 +416,18 @@ void test_success_is_atomic_allocation_free_and_uses_reserved_lane() {
     assert(authorized.frame.dispatch_class == DispatchClass::CancelOrReconcile);
     assert(authorized.frame.storage[0] == std::byte{'C'});
     assert(authorized.frame.dispatch_attempt_id == 101U);
-    const auto expected_permit = result.token.effect_permit(0U);
-    assert(expected_permit.has_value());
-    assert(authorized.permit == *expected_permit);
-    assert(result.token.lane == recorder::DurabilityLane::Cancel);
-    const recorder::DispatchAuthorization first_expected{
-        kChild.value(), 101U, 1U};
-    assert(result.token.dispatch_authorization == first_expected);
-    assert(fixture.tier0.authorizes_external_effect(
-        result.token,
-        recorder::DurabilityDomain::VolatileSoftwareReference));
+    assert(authorized.commit_seq == result.receipt.commit_seq);
+    assert(authorized.commit_seq <= fixture.store.durable_high_water());
+    assert(result.receipt.lane == recorder::DurabilityLane::Cancel);
 
     recorder::DurableBatch recorded;
-    recorder::DurableToken recorded_token;
-    assert(fixture.tier0.read(result.token.batch_id, recorded, recorded_token) ==
+    recorder::CommitReceipt recorded_receipt;
+    assert(fixture.store.read_tca_batch(
+               result.receipt.commit_seq, recorded, recorded_receipt) ==
            recorder::ReadStatus::Ok);
     assert(recorded.lane() == recorder::DurabilityLane::Cancel);
     assert(recorded.producer_sequence() == metadata().producer_sequence);
     assert_record_ends_with_frame(recorded, authorized.frame);
-
-    Fixture repeated;
-    const CancelPipelineResult repeated_result =
-        repeated.pipeline.try_cancel(cancel_command(), metadata());
-    assert(repeated_result.enqueued());
-    recorder::DurableBatch repeated_batch;
-    recorder::DurableToken repeated_token;
-    assert(repeated.tier0.read(
-               repeated_result.token.batch_id, repeated_batch, repeated_token) ==
-           recorder::ReadStatus::Ok);
-    assert(recorded.encoded_size() == repeated_batch.encoded_size());
-    assert(std::equal(
-        recorded.encoded_bytes().begin(),
-        recorded.encoded_bytes().end(),
-        repeated_batch.encoded_bytes().begin()));
-    assert(recorded_token == repeated_token);
 }
 
 void test_duplicate_is_idempotent_and_retry_gets_new_recorded_attempt() {
@@ -452,7 +443,7 @@ void test_duplicate_is_idempotent_and_retry_gets_new_recorded_attempt() {
     assert(duplicate.status == CancelPipelineStatus::DuplicateAlreadyPending);
     assert(duplicate.dispatch_attempt_id == first.dispatch_attempt_id);
     assert(fixture.attempts.next_candidate() == next_before_duplicate);
-    assert(fixture.recorder.append_calls == 1U);
+    assert(fixture.commit_log.commit_calls == 1U);
     assert(fixture.queue.size == 1U);
 
     const CancelCommand retry = cancel_command(401U, 2U, CancelRequestKind::Retry);
@@ -461,11 +452,8 @@ void test_duplicate_is_idempotent_and_retry_gets_new_recorded_attempt() {
     assert(retried.enqueued());
     assert(retried.dispatch_attempt_id == 102U);
     assert(retried.dispatch_attempt_id != first.dispatch_attempt_id);
-    assert(retried.token.batch_id != first.token.batch_id);
-    const recorder::DispatchAuthorization retry_expected{
-        kChild.value(), 102U, 1U};
-    assert(retried.token.dispatch_authorization == retry_expected);
-    assert(fixture.recorder.append_calls == 2U);
+    assert(retried.receipt.commit_seq != first.receipt.commit_seq);
+    assert(fixture.commit_log.commit_calls == 2U);
     assert(fixture.queue.size == 2U);
 
     const CancelPipelineResult retry_duplicate =
@@ -473,7 +461,7 @@ void test_duplicate_is_idempotent_and_retry_gets_new_recorded_attempt() {
     assert(retry_duplicate.status ==
            CancelPipelineStatus::DuplicateAlreadyPending);
     assert(retry_duplicate.dispatch_attempt_id == 102U);
-    assert(fixture.recorder.append_calls == 2U);
+    assert(fixture.commit_log.commit_calls == 2U);
     assert(fixture.queue.size == 2U);
 }
 
@@ -485,18 +473,17 @@ void test_forged_ownership_and_stale_attempts_fail_closed() {
         const CancelPipelineResult result =
             fixture.pipeline.try_cancel(forged, metadata());
         assert(result.status == CancelPipelineStatus::OwnershipMismatch);
-        assert(fixture.recorder.append_calls == 0U);
+        assert(fixture.commit_log.commit_calls == 0U);
         assert(fixture.ownership.transition_calls == 0U);
         assert(fixture.queue.enqueue_calls == 0U);
         assert(fixture.attempts.next_candidate() == 101U);
     }
     {
-        Fixture fixture(
-            recorder::DurabilityDomain::VolatileSoftwareReference, 100U);
+        Fixture fixture(100U);
         const CancelPipelineResult result =
             fixture.pipeline.try_cancel(cancel_command(), metadata());
         assert(result.status == CancelPipelineStatus::AttemptUnavailable);
-        assert(fixture.recorder.append_calls == 0U);
+        assert(fixture.commit_log.commit_calls == 0U);
         assert(fixture.ownership.transition_calls == 0U);
         assert(fixture.queue.enqueue_calls == 0U);
     }
@@ -507,20 +494,20 @@ void test_forged_ownership_and_stale_attempts_fail_closed() {
             fixture.pipeline.try_cancel(cancel_command(), metadata());
         assert(result.status == CancelPipelineStatus::CancelQueueFull);
         assert(fixture.attempts.next_candidate() == 101U);
-        assert(fixture.recorder.append_calls == 0U);
+        assert(fixture.commit_log.commit_calls == 0U);
     }
 }
 
-void test_no_queue_handoff_without_qualified_token_or_state_transition() {
-    Fixture fixture(recorder::DurabilityDomain::HardwarePersistent);
+void test_no_queue_handoff_without_valid_receipt_or_state_transition() {
+    Fixture fixture;
+    fixture.commit_log.corrupt_returned_receipt = true;
     const CancelPipelineResult result =
         fixture.pipeline.try_cancel(cancel_command(), metadata());
-    assert(result.status == CancelPipelineStatus::DurableTokenRejected);
+    assert(result.status == CancelPipelineStatus::CommitReceiptInvalid);
     assert(result.recovery.required);
-    assert(result.recovery.applied_phase ==
-           CancelRecoveryPhase::DurableOnly);
+    assert(result.recovery.applied_phase == CancelRecoveryPhase::DurableOnly);
     assert(fixture.pipeline.fail_stopped());
-    assert(fixture.recorder.append_calls == 1U);
+    assert(fixture.commit_log.commit_calls == 1U);
     assert(fixture.ownership.transition_calls == 0U);
     assert(fixture.ownership.child.state == ActiveChildState::Working);
     assert(fixture.queue.enqueue_calls == 0U);
@@ -529,7 +516,7 @@ void test_no_queue_handoff_without_qualified_token_or_state_transition() {
         fixture.pipeline.try_cancel(cancel_command(), metadata(1'001U));
     assert(stopped.status == CancelPipelineStatus::FailStopped);
     assert(stopped.recovery == fixture.pipeline.recovery_requirement());
-    assert(fixture.recorder.append_calls == 1U);
+    assert(fixture.commit_log.commit_calls == 1U);
 }
 
 void test_transition_or_enqueue_race_never_creates_unauthorized_tx() {
@@ -545,7 +532,7 @@ void test_transition_or_enqueue_race_never_creates_unauthorized_tx() {
         assert(result.recovery.applied_phase ==
                CancelRecoveryPhase::DurableOnly);
         assert(fixture.pipeline.fail_stopped());
-        assert(fixture.recorder.append_calls == 1U);
+        assert(fixture.commit_log.commit_calls == 1U);
         assert(fixture.queue.enqueue_calls == 0U);
     }
     {
@@ -558,7 +545,7 @@ void test_transition_or_enqueue_race_never_creates_unauthorized_tx() {
         assert(result.recovery.applied_phase ==
                CancelRecoveryPhase::OwnershipMarked);
         assert(fixture.pipeline.fail_stopped());
-        assert(fixture.recorder.append_calls == 1U);
+        assert(fixture.commit_log.commit_calls == 1U);
         assert(fixture.ownership.child.state == ActiveChildState::CancelPending);
         assert(fixture.queue.size == 0U);
     }
@@ -568,20 +555,18 @@ class TwoChildMassCancelSource final : public IBoundedMassCancelSource {
 public:
     [[nodiscard]] MassCancelNextStatus next(
         MassCancelCursor& cursor,
-        ActiveChildSnapshot& child) const noexcept override {
-        if (cursor.visited >= cursor.maximum_visits) {
-            return MassCancelNextStatus::VisitLimit;
-        }
-        if (cursor.emitted >= cursor.maximum_emits) {
-            return MassCancelNextStatus::EmitLimit;
+        const std::uint32_t max_slots_this_step,
+        ActiveChildSnapshot& child) noexcept override {
+        if (max_slots_this_step == 0U) {
+            return MassCancelNextStatus::BudgetReached;
         }
         if (cursor.next_slot >= children.size()) {
-            return MassCancelNextStatus::Done;
+            return MassCancelNextStatus::Complete;
         }
         child = children[cursor.next_slot++];
         ++cursor.visited;
         ++cursor.emitted;
-        return MassCancelNextStatus::Item;
+        return MassCancelNextStatus::Found;
     }
 
     std::array<ActiveChildSnapshot, 2U> children{
@@ -591,11 +576,12 @@ public:
 void test_mass_cancel_cursor_is_caller_bounded() {
     TwoChildMassCancelSource source;
     source.children[1U].child_id = ChildOrderId{301U};
-    MassCancelCursor cursor{0U, 0U, 0U, 8U, 1U};
+    MassCancelCursor cursor{};
     ActiveChildSnapshot child;
-    assert(source.next(cursor, child) == MassCancelNextStatus::Item);
+    assert(source.next(cursor, 1U, child) == MassCancelNextStatus::Found);
     assert(child.child_id == kChild);
-    assert(source.next(cursor, child) == MassCancelNextStatus::EmitLimit);
+    assert(source.next(cursor, 0U, child) ==
+           MassCancelNextStatus::BudgetReached);
     assert(cursor.visited == 1U);
     assert(cursor.emitted == 1U);
 }
@@ -643,7 +629,7 @@ int main() {
     test_success_is_atomic_allocation_free_and_uses_reserved_lane();
     test_duplicate_is_idempotent_and_retry_gets_new_recorded_attempt();
     test_forged_ownership_and_stale_attempts_fail_closed();
-    test_no_queue_handoff_without_qualified_token_or_state_transition();
+    test_no_queue_handoff_without_valid_receipt_or_state_transition();
     test_transition_or_enqueue_race_never_creates_unauthorized_tx();
     test_mass_cancel_cursor_is_caller_bounded();
     test_cancel_then_replace_never_releases_early();

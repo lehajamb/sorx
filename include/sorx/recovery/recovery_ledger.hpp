@@ -15,7 +15,7 @@ namespace sorx::recovery {
 inline constexpr std::uint16_t kRecoveryCheckpointVersion = 1U;
 
 struct ReplayAnchor final {
-    std::uint64_t through_batch_id{};
+    recorder::CommitSeq through_commit_seq{};
     std::uint64_t producer_sequence_high_water{};
     recorder::HashChainDigest chain_hash{};
 };
@@ -30,8 +30,6 @@ struct RecoveryConfiguration final {
     std::uint64_t configuration_generation{};
     std::uint64_t candidate_table_generation{};
     std::uint64_t risk_generation{};
-    recorder::DurabilityDomain required_domain{
-        recorder::DurabilityDomain::HardwarePersistent};
     ReplayAnchor replay_anchor{};
 };
 
@@ -43,15 +41,14 @@ enum class ReplayStatus : std::uint8_t {
     InvalidBatch,
     InvalidRecordSet,
     CanonicalDecodeFailed,
-    TokenMismatch,
+    ReceiptMismatch,
     IntegrityFailure,
     ChainDiscontinuity,
-    BatchSequenceRegression,
+    CommitSequenceRegression,
     ProducerSequenceRegression,
     LeadershipEpochMismatch,
     ConfigurationMismatch,
     GenerationMismatch,
-    DomainMismatch,
     CapacityExceeded,
     DuplicateConflict,
     RiskKernelRejected,
@@ -67,7 +64,7 @@ struct ReplayResult final {
         dataplane::RecoveryImportStatus::InvalidReservation};
     fastpath::RecoveryCommitPhase observed_crash_phase{
         fastpath::RecoveryCommitPhase::None};
-    std::uint64_t batch_id{};
+    recorder::CommitSeq commit_seq{};
     ParentOrderId parent{};
     std::uint16_t child_count{};
 
@@ -129,7 +126,7 @@ enum class CheckpointRestoreStatus : std::uint8_t {
 
 struct CheckpointRestoreResult final {
     CheckpointRestoreStatus status{CheckpointRestoreStatus::NotReady};
-    std::uint64_t replay_through_batch_id{};
+    recorder::CommitSeq replay_through_commit_seq{};
     std::size_t restored_parents{};
     std::size_t restored_risk_clients{};
     std::size_t restored_risk_dedupe_entries{};
@@ -140,7 +137,7 @@ struct RecoveryMetadata final {
     bool fail_stopped{};
     bool checkpoint_restored{};
     bool recovery_only{};
-    std::uint64_t replayed_through_batch_id{};
+    recorder::CommitSeq replayed_through_commit_seq{};
     std::uint64_t producer_sequence_high_water{};
     recorder::HashChainDigest latest_chain_hash{};
     std::size_t active_parents{};
@@ -151,9 +148,8 @@ struct RecoveryMetadata final {
     risk::RiskKernelMetadata risk{};
 };
 
-// Unified v1 recovery coordinator for canonical DispatchPipeline batches and
-// binary checkpoints. Replay reconstructs risk and route state without any
-// venue encoder, queue, or transmit capability.
+// Unified v1 recovery coordinator for committed DispatchPipeline receipts +
+// audit/replay batches and binary checkpoints.
 class RecoveryLedger final {
 public:
     RecoveryLedger(
@@ -171,7 +167,7 @@ public:
     [[nodiscard]] bool fail_stopped() const noexcept;
 
     [[nodiscard]] ReplayResult replay_dispatch_batch(
-        const recorder::DurableToken& token,
+        const recorder::CommitReceipt& receipt,
         const recorder::DurableBatch& batch,
         fastpath::RecoveryCommitPhase observed_crash_phase) noexcept;
 

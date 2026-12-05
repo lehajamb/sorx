@@ -2,15 +2,15 @@
 
 namespace sorx::fastpath {
 
-TokenGatedOrderEntrySession::TokenGatedOrderEntrySession(
-    const TokenGatePolicy policy,
-    const recorder::IFlightRecorder& flight_recorder,
+CommitGatedOrderEntrySession::CommitGatedOrderEntrySession(
+    const CommitGatePolicy policy,
+    const recorder::ICommitLog& commit_log,
     IFrameTransport& transport) noexcept
-    : policy_(policy), recorder_(&flight_recorder), transport_(&transport) {}
+    : policy_(policy), commit_log_(&commit_log), transport_(&transport) {}
 
-SendResult TokenGatedOrderEntrySession::try_send(
+SendResult CommitGatedOrderEntrySession::try_send(
     const EncodedFrame& frame,
-    const recorder::DurableEffectPermit& permit) noexcept {
+    const recorder::CommitSeq commit_seq) noexcept {
     if (!frame.valid()) {
         return SendResult::InvalidFrame;
     }
@@ -24,22 +24,14 @@ SendResult TokenGatedOrderEntrySession::try_send(
     if (attempt_replayed_or_too_old(frame.dispatch_attempt_id)) {
         return SendResult::DuplicateOrExpiredAttempt;
     }
-    if (recorder_ == nullptr || transport_ == nullptr ||
-        permit.leadership_epoch != frame.leadership_epoch ||
-        permit.configuration_generation != frame.configuration_generation ||
-        !permit.authorizes_external_effect(
-            frame.venue_id,
-            frame.child_id,
-            frame.dispatch_attempt_id,
-            frame.venue_session_id,
-            frame.venue_session_epoch,
-            frame.ownership_generation,
-            static_cast<std::uint8_t>(frame.dispatch_class),
-            frame.bytes()) ||
-        !recorder_->authorizes_external_effect(
-            permit,
-            policy_.required_domain)) {
-        return SendResult::MissingOrInvalidDurableToken;
+    if (commit_log_ == nullptr || transport_ == nullptr ||
+        commit_seq == recorder::kInvalidCommitSeq ||
+        commit_seq > commit_log_->durable_high_water() ||
+        (policy_.leadership_epoch != 0U &&
+         frame.leadership_epoch != policy_.leadership_epoch) ||
+        (policy_.configuration_generation != 0U &&
+         frame.configuration_generation != policy_.configuration_generation)) {
+        return SendResult::MissingOrUncommittedSeq;
     }
 
     switch (transport_->try_transmit(frame.bytes())) {
@@ -58,16 +50,16 @@ SendResult TokenGatedOrderEntrySession::try_send(
 }
 
 std::uint64_t
-TokenGatedOrderEntrySession::last_transmitted_attempt_id() const noexcept {
+CommitGatedOrderEntrySession::last_transmitted_attempt_id() const noexcept {
     return last_transmitted_attempt_id_;
 }
 
 std::uint64_t
-TokenGatedOrderEntrySession::highest_transmitted_attempt_id() const noexcept {
+CommitGatedOrderEntrySession::highest_transmitted_attempt_id() const noexcept {
     return highest_transmitted_attempt_id_;
 }
 
-bool TokenGatedOrderEntrySession::attempt_replayed_or_too_old(
+bool CommitGatedOrderEntrySession::attempt_replayed_or_too_old(
     const std::uint64_t attempt_id) const noexcept {
     static_assert(
         (kAttemptReplayWindow & (kAttemptReplayWindow - 1U)) == 0U);
@@ -84,7 +76,7 @@ bool TokenGatedOrderEntrySession::attempt_replayed_or_too_old(
     return transmitted_attempts_[slot] == attempt_id;
 }
 
-void TokenGatedOrderEntrySession::mark_attempt_transmitted(
+void CommitGatedOrderEntrySession::mark_attempt_transmitted(
     const std::uint64_t attempt_id) noexcept {
     const std::size_t slot = static_cast<std::size_t>(attempt_id) &
         (kAttemptReplayWindow - 1U);

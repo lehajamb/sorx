@@ -432,34 +432,11 @@ public:
 void saturate(VenueTxQueues& queues) {
     constexpr std::uint64_t kFirst = 10'000U;
     const EncodedFrame filler = synthetic_frame(kFirst);
-    recorder::DurableBatch batch(recorder::DurabilityLane::Normal, 999U);
-    batch.set_leadership_epoch(kLeadershipEpoch);
-    batch.set_configuration_generation(kConfigurationGeneration);
-    assert(batch.set_dispatch_authorization({kFirst, kFirst, 1U}));
-    assert(batch.try_add_external_effect_authorization(
-        filler.venue_id,
-        filler.child_id,
-        filler.dispatch_attempt_id,
-        filler.venue_session_id,
-        filler.venue_session_epoch,
-        filler.ownership_generation,
-        static_cast<std::uint8_t>(filler.dispatch_class),
-        filler.bytes()));
-    const std::array payload{std::byte{0x55U}};
-    assert(batch.try_append_record(1U, 1U, payload));
-    recorder::InMemoryMirroredTier0 reference({8U, 1U, 1U, false});
-    recorder::CompletionSlot completion;
-    assert(reference.try_append(batch, completion) ==
-           recorder::AppendStatus::Committed);
-    const auto token = completion.token();
-    assert(token.has_value());
-    const auto permit = token->effect_permit(0U);
-    assert(permit.has_value());
     for (std::uint64_t offset = 0U;
          offset < kNormalVenueQueueCapacity;
          ++offset) {
         static_cast<void>(offset);
-        assert(queues.try_enqueue_normal(filler, *permit));
+        assert(queues.try_enqueue_normal(filler, 1U));
     }
     assert(queues.normal_available_approx() == 0U);
 }
@@ -469,12 +446,13 @@ enum class RecorderFault : std::uint8_t {
     MutateRisk,
     MutateRoute,
     SaturateVenueOne,
+    CorruptReturnedReceipt,
 };
 
-class FaultInjectingRecorder final : public recorder::IFlightRecorder {
+class FaultInjectingRecorder final : public recorder::ICommitLog {
 public:
     FaultInjectingRecorder(
-        recorder::IFlightRecorder& inner,
+        recorder::InMemoryCommitLog& inner,
         risk::RiskKernel& risk_kernel,
         RouteKernel& route_kernel,
         VenueTxQueues& venue_one) noexcept
@@ -483,13 +461,22 @@ public:
           route_kernel_(&route_kernel),
           venue_one_(&venue_one) {}
 
-    [[nodiscard]] recorder::AppendStatus try_append(
-        const recorder::DurableBatch& batch,
-        recorder::CompletionSlot& completion) noexcept override {
+    [[nodiscard]] recorder::CommitStatus try_commit_sync(
+        const recorder::DurabilityLane lane,
+        const std::uint64_t producer_sequence,
+        const std::uint64_t leadership_epoch,
+        const std::uint64_t configuration_generation,
+        const std::span<const std::byte> intent_bytes,
+        recorder::CommitReceipt& receipt) noexcept override {
         ++append_calls;
-        const recorder::AppendStatus status =
-            inner_->try_append(batch, completion);
-        if (status == recorder::AppendStatus::Committed && !fault_fired) {
+        const recorder::CommitStatus status = inner_->try_commit_sync(
+            lane,
+            producer_sequence,
+            leadership_epoch,
+            configuration_generation,
+            intent_bytes,
+            receipt);
+        if (status == recorder::CommitStatus::Committed && !fault_fired) {
             fault_fired = true;
             switch (fault) {
                 case RecorderFault::None:
@@ -504,54 +491,59 @@ public:
                     saturate(*venue_one_);
                     mutation_succeeded = true;
                     break;
+                case RecorderFault::CorruptReturnedReceipt:
+                    receipt.payload_crc32c ^= 1U;
+                    mutation_succeeded = true;
+                    break;
             }
         }
         return status;
     }
 
-    [[nodiscard]] bool authorizes_external_effect(
-        const recorder::DurableToken& token,
-        const recorder::DurabilityDomain required) const noexcept override {
-        return inner_->authorizes_external_effect(token, required);
-    }
-    [[nodiscard]] bool authorizes_external_effect(
-        const recorder::DurableEffectPermit& permit,
-        const recorder::DurabilityDomain required) const noexcept override {
-        return inner_->authorizes_external_effect(permit, required);
+    [[nodiscard]] recorder::CommitSeq durable_high_water()
+        const noexcept override {
+        return inner_->durable_high_water();
     }
 
-    [[nodiscard]] recorder::ReadStatus read(
-        const std::uint64_t batch_id,
-        recorder::DurableBatch& batch,
-        recorder::DurableToken& token) const noexcept override {
-        return inner_->read(batch_id, batch, token);
+    [[nodiscard]] recorder::ReadStatus read_intent(
+        const recorder::CommitSeq seq,
+        const std::span<std::byte> destination,
+        std::size_t& actual_size,
+        recorder::CommitReceipt& receipt) const noexcept override {
+        return inner_->read_intent(seq, destination, actual_size, receipt);
     }
 
     [[nodiscard]] recorder::ReplayStatus replay(
         const recorder::ReplayRange range,
-        recorder::IReplaySink& sink) const noexcept override {
+        recorder::ICommitReplaySink& sink) const noexcept override {
         return inner_->replay(range, sink);
     }
 
     [[nodiscard]] recorder::AcknowledgeStatus acknowledge(
-        const std::uint64_t through) noexcept override {
+        const recorder::CommitSeq through) noexcept override {
         return inner_->acknowledge(through);
     }
 
-    [[nodiscard]] recorder::DrainStatus drain_to_tier1(
-        const recorder::ReplayRange range,
-        recorder::ITier1SegmentSink& sink) noexcept override {
-        return inner_->drain_to_tier1(range, sink);
+    [[nodiscard]] bool captures_tca_batches() const noexcept override {
+        return inner_->captures_tca_batches();
     }
 
-    [[nodiscard]] recorder::FlightRecorderMetadata metadata()
+    void export_tca_batch(
+        const recorder::CommitReceipt& receipt,
+        const recorder::DurableBatch& batch) noexcept override {
+        inner_->export_tca_batch(receipt, batch);
+    }
+
+    [[nodiscard]] recorder::ReadStatus read_tca_batch(
+        const recorder::CommitSeq seq,
+        recorder::DurableBatch& batch,
+        recorder::CommitReceipt& receipt) const noexcept override {
+        return inner_->read_tca_batch(seq, batch, receipt);
+    }
+
+    [[nodiscard]] recorder::CommitLogMetadata metadata()
         const noexcept override {
         return inner_->metadata();
-    }
-
-    [[nodiscard]] recorder::DurabilityDomain durability_domain()
-        const noexcept override {
-        return inner_->durability_domain();
     }
 
     RecorderFault fault{RecorderFault::None};
@@ -560,73 +552,60 @@ public:
     std::uint64_t append_calls{};
 
 private:
-    recorder::IFlightRecorder* inner_{};
+    recorder::InMemoryCommitLog* inner_{};
     risk::RiskKernel* risk_kernel_{};
     RouteKernel* route_kernel_{};
     VenueTxQueues* venue_one_{};
 };
 
-class MissingTokenRecorder final : public recorder::IFlightRecorder {
+class MissingReceiptCommitLog final : public recorder::ICommitLog {
 public:
-    [[nodiscard]] recorder::AppendStatus try_append(
-        const recorder::DurableBatch&,
-        recorder::CompletionSlot&) noexcept override {
-        ++append_calls;
-        return recorder::AppendStatus::Committed;
-    }
-
-    [[nodiscard]] bool authorizes_external_effect(
-        const recorder::DurableToken&,
-        const recorder::DurabilityDomain) const noexcept override {
-        return false;
-    }
-    [[nodiscard]] bool authorizes_external_effect(
-        const recorder::DurableEffectPermit&,
-        const recorder::DurabilityDomain) const noexcept override {
-        return false;
-    }
-
-    [[nodiscard]] recorder::ReadStatus read(
+    [[nodiscard]] recorder::CommitStatus try_commit_sync(
+        recorder::DurabilityLane,
         std::uint64_t,
-        recorder::DurableBatch&,
-        recorder::DurableToken&) const noexcept override {
-        return recorder::ReadStatus::InvalidBatchId;
+        std::uint64_t,
+        std::uint64_t,
+        std::span<const std::byte>,
+        recorder::CommitReceipt& receipt) noexcept override {
+        ++append_calls;
+        receipt = {};
+        return recorder::CommitStatus::Committed;
+    }
+
+    [[nodiscard]] recorder::CommitSeq durable_high_water()
+        const noexcept override {
+        return 0U;
+    }
+
+    [[nodiscard]] recorder::ReadStatus read_intent(
+        recorder::CommitSeq,
+        std::span<std::byte>,
+        std::size_t&,
+        recorder::CommitReceipt&) const noexcept override {
+        return recorder::ReadStatus::InvalidCommitSeq;
     }
 
     [[nodiscard]] recorder::ReplayStatus replay(
         recorder::ReplayRange,
-        recorder::IReplaySink&) const noexcept override {
+        recorder::ICommitReplaySink&) const noexcept override {
         return recorder::ReplayStatus::Empty;
     }
 
     [[nodiscard]] recorder::AcknowledgeStatus acknowledge(
-        std::uint64_t) noexcept override {
-        return recorder::AcknowledgeStatus::InvalidBatchId;
+        recorder::CommitSeq) noexcept override {
+        return recorder::AcknowledgeStatus::InvalidCommitSeq;
     }
 
-    [[nodiscard]] recorder::DrainStatus drain_to_tier1(
-        recorder::ReplayRange,
-        recorder::ITier1SegmentSink&) noexcept override {
-        return recorder::DrainStatus::Empty;
-    }
-
-    [[nodiscard]] recorder::FlightRecorderMetadata metadata()
+    [[nodiscard]] recorder::CommitLogMetadata metadata()
         const noexcept override {
         return {};
-    }
-
-    [[nodiscard]] recorder::DurabilityDomain durability_domain()
-        const noexcept override {
-        return recorder::DurabilityDomain::VolatileSoftwareReference;
     }
 
     std::uint64_t append_calls{};
 };
 
 struct Fixture final {
-    explicit Fixture(
-        const recorder::DurabilityDomain required_domain =
-            recorder::DurabilityDomain::VolatileSoftwareReference)
+    Fixture()
         : candidates(candidate_table()),
           route_configuration(make_route_configuration()),
           route_kernel(
@@ -638,14 +617,14 @@ struct Fixture final {
           clients(client_configuration()),
           risk_kernel(
               make_risk_configuration(), accounts, clients, restricted),
-          tier0({64U, 4U, 4U, false}),
+          tier0({64U, 4U, 4U, true}),
           recorder(tier0, risk_kernel, route_kernel, venue_one),
           pipeline(
               risk_kernel,
               route_kernel,
               recorder,
               registry,
-              {kLeadershipEpoch, kConfigurationGeneration, required_domain}) {
+              {kLeadershipEpoch, kConfigurationGeneration}) {
         assert(registry.register_venue(kVenueOne, venue_one, encoder_one) ==
                VenueRegistrationStatus::Registered);
         assert(registry.register_venue(kVenueTwo, venue_two, encoder_two) ==
@@ -660,7 +639,7 @@ struct Fixture final {
     std::array<risk::ClientRiskConfig, 1U> clients;
     std::array<InstrumentId, 0U> restricted{};
     risk::RiskKernel risk_kernel;
-    recorder::InMemoryMirroredTier0 tier0;
+    recorder::InMemoryCommitLog tier0;
     VenueTxQueues venue_one;
     VenueTxQueues venue_two;
     DeterministicEncoder encoder_one;
@@ -938,8 +917,9 @@ void assert_no_committed_state(const Fixture& fixture) {
     Fixture& fixture,
     const DispatchPipelineResult& result) {
     recorder::DurableBatch batch;
-    recorder::DurableToken token;
-    assert(fixture.tier0.read(result.token.batch_id, batch, token) ==
+    recorder::CommitReceipt receipt;
+    assert(fixture.tier0.read_tca_batch(
+               result.receipt.commit_seq, batch, receipt) ==
            recorder::ReadStatus::Ok);
     const auto record = batch.record(1U);
     assert(record.has_value());
@@ -964,9 +944,13 @@ void assert_batch_is_complete(
     Fixture& fixture,
     const DispatchPipelineResult& result,
     RecordedFrames& recorded) {
+    assert(result.committed_intent_bytes == kTwoChildDispatchIntentBytes);
+    assert(result.committed_intent_bytes <=
+           recorder::kHotPathCommitIntentMaxBytes);
     recorder::DurableBatch batch;
-    recorder::DurableToken token;
-    assert(fixture.tier0.read(result.token.batch_id, batch, token) ==
+    recorder::CommitReceipt receipt;
+    assert(fixture.tier0.read_tca_batch(
+               result.receipt.commit_seq, batch, receipt) ==
            recorder::ReadStatus::Ok);
     assert(batch.record_count() == 5U);
     const std::array expected_types{
@@ -992,9 +976,9 @@ void assert_batch_is_complete(
     assert(recorded.sizes[1U] == 45U);
     assert(recorded.bytes[0U][0U] == std::byte{0x4eU});
     assert(recorded.bytes[1U][0U] == std::byte{0x4eU});
-    assert(token == result.token);
+    assert(receipt == result.receipt);
     const recorder::DispatchAuthorization expected_authorization{1U, 1U, 2U};
-    assert(token.dispatch_authorization == expected_authorization);
+    assert(batch.dispatch_authorization() == expected_authorization);
 }
 
 void test_success_one_append_exact_frames_and_conservation() {
@@ -1331,16 +1315,17 @@ void assert_recovery_batch_readable(
     const DispatchPipelineResult& result) {
     assert(result.recovery.required);
     assert(result.recovery.durable_locator_complete);
-    assert(result.recovery.durable_batch_id == result.token.batch_id);
-    assert(result.recovery.producer_sequence == result.token.producer_sequence);
-    assert(result.recovery.batch_hash == result.token.batch_hash);
+    assert(result.recovery.commit_seq == result.receipt.commit_seq);
+    assert(result.recovery.producer_sequence ==
+           result.receipt.producer_sequence);
+    assert(result.recovery.record_hash == result.receipt.record_hash);
     recorder::DurableBatch batch;
-    recorder::DurableToken token;
-    assert(fixture.tier0.read(
-               result.recovery.durable_batch_id, batch, token) ==
+    recorder::CommitReceipt receipt;
+    assert(fixture.tier0.read_tca_batch(
+               result.recovery.commit_seq, batch, receipt) ==
            recorder::ReadStatus::Ok);
     assert(batch.record_count() == 5U);
-    assert(token == result.token);
+    assert(receipt == result.receipt);
 }
 
 void test_posttoken_risk_commit_mismatch_is_durable_only_failstop() {
@@ -1445,7 +1430,7 @@ void test_queue_ownership_violation_latches_both_commits() {
     assert_recovery_batch_readable(fixture, result);
 }
 
-void test_missing_token_is_explicit_incomplete_locator_failstop() {
+void test_missing_receipt_is_explicit_incomplete_locator_failstop() {
     const auto candidates = candidate_table();
     const CoreConfiguration route_configuration = make_route_configuration();
     RouteKernel route_kernel(
@@ -1458,7 +1443,7 @@ void test_missing_token_is_explicit_incomplete_locator_failstop() {
     const std::array<InstrumentId, 0U> restricted{};
     risk::RiskKernel risk_kernel(
         make_risk_configuration(), accounts, clients, restricted);
-    MissingTokenRecorder recorder;
+    MissingReceiptCommitLog commit_log;
     VenueTxQueues venue_one;
     VenueTxQueues venue_two;
     DeterministicEncoder encoder_one;
@@ -1472,26 +1457,24 @@ void test_missing_token_is_explicit_incomplete_locator_failstop() {
     DispatchPipeline pipeline(
         risk_kernel,
         route_kernel,
-        recorder,
+        commit_log,
         registry,
-        {kLeadershipEpoch,
-         kConfigurationGeneration,
-         recorder::DurabilityDomain::VolatileSoftwareReference});
+        {kLeadershipEpoch, kConfigurationGeneration});
     const auto views = live_views();
     const DispatchPipelineResult result = pipeline.try_dispatch(
         make_command(), make_parent(), views, metadata());
-    assert(result.status == DispatchPipelineStatus::DurableTokenUnavailable);
+    assert(result.status == DispatchPipelineStatus::CommitReceiptInvalid);
     assert(result.recovery.required);
     assert(!result.recovery.durable_locator_complete);
-    assert(result.recovery.durable_batch_id == 0U);
+    assert(result.recovery.commit_seq == 0U);
     assert(result.recovery.producer_sequence == metadata().producer_sequence);
     assert(result.recovery.applied_phase == RecoveryCommitPhase::DurableOnly);
     assert(std::all_of(
-        result.recovery.batch_hash.begin(),
-        result.recovery.batch_hash.end(),
+        result.recovery.record_hash.begin(),
+        result.recovery.record_hash.end(),
         [](const std::byte value) noexcept { return value == std::byte{}; }));
     assert(pipeline.fail_stopped());
-    assert(recorder.append_calls == 1U);
+    assert(commit_log.append_calls == 1U);
     assert(risk_kernel.metadata().active_parents == 0U);
     assert(route_kernel.active_parent_count() == 0U);
     assert(venue_one.normal_size_approx() == 0U);
@@ -1499,20 +1482,68 @@ void test_missing_token_is_explicit_incomplete_locator_failstop() {
     const DispatchPipelineResult stopped = pipeline.try_dispatch(
         make_command(), make_parent(), views, metadata(92U, 1'060U));
     assert(stopped.status == DispatchPipelineStatus::FailStopped);
-    assert(recorder.append_calls == 1U);
+    assert(commit_log.append_calls == 1U);
 }
 
-void test_token_domain_and_dual_durable_failures_latch_recovery() {
-    const auto views = live_views();
-    Fixture fixture(recorder::DurabilityDomain::HardwarePersistent);
-    const DispatchPipelineResult result = fixture.pipeline.try_dispatch(
-        make_command(), make_parent(), views, metadata());
-    assert(result.status == DispatchPipelineStatus::DurableTokenRejected);
-    assert(result.recovery.required);
-    assert(result.recovery.applied_phase ==
-           RecoveryCommitPhase::DurableOnly);
-    assert_recovery_batch_readable(fixture, result);
-    assert_no_committed_state(fixture);
+void test_corrupt_receipt_and_ring_fram_hot_path_zero_alloc() {
+    {
+        const auto views = live_views();
+        Fixture fixture;
+        fixture.recorder.fault = RecorderFault::CorruptReturnedReceipt;
+        const DispatchPipelineResult result = fixture.pipeline.try_dispatch(
+            make_command(), make_parent(), views, metadata());
+        assert(result.status == DispatchPipelineStatus::CommitReceiptInvalid);
+        assert(result.recovery.required);
+        assert(result.recovery.applied_phase == RecoveryCommitPhase::DurableOnly);
+        assert_no_committed_state(fixture);
+    }
+    {
+        // End-to-end 2-child dispatch + TxOwner poll over RingFramCommitLog:
+        // verifies <= 128 B hot-path intent record and zero heap allocations.
+        const auto candidates = candidate_table();
+        const CoreConfiguration route_configuration = make_route_configuration();
+        RouteKernel route_kernel(
+            route_configuration,
+            *candidates,
+            AdaptivePolicyMode::Optional,
+            WireIdentityMode::ReferenceGeneric);
+        const auto accounts = account_configuration();
+        const auto clients = client_configuration();
+        const std::array<InstrumentId, 0U> restricted{};
+        risk::RiskKernel risk_kernel(
+            make_risk_configuration(), accounts, clients, restricted);
+        recorder::RingFramCommitLog fram_log({16U, 4U, 2U, false});
+        VenueTxQueues venue_one;
+        VenueTxQueues venue_two;
+        DeterministicEncoder encoder_one;
+        DeterministicEncoder encoder_two;
+        FixedVenueRegistry registry;
+        assert(registry.register_venue(kVenueOne, venue_one, encoder_one) ==
+               VenueRegistrationStatus::Registered);
+        assert(registry.register_venue(kVenueTwo, venue_two, encoder_two) ==
+               VenueRegistrationStatus::Registered);
+        assert(registry.seal());
+        DispatchPipeline pipeline(
+            risk_kernel,
+            route_kernel,
+            fram_log,
+            registry,
+            {kLeadershipEpoch, kConfigurationGeneration});
+        const auto views = live_views();
+        DispatchPipelineResult dispatched;
+        {
+            allocation_probe::Scope probe;
+            dispatched = pipeline.try_dispatch(
+                make_command(), make_parent(), views, metadata());
+            assert(probe.allocations() == 0U);
+        }
+        assert(dispatched.dispatched());
+        assert(dispatched.child_count == 2U);
+        assert(dispatched.committed_intent_bytes ==
+               kTwoChildDispatchIntentBytes);
+        assert(dispatched.committed_intent_bytes <= 128U);
+        assert(fram_log.durable_high_water() == 1U);
+    }
 }
 
 
@@ -1535,38 +1566,19 @@ public:
 };
 
 
-[[nodiscard]] recorder::DurableToken make_token(
-    recorder::InMemoryMirroredTier0& recorder,
-    const std::span<const EncodedFrame> frames,
+[[nodiscard]] recorder::CommitSeq commit_test_intent(
+    recorder::ICommitLog& commit_log,
+    const recorder::DurabilityLane lane = recorder::DurabilityLane::Normal,
     const std::uint64_t producer_sequence = 1U) {
-    assert(!frames.empty());
-    recorder::DurableBatch batch(
-        recorder::DurabilityLane::Cancel, producer_sequence);
-    batch.set_leadership_epoch(kLeadershipEpoch);
-    batch.set_configuration_generation(kConfigurationGeneration);
-    assert(batch.set_dispatch_authorization(
-        {frames.front().child_id,
-         frames.front().dispatch_attempt_id,
-         static_cast<std::uint32_t>(frames.size())}));
-    for (const EncodedFrame& encoded : frames) {
-        assert(batch.try_add_external_effect_authorization(
-            encoded.venue_id,
-            encoded.child_id,
-            encoded.dispatch_attempt_id,
-            encoded.venue_session_id,
-            encoded.venue_session_epoch,
-            encoded.ownership_generation,
-            static_cast<std::uint8_t>(encoded.dispatch_class),
-            encoded.bytes()));
-    }
-    const std::array payload{std::byte{0x55U}};
-    assert(batch.try_append_record(1U, 1U, payload));
-    recorder::CompletionSlot completion;
-    assert(recorder.try_append(batch, completion) ==
-           recorder::AppendStatus::Committed);
-    const auto token = completion.token();
-    assert(token.has_value());
-    return *token;
+    const std::array payload{std::byte{0x55U}, std::byte{0xAAU}};
+    const recorder::CommitSeq seq = commit_log.commit_sync(
+        payload,
+        lane,
+        producer_sequence,
+        kLeadershipEpoch,
+        kConfigurationGeneration);
+    assert(seq != recorder::kInvalidCommitSeq);
+    return seq;
 }
 
 [[nodiscard]] EncodedFrame frame(
@@ -1617,7 +1629,7 @@ void test_permissive_risk_helpers_enable_pure_routing_unit_tests() {
         clients,
         restricted);
 
-    recorder::InMemoryMirroredTier0 tier0({16U, 4U, 4U, false});
+    recorder::InMemoryCommitLog commit_log({16U, 4U, 4U, true});
     VenueTxQueues one;
     VenueTxQueues two;
     DeterministicEncoder enc_one;
@@ -1632,19 +1644,18 @@ void test_permissive_risk_helpers_enable_pure_routing_unit_tests() {
     DispatchPipeline pipeline(
         risk_kernel,
         route_kernel,
-        tier0,
+        commit_log,
         registry,
-        {kLeadershipEpoch,
-         kConfigurationGeneration,
-         recorder::DurabilityDomain::VolatileSoftwareReference});
+        {kLeadershipEpoch, kConfigurationGeneration});
     const auto views = live_views();
     const DispatchPipelineResult result = pipeline.try_dispatch(
         make_command(), make_parent(), views, metadata());
     assert(result.dispatched());
     assert(result.child_count == 2U);
+    assert(result.committed_intent_bytes <= 128U);
 }
 
-void test_successful_dispatch_reaches_both_token_gated_sessions() {
+void test_successful_dispatch_reaches_both_commit_gated_sessions() {
     Fixture fixture;
     const auto views = live_views();
     const DispatchPipelineResult result = fixture.pipeline.try_dispatch(
@@ -1653,24 +1664,22 @@ void test_successful_dispatch_reaches_both_token_gated_sessions() {
 
     CountingTransport transport_one;
     CountingTransport transport_two;
-    TokenGatedOrderEntrySession session_one(
-        {kVenueOne.value(),
-         recorder::DurabilityDomain::VolatileSoftwareReference,
-         1U,
-         1U},
+    CommitGatedOrderEntrySession session_one(
+        {kVenueOne.value(), 1U, 1U, kLeadershipEpoch, kConfigurationGeneration},
         fixture.recorder,
         transport_one);
-    TokenGatedOrderEntrySession session_two(
-        {kVenueTwo.value(),
-         recorder::DurabilityDomain::VolatileSoftwareReference,
-         1U,
-         1U},
+    CommitGatedOrderEntrySession session_two(
+        {kVenueTwo.value(), 1U, 1U, kLeadershipEpoch, kConfigurationGeneration},
         fixture.recorder,
         transport_two);
     TxOwner owner_one(fixture.venue_one, session_one);
     TxOwner owner_two(fixture.venue_two, session_two);
-    assert(owner_one.poll_once() == TxPollResult::SentNormal);
-    assert(owner_two.poll_once() == TxPollResult::SentNormal);
+    {
+        allocation_probe::Scope probe;
+        assert(owner_one.poll_once() == TxPollResult::SentNormal);
+        assert(owner_two.poll_once() == TxPollResult::SentNormal);
+        assert(probe.allocations() == 0U);
+    }
     assert(transport_one.calls == 1U);
     assert(transport_two.calls == 1U);
     assert(owner_one.statistics().sent_normal == 1U);
@@ -1680,30 +1689,26 @@ void test_successful_dispatch_reaches_both_token_gated_sessions() {
 void assert_recovery_locator(
     const TxRecoveryRequirement& recovery,
     const EncodedFrame& failed,
-    const recorder::DurableEffectPermit& permit,
+    const recorder::CommitSeq commit_seq,
+    const recorder::DurabilityLane lane,
     const SendResult rejection) {
     assert(recovery.required);
-    assert(recovery.durable_batch_id == permit.batch_id);
-    assert(recovery.producer_sequence == permit.producer_sequence);
-    assert(recovery.leadership_epoch == permit.leadership_epoch);
+    assert(recovery.commit_seq == commit_seq);
+    assert(recovery.leadership_epoch == failed.leadership_epoch);
     assert(recovery.configuration_generation ==
-           permit.configuration_generation);
+           failed.configuration_generation);
     assert(recovery.venue_id == failed.venue_id);
     assert(recovery.child_id == failed.child_id);
     assert(recovery.dispatch_attempt_id == failed.dispatch_attempt_id);
     assert(recovery.venue_session_id == failed.venue_session_id);
     assert(recovery.venue_session_epoch == failed.venue_session_epoch);
     assert(recovery.ownership_generation == failed.ownership_generation);
-    assert(recovery.effect_ordinal == permit.effect_ordinal);
-    assert(recovery.lane == permit.lane);
-    assert(recovery.domain == permit.domain);
+    assert(recovery.lane == lane);
     assert(recovery.rejection == rejection);
-    assert(recovery.frame_hash == permit.authorization.frame_hash);
-    assert(recovery.batch_hash == permit.batch_hash);
 }
 
 void test_nonambiguous_normal_rejection_preserves_cancel_lane() {
-    recorder::InMemoryMirroredTier0 recorder({8U, 1U, 1U, false});
+    recorder::InMemoryCommitLog commit_log({8U, 1U, 1U, false});
     const std::array frames{
         frame(
             kVenueOne.value(), 1U, 1U, DispatchClass::NewOrReplace,
@@ -1712,36 +1717,35 @@ void test_nonambiguous_normal_rejection_preserves_cancel_lane() {
             kVenueOne.value(), 2U, 2U,
             DispatchClass::CancelOrReconcile, std::byte{0xccU}),
     };
-    const recorder::DurableToken token = make_token(recorder, frames);
-    auto invalid_normal = *token.effect_permit(0U);
-    const auto cancel_permit = token.effect_permit(1U);
-    assert(cancel_permit.has_value());
-    invalid_normal.batch_hash[0U] ^= std::byte{0x01U};
+    const recorder::CommitSeq cancel_seq = commit_test_intent(
+        commit_log, recorder::DurabilityLane::Cancel, 1U);
+    const recorder::CommitSeq uncommitted_seq =
+        commit_log.durable_high_water() + 5U;
     VenueTxQueues queues;
-    assert(queues.try_enqueue_normal(frames[0U], invalid_normal));
+    assert(queues.try_enqueue_normal(frames[0U], uncommitted_seq));
     CountingTransport transport;
-    TokenGatedOrderEntrySession session(
-        {kVenueOne.value(),
-         recorder::DurabilityDomain::VolatileSoftwareReference,
-         1U,
-         1U},
-        recorder,
+    CommitGatedOrderEntrySession session(
+        {kVenueOne.value(), 1U, 1U, kLeadershipEpoch, kConfigurationGeneration},
+        commit_log,
         transport);
     TxOwner owner(queues, session);
     assert(owner.poll_once() == TxPollResult::RecoveryRequired);
     assert(owner.statistics().last_rejection ==
-           SendResult::MissingOrInvalidDurableToken);
+           SendResult::MissingOrUncommittedSeq);
     assert(owner.recovery_required());
     const TxRecoveryRequirement recovery = owner.recovery_requirement();
     assert_recovery_locator(
-        recovery, frames[0U], invalid_normal,
-        SendResult::MissingOrInvalidDurableToken);
+        recovery,
+        frames[0U],
+        uncommitted_seq,
+        recorder::DurabilityLane::Normal,
+        SendResult::MissingOrUncommittedSeq);
     assert(!recovery.delivery_ambiguous);
     assert(!recovery.session_fatal);
     assert(!recovery.cancel_or_reconcile);
     assert(transport.calls == 0U);
 
-    assert(queues.try_enqueue_cancel(frames[1U], *cancel_permit));
+    assert(queues.try_enqueue_cancel(frames[1U], cancel_seq));
     assert(owner.poll_once() == TxPollResult::SentCancel);
     assert(transport.calls == 1U);
     assert(owner.poll_once() == TxPollResult::RecoveryRequired);
@@ -1749,7 +1753,7 @@ void test_nonambiguous_normal_rejection_preserves_cancel_lane() {
 }
 
 void test_ambiguous_transport_failure_blocks_all_lanes() {
-    recorder::InMemoryMirroredTier0 recorder({8U, 1U, 1U, false});
+    recorder::InMemoryCommitLog commit_log({8U, 1U, 1U, false});
     const std::array frames{
         frame(
             kVenueOne.value(), 10U, 10U, DispatchClass::NewOrReplace,
@@ -1758,26 +1762,26 @@ void test_ambiguous_transport_failure_blocks_all_lanes() {
             kVenueOne.value(), 11U, 11U,
             DispatchClass::CancelOrReconcile, std::byte{0xccU}),
     };
-    const recorder::DurableToken token = make_token(recorder, frames, 2U);
-    const auto normal_permit = token.effect_permit(0U);
-    const auto cancel_permit = token.effect_permit(1U);
-    assert(normal_permit.has_value() && cancel_permit.has_value());
+    const recorder::CommitSeq normal_seq =
+        commit_test_intent(commit_log, recorder::DurabilityLane::Normal, 1U);
+    const recorder::CommitSeq cancel_seq =
+        commit_test_intent(commit_log, recorder::DurabilityLane::Cancel, 2U);
     VenueTxQueues queues;
-    assert(queues.try_enqueue_normal(frames[0U], *normal_permit));
+    assert(queues.try_enqueue_normal(frames[0U], normal_seq));
     CountingTransport transport;
     transport.result = TransportWriteResult::Failed;
-    TokenGatedOrderEntrySession session(
-        {kVenueOne.value(),
-         recorder::DurabilityDomain::VolatileSoftwareReference,
-         1U,
-         1U},
-        recorder,
+    CommitGatedOrderEntrySession session(
+        {kVenueOne.value(), 1U, 1U, kLeadershipEpoch, kConfigurationGeneration},
+        commit_log,
         transport);
     TxOwner owner(queues, session);
     assert(owner.poll_once() == TxPollResult::RecoveryRequired);
     const TxRecoveryRequirement recovery = owner.recovery_requirement();
     assert_recovery_locator(
-        recovery, frames[0U], *normal_permit,
+        recovery,
+        frames[0U],
+        normal_seq,
+        recorder::DurabilityLane::Normal,
         SendResult::TransportFailure);
     assert(recovery.delivery_ambiguous);
     assert(!recovery.session_fatal);
@@ -1785,14 +1789,14 @@ void test_ambiguous_transport_failure_blocks_all_lanes() {
     assert(transport.calls == 1U);
 
     transport.result = TransportWriteResult::Sent;
-    assert(queues.try_enqueue_cancel(frames[1U], *cancel_permit));
+    assert(queues.try_enqueue_cancel(frames[1U], cancel_seq));
     assert(owner.poll_once() == TxPollResult::RecoveryRequired);
     assert(queues.cancel_size_approx() == 1U);
     assert(transport.calls == 1U);
 }
 
 void test_cancel_or_session_failure_blocks_all_lanes() {
-    recorder::InMemoryMirroredTier0 recorder({8U, 1U, 1U, false});
+    recorder::InMemoryCommitLog commit_log({8U, 1U, 1U, false});
     const std::array cancel_frames{
         frame(
             kVenueOne.value(), 20U, 20U,
@@ -1801,24 +1805,18 @@ void test_cancel_or_session_failure_blocks_all_lanes() {
             kVenueOne.value(), 21U, 21U,
             DispatchClass::CancelOrReconcile, std::byte{0xc2U}),
     };
-    const recorder::DurableToken cancel_token =
-        make_token(recorder, cancel_frames, 3U);
-    auto invalid_cancel = *cancel_token.effect_permit(0U);
-    const auto next_cancel = cancel_token.effect_permit(1U);
-    assert(next_cancel.has_value());
-    invalid_cancel.batch_hash[0U] ^= std::byte{0x01U};
+    const recorder::CommitSeq valid_cancel_seq =
+        commit_test_intent(commit_log, recorder::DurabilityLane::Cancel, 1U);
+    const recorder::CommitSeq uncommitted_cancel_seq = 99U;
     VenueTxQueues cancel_queues;
     assert(cancel_queues.try_enqueue_cancel(
-        cancel_frames[0U], invalid_cancel));
+        cancel_frames[0U], uncommitted_cancel_seq));
     assert(cancel_queues.try_enqueue_cancel(
-        cancel_frames[1U], *next_cancel));
+        cancel_frames[1U], valid_cancel_seq));
     CountingTransport cancel_transport;
-    TokenGatedOrderEntrySession cancel_session(
-        {kVenueOne.value(),
-         recorder::DurabilityDomain::VolatileSoftwareReference,
-         1U,
-         1U},
-        recorder,
+    CommitGatedOrderEntrySession cancel_session(
+        {kVenueOne.value(), 1U, 1U, kLeadershipEpoch, kConfigurationGeneration},
+        commit_log,
         cancel_transport);
     TxOwner cancel_owner(cancel_queues, cancel_session);
     assert(cancel_owner.poll_once() == TxPollResult::RecoveryRequired);
@@ -1838,21 +1836,17 @@ void test_cancel_or_session_failure_blocks_all_lanes() {
             kVenueOne.value(), 31U, 31U,
             DispatchClass::CancelOrReconcile, std::byte{0xccU}),
     };
-    const recorder::DurableToken session_token =
-        make_token(recorder, session_frames, 4U);
-    const auto session_normal = session_token.effect_permit(0U);
-    const auto session_cancel = session_token.effect_permit(1U);
-    assert(session_normal.has_value() && session_cancel.has_value());
+    const recorder::CommitSeq session_normal =
+        commit_test_intent(commit_log, recorder::DurabilityLane::Normal, 2U);
+    const recorder::CommitSeq session_cancel =
+        commit_test_intent(commit_log, recorder::DurabilityLane::Cancel, 3U);
     VenueTxQueues session_queues;
     assert(session_queues.try_enqueue_normal(
-        session_frames[0U], *session_normal));
+        session_frames[0U], session_normal));
     CountingTransport session_transport;
-    TokenGatedOrderEntrySession wrong_session(
-        {kVenueOne.value(),
-         recorder::DurabilityDomain::VolatileSoftwareReference,
-         2U,
-         1U},
-        recorder,
+    CommitGatedOrderEntrySession wrong_session(
+        {kVenueOne.value(), 2U, 1U, kLeadershipEpoch, kConfigurationGeneration},
+        commit_log,
         session_transport);
     TxOwner session_owner(session_queues, wrong_session);
     assert(session_owner.poll_once() == TxPollResult::RecoveryRequired);
@@ -1862,14 +1856,15 @@ void test_cancel_or_session_failure_blocks_all_lanes() {
     assert(!session_recovery.delivery_ambiguous);
     assert(session_recovery.rejection == SendResult::WrongVenue);
     assert(session_queues.try_enqueue_cancel(
-        session_frames[1U], *session_cancel));
+        session_frames[1U], session_cancel));
     assert(session_owner.poll_once() == TxPollResult::RecoveryRequired);
     assert(session_queues.cancel_size_approx() == 1U);
     assert(session_transport.calls == 0U);
 }
 
 void test_cancel_priority_survives_normal_saturation() {
-    recorder::InMemoryMirroredTier0 recorder({8U, 1U, 1U, false});
+    // 5 total slots: 3 normal + 1 cancel reserved + 1 reconciliation reserved.
+    recorder::InMemoryCommitLog commit_log({5U, 1U, 1U, false});
     const std::array frames{
         frame(
             kVenueOne.value(), 1U, 1U, DispatchClass::NewOrReplace,
@@ -1878,26 +1873,34 @@ void test_cancel_priority_survives_normal_saturation() {
             kVenueOne.value(), 2U, 2U,
             DispatchClass::CancelOrReconcile, std::byte{0xccU}),
     };
-    const recorder::DurableToken token = make_token(recorder, frames);
-    const auto normal_permit = token.effect_permit(0U);
-    const auto cancel_permit = token.effect_permit(1U);
-    assert(normal_permit.has_value() && cancel_permit.has_value());
+    const recorder::CommitSeq normal_seq =
+        commit_test_intent(commit_log, recorder::DurabilityLane::Normal, 1U);
+    static_cast<void>(
+        commit_test_intent(commit_log, recorder::DurabilityLane::Normal, 2U));
+    static_cast<void>(
+        commit_test_intent(commit_log, recorder::DurabilityLane::Normal, 3U));
+    // Normal commit lane is now completely saturated; cancel still commits!
+    const std::array filler{std::byte{0x11U}};
+    assert(commit_log.commit_sync(
+               filler,
+               recorder::DurabilityLane::Normal,
+               4U,
+               kLeadershipEpoch,
+               kConfigurationGeneration) == recorder::kInvalidCommitSeq);
+    const recorder::CommitSeq cancel_seq =
+        commit_test_intent(commit_log, recorder::DurabilityLane::Cancel, 4U);
+
     VenueTxQueues queues;
     for (std::uint64_t child = 1U; child <= 64U; ++child) {
         static_cast<void>(child);
-        assert(queues.try_enqueue_normal(frames[0U], *normal_permit));
+        assert(queues.try_enqueue_normal(frames[0U], normal_seq));
     }
     assert(queues.normal_available_approx() == 0U);
-    assert(queues.try_enqueue_cancel(
-        frames[1U],
-        *cancel_permit));
+    assert(queues.try_enqueue_cancel(frames[1U], cancel_seq));
     CountingTransport transport;
-    TokenGatedOrderEntrySession session(
-        {kVenueOne.value(),
-         recorder::DurabilityDomain::VolatileSoftwareReference,
-         1U,
-         1U},
-        recorder,
+    CommitGatedOrderEntrySession session(
+        {kVenueOne.value(), 1U, 1U, kLeadershipEpoch, kConfigurationGeneration},
+        commit_log,
         transport);
     TxOwner owner(queues, session);
     assert(owner.poll_once() == TxPollResult::SentCancel);
@@ -1922,9 +1925,9 @@ int main() {
     test_posttoken_route_commit_mismatch_reports_risk_committed();
     test_partial_route_commit_mismatch_reports_remainder_released();
     test_queue_ownership_violation_latches_both_commits();
-    test_missing_token_is_explicit_incomplete_locator_failstop();
-    test_token_domain_and_dual_durable_failures_latch_recovery();
-    test_successful_dispatch_reaches_both_token_gated_sessions();
+    test_missing_receipt_is_explicit_incomplete_locator_failstop();
+    test_corrupt_receipt_and_ring_fram_hot_path_zero_alloc();
+    test_successful_dispatch_reaches_both_commit_gated_sessions();
     test_nonambiguous_normal_rejection_preserves_cancel_lane();
     test_ambiguous_transport_failure_blocks_all_lanes();
     test_cancel_or_session_failure_blocks_all_lanes();
