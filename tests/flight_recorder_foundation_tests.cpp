@@ -65,21 +65,6 @@ using namespace sorx::recorder;
     return *token;
 }
 
-[[nodiscard]] DurableBatch frozen_legacy_batch() {
-    DurableBatch result{DurabilityLane::Cancel, 77U};
-    result.set_leadership_epoch(7U);
-    result.set_configuration_generation(11U);
-    assert(result.set_authorization_envelope_version(
-        AuthorizationEnvelopeVersion::LegacyRangeV0));
-    assert(result.set_dispatch_authorization({123U, 456U, 2U}));
-    const std::array<std::byte, 4U> payload{
-        std::byte{0xdeU}, std::byte{0xadU},
-        std::byte{0xbeU}, std::byte{0xefU}};
-    assert(result.try_append_record(0x7777U, 9U, payload));
-    assert(result.valid());
-    return result;
-}
-
 class CollectingSink final : public IReplaySink {
 public:
     bool on_batch(
@@ -226,59 +211,6 @@ void test_completion_and_token_gate() {
     assert(recorder.try_append(batch(2U), completion) ==
            AppendStatus::Committed);
     assert(completion.token()->batch_id == 2U);
-}
-
-void test_frozen_legacy_envelope_is_replay_only() {
-    InMemoryMirroredTier0 recorder{{4U, 1U, 1U, false}};
-    const DurableBatch legacy = frozen_legacy_batch();
-    const DurableToken token = append(recorder, legacy);
-    assert(token.authorization_envelope_version ==
-           AuthorizationEnvelopeVersion::LegacyRangeV0);
-    assert(token.external_effect_authorizations.count == 0U);
-    assert(token.payload_crc32c == 0x89f95d25U);
-    const HashChainDigest expected_batch_hash{
-        std::byte{0x12U}, std::byte{0x0cU}, std::byte{0x08U},
-        std::byte{0x32U}, std::byte{0xa8U}, std::byte{0x62U},
-        std::byte{0x02U}, std::byte{0xe3U}, std::byte{0x87U},
-        std::byte{0x5cU}, std::byte{0x6dU}, std::byte{0x3bU},
-        std::byte{0xf5U}, std::byte{0xa6U}, std::byte{0x89U},
-        std::byte{0x12U}, std::byte{0xc4U}, std::byte{0x96U},
-        std::byte{0x73U}, std::byte{0xdaU}, std::byte{0xf5U},
-        std::byte{0xb5U}, std::byte{0xa0U}, std::byte{0xe4U},
-        std::byte{0xf6U}, std::byte{0x2aU}, std::byte{0x33U},
-        std::byte{0xf9U}, std::byte{0xd1U}, std::byte{0x6bU},
-        std::byte{0x05U}, std::byte{0x1bU},
-    };
-    const HashChainDigest expected_chain_hash{
-        std::byte{0xfaU}, std::byte{0xa3U}, std::byte{0x2cU},
-        std::byte{0xadU}, std::byte{0x79U}, std::byte{0x1eU},
-        std::byte{0x0cU}, std::byte{0x44U}, std::byte{0xd2U},
-        std::byte{0x65U}, std::byte{0x45U}, std::byte{0xb6U},
-        std::byte{0xb6U}, std::byte{0x49U}, std::byte{0x66U},
-        std::byte{0x82U}, std::byte{0x4fU}, std::byte{0x54U},
-        std::byte{0x60U}, std::byte{0x6eU}, std::byte{0x8cU},
-        std::byte{0x2bU}, std::byte{0xffU}, std::byte{0x32U},
-        std::byte{0xe0U}, std::byte{0x3cU}, std::byte{0x54U},
-        std::byte{0xeaU}, std::byte{0x12U}, std::byte{0x92U},
-        std::byte{0xc8U}, std::byte{0xfbU},
-    };
-    assert(token.batch_hash == expected_batch_hash);
-    assert(token.chain_hash == expected_chain_hash);
-    assert(verify_durable_token(token, legacy));
-    assert(!token.effect_permit(0U).has_value());
-    assert(!recorder.authorizes_external_effect(
-        token, DurabilityDomain::VolatileSoftwareReference));
-
-    DurableBatch recovered;
-    DurableToken recovered_token;
-    assert(recorder.read(1U, recovered, recovered_token) == ReadStatus::Ok);
-    assert(recovered_token == token);
-    assert(recovered.authorization_envelope_version() ==
-           AuthorizationEnvelopeVersion::LegacyRangeV0);
-    assert(verify_durable_token(recovered_token, recovered));
-    CollectingSink sink;
-    assert(recorder.replay({1U, 1U}, sink) == ReplayStatus::Ok);
-    assert(sink.count == 1U);
 }
 
 void test_corruption_and_torn_commit_rejection() {
@@ -587,7 +519,6 @@ void test_tier1_transaction_and_chain_invariants() {
 int main() {
     test_fixed_batch_and_crc();
     test_completion_and_token_gate();
-    test_frozen_legacy_envelope_is_replay_only();
     test_corruption_and_torn_commit_rejection();
     test_reserved_lanes_and_capacity();
     test_replay_ranges();

@@ -80,8 +80,7 @@ file(WRITE "${SORX_TEST_SOURCE}/main.cpp" [=[
 #include <sorx/policy/adaptive_policy.hpp>
 #include <sorx/protocol/session_auth.hpp>
 #include <sorx/recorder/flight_recorder.hpp>
-#include <sorx/recovery/fast_recovery.hpp>
-#include <sorx/recovery/risk_dispatch_recovery.hpp>
+#include <sorx/recovery/recovery_ledger.hpp>
 #include <sorx/risk/risk_kernel.hpp>
 #include <sorx/telemetry/snapshot.hpp>
 #if defined(SORX_CONSUMER_HAS_MD)
@@ -106,17 +105,9 @@ int main() {
     static_assert(sorx::fastpath::kNormalVenueQueueCapacity == 64U);
     static_assert(sorx::policy::kMaximumAdaptiveCandidates == 32U);
     static_assert(sorx::recorder::kMaximumDurableBatchBytes == 4'096U);
-    static_assert(sorx::fastpath::kDispatchRecordVersion == 3U);
+    static_assert(sorx::fastpath::kDispatchRecordVersion == 1U);
     static_assert(sorx::fastpath::kDispatchSchemaMagic == 0x53524450U);
-    static_assert(sorx::recovery::kRecoveryCheckpointVersion == 2U);
-    static_assert(
-        sorx::recovery::kRiskDispatchRecoveryCheckpointVersion == 2U);
-    static_assert(
-        sorx::recovery::kRiskDispatchRecoveryMinimumCheckpointVersion == 1U);
-    static_assert(
-        static_cast<std::uint8_t>(
-            sorx::recorder::AuthorizationEnvelopeVersion::LegacyRangeV0) ==
-        0U);
+    static_assert(sorx::recovery::kRecoveryCheckpointVersion == 1U);
     static_assert(
         static_cast<std::uint8_t>(
             sorx::recorder::AuthorizationEnvelopeVersion::ExactEffectsV1) ==
@@ -132,31 +123,14 @@ int main() {
         sorx::fastpath::TokenGatePolicy{}.required_domain ==
         sorx::recorder::DurabilityDomain::HardwarePersistent);
     static_assert(
-        sorx::recovery::RiskDispatchRecoveryConfiguration{}
-                .required_domain ==
+        sorx::recovery::RecoveryConfiguration{}.required_domain ==
         sorx::recorder::DurabilityDomain::HardwarePersistent);
-    static_assert(
-        sorx::recovery::RiskDispatchRecoveryConfiguration{}
-                .checkpoint_trust_policy ==
-        sorx::recovery::RiskDispatchCheckpointTrustPolicy::
-            RequireExternalProvenance);
     sorx::RouteRib rib;
     const auto crc = sorx::persistence::crc32c(std::span<const std::byte>{});
     const sorx::recorder::DurableBatch batch;
     if (batch.authorization_envelope_version() !=
         sorx::recorder::AuthorizationEnvelopeVersion::ExactEffectsV1) {
         return 5;
-    }
-    sorx::recorder::DurableToken legacy_token;
-    legacy_token.batch_id = 1U;
-    legacy_token.leadership_epoch = 1U;
-    legacy_token.configuration_generation = 1U;
-    legacy_token.dispatch_authorization = {1U, 1U, 1U};
-    legacy_token.authorization_envelope_version =
-        sorx::recorder::AuthorizationEnvelopeVersion::LegacyRangeV0;
-    legacy_token.payload_size = 1U;
-    if (!legacy_token || legacy_token.effect_permit(0U).has_value()) {
-        return 6;
     }
     if (rib.set_admin(sorx::VenueId{1U}, sorx::AdminState::Down)) {
         return 1;

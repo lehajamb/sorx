@@ -29,7 +29,7 @@ enum class DispatchRecordType : std::uint16_t {
     ExactChildFrames = 0x1205U,
 };
 
-inline constexpr std::uint16_t kDispatchRecordVersion = 3U;
+inline constexpr std::uint16_t kDispatchRecordVersion = 1U;
 inline constexpr std::uint32_t kDispatchSchemaMagic = 0x53524450U;  // SRDP
 
 struct AuthorizedFrame final {
