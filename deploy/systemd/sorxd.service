@@ -1,7 +1,6 @@
 [Unit]
 Description=SORX bounded data plane
-After=network-online.target sorx-mgmtd.service
-Requires=sorx-mgmtd.service
+After=network-online.target
 StartLimitIntervalSec=60
 StartLimitBurst=3
 

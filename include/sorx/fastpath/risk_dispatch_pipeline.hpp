@@ -102,7 +102,6 @@ struct RiskDispatchResult final {
         dataplane::CommitStatus::InvalidPlan};
     FrameEncodeStatus encode_status{FrameEncodeStatus::Failed};
     recorder::AppendStatus append_status{recorder::AppendStatus::InvalidBatch};
-    ha::DispatchFenceError fence_error{ha::DispatchFenceError::None};
     recorder::DurableToken token{};
     std::uint16_t child_count{};
     Quantity unrouted_remainder{};
@@ -126,9 +125,7 @@ public:
         dataplane::RouteKernel& route_kernel,
         recorder::IFlightRecorder& recorder,
         const FixedVenueRegistry& venues,
-        DispatchPipelinePolicy policy,
-        ha::ReplicationGate* replication_gate = nullptr,
-        IDualDurableReplicator* dual_durable_replicator = nullptr) noexcept;
+        DispatchPipelinePolicy policy) noexcept;
 
     [[nodiscard]] RiskDispatchResult try_dispatch(
         const risk::RiskCommand& command,
@@ -163,8 +160,6 @@ private:
     recorder::IFlightRecorder* recorder_{};
     const FixedVenueRegistry* venues_{};
     DispatchPipelinePolicy policy_{};
-    ha::ReplicationGate* replication_gate_{};
-    IDualDurableReplicator* dual_durable_replicator_{};
     recorder::CompletionSlot completion_{};
     RiskDispatchRecoveryRequirement recovery_{};
 };

@@ -254,23 +254,6 @@ using BatchWriter =
         policy.configuration_generation != 0U && valid_domain;
 }
 
-[[nodiscard]] std::optional<ha::DispatchFenceError> preflight_fence(
-    const ha::ReplicationGate& gate,
-    const std::uint64_t leadership_epoch,
-    const std::uint64_t now_ns) noexcept {
-    const ha::FenceLease lease = gate.lease();
-    if (!lease.well_formed()) {
-        return ha::DispatchFenceError::NoLease;
-    }
-    if (lease.leadership_epoch != leadership_epoch) {
-        return ha::DispatchFenceError::StaleLeadershipEpoch;
-    }
-    if (now_ns == 0U || now_ns >= lease.expires_at_monotonic_ns) {
-        return ha::DispatchFenceError::LeaseExpired;
-    }
-    return std::nullopt;
-}
-
 [[nodiscard]] bool command_matches_parent(
     const risk::RiskCommand& command,
     const ParentOrder& parent) noexcept {
@@ -288,16 +271,12 @@ RiskDispatchPipeline::RiskDispatchPipeline(
     dataplane::RouteKernel& route_kernel,
     recorder::IFlightRecorder& flight_recorder,
     const FixedVenueRegistry& venues,
-    const DispatchPipelinePolicy policy,
-    ha::ReplicationGate* const replication_gate,
-    IDualDurableReplicator* const dual_durable_replicator) noexcept
+    const DispatchPipelinePolicy policy) noexcept
     : account_risk_(&account_risk),
       route_kernel_(&route_kernel),
       recorder_(&flight_recorder),
       venues_(&venues),
-      policy_(policy),
-      replication_gate_(replication_gate),
-      dual_durable_replicator_(dual_durable_replicator) {}
+      policy_(policy) {}
 
 bool RiskDispatchPipeline::fail_stopped() const noexcept {
     return recovery_.required;
@@ -356,16 +335,6 @@ RiskDispatchResult RiskDispatchPipeline::try_dispatch(
     if (!venues_->sealed()) {
         result.status = RiskDispatchStatus::RegistryNotReady;
         return result;
-    }
-    if (replication_gate_ != nullptr) {
-        if (const auto fence = preflight_fence(
-                *replication_gate_,
-                policy_.leadership_epoch,
-                metadata.fence_time_ns)) {
-            result.status = RiskDispatchStatus::FenceRejected;
-            result.fence_error = *fence;
-            return result;
-        }
     }
 
     const risk::RiskPlanResult risk_plan =
@@ -606,62 +575,6 @@ RiskDispatchResult RiskDispatchPipeline::try_dispatch(
                 static_cast<std::uint8_t>(frame.dispatch_class),
                 frame.bytes())) {
             result.status = RiskDispatchStatus::DurableTokenRejected;
-            require_recovery(
-                result.token,
-                metadata.producer_sequence,
-                RecoveryCommitPhase::DurableOnly,
-                result.risk_commit_status,
-                result.route_commit_status,
-                result.unrouted_remainder,
-                result.remainder_accounting_status);
-            result.recovery = recovery_;
-            return result;
-        }
-    }
-
-    if (replication_gate_ != nullptr) {
-        if (!replication_gate_->note_local_durable(
-                result.token.batch_id, result.token.leadership_epoch)) {
-            result.status = RiskDispatchStatus::FenceRejected;
-            result.fence_error = ha::DispatchFenceError::LocalRecordNotDurable;
-            require_recovery(
-                result.token,
-                metadata.producer_sequence,
-                RecoveryCommitPhase::DurableOnly,
-                result.risk_commit_status,
-                result.route_commit_status,
-                result.unrouted_remainder,
-                result.remainder_accounting_status);
-            result.recovery = recovery_;
-            return result;
-        }
-        if (replication_gate_->policy() == ha::ReplicationPolicy::DualDurable) {
-            if (dual_durable_replicator_ == nullptr ||
-                !dual_durable_replicator_->replicate_and_wait_durable(
-                    batch, result.token) ||
-                !replication_gate_->note_remote_durable(
-                    result.token.batch_id, result.token.leadership_epoch)) {
-                result.status = RiskDispatchStatus::DualDurabilityRejected;
-                result.fence_error =
-                    ha::DispatchFenceError::RemoteRecordNotDurable;
-                require_recovery(
-                    result.token,
-                    metadata.producer_sequence,
-                    RecoveryCommitPhase::DurableOnly,
-                    result.risk_commit_status,
-                    result.route_commit_status,
-                    result.unrouted_remainder,
-                    result.remainder_accounting_status);
-                result.recovery = recovery_;
-                return result;
-            }
-        }
-        result.fence_error = replication_gate_->authorize(
-            result.token.batch_id,
-            result.token.leadership_epoch,
-            metadata.fence_time_ns);
-        if (result.fence_error != ha::DispatchFenceError::None) {
-            result.status = RiskDispatchStatus::FenceRejected;
             require_recovery(
                 result.token,
                 metadata.producer_sequence,

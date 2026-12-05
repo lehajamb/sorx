@@ -3,7 +3,6 @@
 #include "sorx/dataplane/route_kernel.hpp"
 #include "sorx/dataplane/spsc_ring.hpp"
 #include "sorx/fastpath/contracts.hpp"
-#include "sorx/ha/replication.hpp"
 
 #include <array>
 #include <atomic>
@@ -139,16 +138,6 @@ private:
     bool sealed_{};
 };
 
-// The transport-specific HA replicator must not report success until the
-// standby recorder has returned its durable token for this exact batch.
-class IDualDurableReplicator {
-public:
-    virtual ~IDualDurableReplicator() = default;
-    [[nodiscard]] virtual bool replicate_and_wait_durable(
-        const recorder::DurableBatch& batch,
-        const recorder::DurableToken& local_token) noexcept = 0;
-};
-
 struct DispatchPipelinePolicy final {
     std::uint64_t leadership_epoch{};
     std::uint64_t configuration_generation{};
@@ -212,7 +201,6 @@ struct DispatchPipelineResult final {
     FrameEncodeStatus encode_status{FrameEncodeStatus::Failed};
     recorder::AppendStatus append_status{recorder::AppendStatus::InvalidBatch};
     dataplane::CommitStatus commit_status{dataplane::CommitStatus::InvalidPlan};
-    ha::DispatchFenceError fence_error{ha::DispatchFenceError::None};
     recorder::DurableToken token{};
     std::uint16_t child_count{};
     DispatchRecoveryRequirement recovery{};
@@ -233,9 +221,7 @@ public:
         dataplane::RouteKernel& kernel,
         recorder::IFlightRecorder& recorder,
         const FixedVenueRegistry& venues,
-        DispatchPipelinePolicy policy,
-        ha::ReplicationGate* replication_gate = nullptr,
-        IDualDurableReplicator* dual_durable_replicator = nullptr) noexcept;
+        DispatchPipelinePolicy policy) noexcept;
 
     [[nodiscard]] DispatchPipelineResult try_dispatch(
         const ParentOrder& parent,
@@ -264,8 +250,6 @@ private:
     recorder::IFlightRecorder* recorder_{};
     const FixedVenueRegistry* venues_{};
     DispatchPipelinePolicy policy_{};
-    ha::ReplicationGate* replication_gate_{};
-    IDualDurableReplicator* dual_durable_replicator_{};
     recorder::CompletionSlot completion_{};
     DispatchRecoveryRequirement recovery_{};
 };

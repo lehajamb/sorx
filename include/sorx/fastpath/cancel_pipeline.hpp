@@ -332,9 +332,7 @@ public:
         IActiveChildOwnership& ownership,
         BoundedDispatchAttemptSource& attempts,
         const FixedCancelVenueRegistry& venues,
-        DispatchPipelinePolicy policy,
-        ha::ReplicationGate* replication_gate = nullptr,
-        IDualDurableReplicator* dual_replicator = nullptr) noexcept;
+        DispatchPipelinePolicy policy) noexcept;
 
     [[nodiscard]] CancelPipelineResult try_cancel(
         const CancelCommand& command,
@@ -357,8 +355,6 @@ private:
     BoundedDispatchAttemptSource* attempts_{nullptr};
     const FixedCancelVenueRegistry* venues_{nullptr};
     DispatchPipelinePolicy policy_{};
-    ha::ReplicationGate* replication_gate_{nullptr};
-    IDualDurableReplicator* dual_replicator_{nullptr};
     recorder::CompletionSlot completion_{};
     CancelRecoveryRequirement recovery_{};
 };

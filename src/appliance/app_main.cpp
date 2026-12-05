@@ -16,9 +16,6 @@ namespace {
 [[nodiscard]] std::string_view app_name(const AppKind kind) noexcept {
     switch (kind) {
         case AppKind::DataPlane: return "sorxd";
-        case AppKind::FixGateway: return "sorx-fixgw";
-        case AppKind::AuditDaemon: return "sorx-auditd";
-        case AppKind::ManagementDaemon: return "sorx-mgmtd";
         case AppKind::ControlCli: return "sorxctl";
     }
     return "sorx";

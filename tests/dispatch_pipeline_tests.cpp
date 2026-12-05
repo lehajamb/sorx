@@ -957,59 +957,6 @@ void test_cancel_priority_survives_normal_saturation() {
     assert(transport.first_byte == std::byte{0x4eU});
 }
 
-void test_dual_durable_gate_blocks_commit_without_remote_token() {
-    const auto candidates = candidate_table();
-    const CoreConfiguration configuration = make_configuration();
-    RouteKernel kernel(
-        configuration,
-        *candidates,
-        AdaptivePolicyMode::Optional,
-        WireIdentityMode::ReferenceGeneric);
-    recorder::InMemoryMirroredTier0 tier0({16U, 2U, 2U, false});
-    CountingRecorder recorder(tier0);
-    VenueTxQueues one;
-    VenueTxQueues two;
-    DeterministicEncoder encoder_one;
-    DeterministicEncoder encoder_two;
-    FixedVenueRegistry registry;
-    assert(registry.register_venue(kVenueOne, one, encoder_one) ==
-           VenueRegistrationStatus::Registered);
-    assert(registry.register_venue(kVenueTwo, two, encoder_two) ==
-           VenueRegistrationStatus::Registered);
-    assert(registry.seal());
-    ha::ReplicationGate gate(1U, ha::ReplicationPolicy::DualDurable);
-    assert(gate.install_authenticated_lease(
-        {1U, kLeadershipEpoch, 1U, 10'000U}));
-    DispatchPipeline pipeline(
-        kernel,
-        recorder,
-        registry,
-        {kLeadershipEpoch,
-         kConfigurationGeneration,
-         recorder::DurabilityDomain::VolatileSoftwareReference},
-        &gate,
-        nullptr);
-    const auto views = live_views();
-    const DispatchPipelineResult result =
-        pipeline.try_dispatch(parent(), views, metadata());
-    assert(result.status == DispatchPipelineStatus::DualDurabilityRejected);
-    assert(result.fence_error == ha::DispatchFenceError::RemoteRecordNotDurable);
-    assert(result.recovery.required);
-    assert(result.recovery.durable_batch_id == result.token.batch_id);
-    assert(result.recovery.applied_phase ==
-           DispatchRecoveryPhase::DurableOnly);
-    assert(pipeline.fail_stopped());
-    assert(recorder.append_calls == 1U);
-    assert(kernel.active_parent_count() == 0U);
-    assert(one.normal_size_approx() == 0U);
-    assert(two.normal_size_approx() == 0U);
-    const DispatchPipelineResult stopped =
-        pipeline.try_dispatch(parent(), views, metadata());
-    assert(stopped.status == DispatchPipelineStatus::FailStopped);
-    assert(stopped.recovery == pipeline.recovery_requirement());
-    assert(recorder.append_calls == 1U);
-}
-
 }  // namespace
 
 int main() {
@@ -1022,6 +969,5 @@ int main() {
     test_ambiguous_transport_failure_blocks_all_lanes();
     test_cancel_or_session_failure_blocks_all_lanes();
     test_cancel_priority_survives_normal_saturation();
-    test_dual_durable_gate_blocks_commit_without_remote_token();
     return 0;
 }

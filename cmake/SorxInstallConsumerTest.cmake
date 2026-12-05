@@ -26,6 +26,12 @@ set(install_command
     "${CMAKE_COMMAND}"
     --install "${SORX_TEST_BUILD_DIR}"
     --prefix "${SORX_TEST_PREFIX}")
+if(DEFINED SORX_TEST_MSVC_DEBUG_FORMAT AND
+   NOT SORX_TEST_MSVC_DEBUG_FORMAT STREQUAL "")
+    list(APPEND configure_command
+        "-DCMAKE_POLICY_DEFAULT_CMP0141=NEW"
+        "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=${SORX_TEST_MSVC_DEBUG_FORMAT}")
+endif()
 if(SORX_TEST_MULTI_CONFIG)
     list(APPEND install_command --config "${SORX_TEST_CONFIG}")
 endif()
@@ -50,20 +56,14 @@ target_link_libraries(
     sorx_installed_consumer
     PRIVATE
         sorx::runtime
-        sorx::ha
         sorx::recorder
         sorx::protocol
-        sorx::fixgw_core
         sorx::appliance
         sorx::fastpath
         sorx::risk_fastpath
-        sorx::native_connectors
-        sorx::native_marketdata
         sorx::recovery
-        sorx::audit
         sorx::telemetry
         sorx::dataplane
-        sorx::platform
         sorx::marketdata
         sorx::risk
         sorx::adaptive_policy)
@@ -96,18 +96,10 @@ file(WRITE "${SORX_TEST_SOURCE}/main.cpp" [=[
 #include <sorx/route_rib.hpp>
 #include <sorx/runtime.hpp>
 #include <sorx/appliance/device_config.hpp>
-#include <sorx/audit/collector.hpp>
-#include <sorx/connectors/cboe_boe.hpp>
-#include <sorx/connectors/cboe_pitch.hpp>
-#include <sorx/connectors/nasdaq_itch5.hpp>
-#include <sorx/connectors/nasdaq_ouch5.hpp>
 #include <sorx/dataplane/route_kernel.hpp>
 #include <sorx/fastpath/cancel_pipeline.hpp>
 #include <sorx/fastpath/risk_dispatch_pipeline.hpp>
-#include <sorx/fixgw/translator.hpp>
-#include <sorx/ha/replication.hpp>
 #include <sorx/marketdata/fixed_l3_book.hpp>
-#include <sorx/platform/readiness.hpp>
 #include <sorx/policy/adaptive_policy.hpp>
 #include <sorx/protocol/session_auth.hpp>
 #include <sorx/recorder/flight_recorder.hpp>
@@ -171,16 +163,6 @@ int main() {
                 .checkpoint_trust_policy ==
         sorx::recovery::RiskDispatchCheckpointTrustPolicy::
             RequireExternalProvenance);
-    static_assert(
-        sorx::audit::StreamMetadata{}.retention_seconds == 0U);
-    static_assert(
-        !sorx::audit::StreamMetadata{}
-             .retention_qualification_verified);
-    static_assert(std::is_trivially_copyable_v<
-                  sorx::audit::RetentionQualificationEvidence>);
-    static_assert(
-        sorx::connectors::nasdaq::itch5::kCertificationStatus ==
-        sorx::connectors::native_md::CertificationStatus::Uncertified);
     sorx::RouteRib rib;
     const auto crc = sorx::persistence::crc32c(std::span<const std::byte>{});
     const sorx::recorder::DurableBatch batch;
@@ -239,6 +221,12 @@ foreach(tool IN ITEMS CXX_COMPILER RC_COMPILER MT)
             "-DCMAKE_${tool}=${SORX_TEST_${tool}}")
     endif()
 endforeach()
+if(DEFINED SORX_TEST_MSVC_DEBUG_FORMAT AND
+   NOT SORX_TEST_MSVC_DEBUG_FORMAT STREQUAL "")
+    list(APPEND configure_command
+        "-DCMAKE_POLICY_DEFAULT_CMP0141=NEW"
+        "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=${SORX_TEST_MSVC_DEBUG_FORMAT}")
+endif()
 if(SORX_TEST_MULTI_CONFIG)
     # Only one configuration was installed into this clean prefix. Restricting
     # the generated consumer prevents CMake from requesting non-installed
@@ -289,6 +277,12 @@ set(build_command
     "${CMAKE_COMMAND}"
     --build "${SORX_TEST_CONSUMER_BUILD}"
     --parallel)
+if(DEFINED SORX_TEST_MSVC_DEBUG_FORMAT AND
+   NOT SORX_TEST_MSVC_DEBUG_FORMAT STREQUAL "")
+    list(APPEND configure_command
+        "-DCMAKE_POLICY_DEFAULT_CMP0141=NEW"
+        "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=${SORX_TEST_MSVC_DEBUG_FORMAT}")
+endif()
 if(SORX_TEST_MULTI_CONFIG)
     list(APPEND build_command --config "${SORX_TEST_CONFIG}")
 endif()
@@ -307,6 +301,12 @@ set(test_command
     "${SORX_TEST_CTEST_COMMAND}"
     --test-dir "${SORX_TEST_CONSUMER_BUILD}"
     --output-on-failure)
+if(DEFINED SORX_TEST_MSVC_DEBUG_FORMAT AND
+   NOT SORX_TEST_MSVC_DEBUG_FORMAT STREQUAL "")
+    list(APPEND configure_command
+        "-DCMAKE_POLICY_DEFAULT_CMP0141=NEW"
+        "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=${SORX_TEST_MSVC_DEBUG_FORMAT}")
+endif()
 if(SORX_TEST_MULTI_CONFIG)
     list(APPEND test_command -C "${SORX_TEST_CONFIG}")
 endif()
