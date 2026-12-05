@@ -45,19 +45,41 @@ struct VenueConfiguration final {
     std::string sender_comp_id;
     std::string target_comp_id;
 
-    // A credential locator is operational input, not route-critical identity.
-    // It is deliberately omitted from the canonical digest.
-    std::optional<std::string> credential_reference;
+    // Operational locators/endpoints are deliberately excluded from the
+    // canonical route-critical digest so secret rotation or endpoint fail-over
+    // does not invalidate journal replay identity.
+    std::optional<std::string> credential_reference{};
+    std::optional<std::string> market_data_endpoint{};
+    std::optional<std::string> order_entry_endpoint{};
+};
+
+// Right-sized persistence bounds suitable for Embedded Linux / Verdin SoM
+// (SPI FRAM + eMMC) as well as desktop/server WAL deployments.
+struct PersistenceConfiguration final {
+    std::string journal_path;
+    std::optional<std::string> checkpoint_path;
+    std::optional<std::string> commit_log_path;
+    std::size_t commit_log_slots{1'024U};
+    std::size_t cancel_reserved_slots{64U};
+    std::size_t reconciliation_reserved_slots{32U};
+};
+
+struct DaemonConfiguration final {
+    std::string ingress_listen;
+    std::optional<std::string> metrics_listen;
 };
 
 struct ValidatedConfiguration final {
     std::uint32_t schema_version{};
     std::string account_id;
+    std::optional<std::string> device_id;
     std::size_t ingress_capacity{};
     CoreConfiguration core;
     std::vector<InstrumentConfiguration> instruments;
     std::vector<VenueConfiguration> venues;
     std::vector<RouteConfig> routes;
+    std::optional<PersistenceConfiguration> persistence;
+    std::optional<DaemonConfiguration> daemon;
     Sha256Digest route_critical_hash{};
     std::string route_critical_hash_hex;
 };
@@ -97,15 +119,17 @@ struct ConfigurationResult final {
 
 class ConfigurationLoader final {
 public:
-    // Strict schema:
-    //   [sorx]
-    //   [instrument <positive uint32 ID>]
-    //   [venue <positive uint32 ID>]
-    //   [route <instrument ID> <venue ID>]
-    // Keys and enum spellings are case-sensitive. Unknown and duplicate input
-    // is rejected; comments are whole lines beginning with '#' or ';'.
-    [[nodiscard]] static ConfigurationResult parse_ini(std::string_view text);
-    [[nodiscard]] static ConfigurationResult load_ini_file(
+    // Strict block-YAML v1 schema (`sorx_version: 1`):
+    //   Root scalars: sorx_version, account_id, [device_id],
+    //                 maximum_aggressive_venues, ingress_capacity,
+    //                 risk_generation
+    //   Optional mappings: persistence, daemon
+    //   Required sequences: instruments, venues, routes
+    // Keys and enum spellings are case-sensitive. Unknown keys, duplicate keys,
+    // tabs, flow collections, and duplicate IDs fail closed with line/path
+    // diagnostics.
+    [[nodiscard]] static ConfigurationResult parse_yaml(std::string_view text);
+    [[nodiscard]] static ConfigurationResult load_yaml_file(
         const std::filesystem::path& path);
 };
 

@@ -233,7 +233,7 @@ mockx_wire_factory(const config::ValidatedConfiguration& validated) {
 }
 
 int run(const std::filesystem::path& configuration_path) {
-    const auto parsed = config::ConfigurationLoader::load_ini_file(
+    const auto parsed = config::ConfigurationLoader::load_yaml_file(
         configuration_path);
     if (!parsed) {
         for (const auto& error : parsed.errors) {
@@ -380,12 +380,12 @@ int run(const std::filesystem::path& configuration_path) {
 int main(const int argc, const char* const argv[]) {
     try {
         if (argc > 2) {
-            std::cerr << "usage: sorx_multi_mockx_demo [config.ini]\n";
+            std::cerr << "usage: sorx_multi_mockx_demo [config.yaml]\n";
             return 2;
         }
         const std::filesystem::path configuration = argc == 2 ?
             std::filesystem::path{argv[1]} :
-            std::filesystem::path{"configs/multi_mockx/sorx.ini"};
+            std::filesystem::path{"configs/multi_mockx/sorx.yaml"};
         return run(configuration);
     } catch (const std::exception& error) {
         std::cerr << "multi-MockX demo failed: " << error.what() << '\n';
