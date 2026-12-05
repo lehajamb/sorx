@@ -1,5 +1,7 @@
 #include "sorx/fastpath/risk_dispatch_pipeline.hpp"
 
+#include "sorx/support/endian_io.hpp"
+
 #include <algorithm>
 #include <array>
 #include <limits>
@@ -8,105 +10,13 @@
 namespace sorx::fastpath {
 namespace {
 
-class CanonicalWriter final {
-public:
-    void clear() noexcept {
-        size_ = 0U;
-        valid_ = true;
-    }
-
-    [[nodiscard]] bool put_u8(const std::uint8_t value) noexcept {
-        return put_byte(static_cast<std::byte>(value));
-    }
-
-    [[nodiscard]] bool put_bool(const bool value) noexcept {
-        return put_u8(value ? 1U : 0U);
-    }
-
-    [[nodiscard]] bool put_u16(const std::uint16_t value) noexcept {
-        const std::array bytes{
-            static_cast<std::byte>((value >> 8U) & 0xffU),
-            static_cast<std::byte>(value & 0xffU),
-        };
-        return put_bytes(bytes);
-    }
-
-    [[nodiscard]] bool put_u32(const std::uint32_t value) noexcept {
-        const std::array bytes{
-            static_cast<std::byte>((value >> 24U) & 0xffU),
-            static_cast<std::byte>((value >> 16U) & 0xffU),
-            static_cast<std::byte>((value >> 8U) & 0xffU),
-            static_cast<std::byte>(value & 0xffU),
-        };
-        return put_bytes(bytes);
-    }
-
-    [[nodiscard]] bool put_u64(const std::uint64_t value) noexcept {
-        std::array<std::byte, 8U> bytes{};
-        for (std::size_t index = 0U; index < bytes.size(); ++index) {
-            const auto shift = static_cast<unsigned>((7U - index) * 8U);
-            bytes[index] = static_cast<std::byte>((value >> shift) & 0xffU);
-        }
-        return put_bytes(bytes);
-    }
-
-    [[nodiscard]] bool put_i64(const std::int64_t value) noexcept {
-        return put_u64(static_cast<std::uint64_t>(value));
-    }
-
-    [[nodiscard]] bool put_bytes(
-        const std::span<const std::byte> bytes) noexcept {
-        if (!valid_ || bytes.size() > storage_.size() - size_) {
-            valid_ = false;
-            return false;
-        }
-        std::copy(bytes.begin(), bytes.end(), storage_.begin() + size_);
-        size_ += bytes.size();
-        return true;
-    }
-
-    [[nodiscard]] std::size_t reserve_u16() noexcept {
-        const std::size_t offset = size_;
-        return put_u16(0U) ? offset : storage_.size();
-    }
-
-    [[nodiscard]] bool patch_u16(
-        const std::size_t offset,
-        const std::uint16_t value) noexcept {
-        if (!valid_ || offset > size_ || size_ - offset < 2U) {
-            valid_ = false;
-            return false;
-        }
-        storage_[offset] = static_cast<std::byte>((value >> 8U) & 0xffU);
-        storage_[offset + 1U] = static_cast<std::byte>(value & 0xffU);
-        return true;
-    }
-
-    [[nodiscard]] bool valid() const noexcept { return valid_; }
-
-    [[nodiscard]] std::span<const std::byte> bytes() const noexcept {
-        return {storage_.data(), size_};
-    }
-
-private:
-    [[nodiscard]] bool put_byte(const std::byte value) noexcept {
-        if (!valid_ || size_ == storage_.size()) {
-            valid_ = false;
-            return false;
-        }
-        storage_[size_++] = value;
-        return true;
-    }
-
-    std::array<std::byte, recorder::kMaximumDurableBatchBytes> storage_{};
-    std::size_t size_{};
-    bool valid_{true};
-};
+using BatchWriter =
+    support::FixedBufferWriter<recorder::kMaximumDurableBatchBytes>;
 
 [[nodiscard]] bool append_record(
     recorder::DurableBatch& batch,
     const RiskDispatchRecordType type,
-    const CanonicalWriter& writer) noexcept {
+    const BatchWriter& writer) noexcept {
     return writer.valid() && batch.try_append_record(
         static_cast<std::uint16_t>(type),
         kRiskDispatchRecordVersion,
@@ -114,7 +24,7 @@ private:
 }
 
 [[nodiscard]] bool write_book_version(
-    CanonicalWriter& writer,
+    BatchWriter& writer,
     const md::BookVersion& version) noexcept {
     return writer.put_u32(version.venue.value()) &&
         writer.put_u32(version.instrument.value()) &&
@@ -126,7 +36,7 @@ private:
 }
 
 [[nodiscard]] bool write_policy_versions(
-    CanonicalWriter& writer,
+    BatchWriter& writer,
     const policy::PolicyVersionPin& pin) noexcept {
     return writer.put_u64(pin.policy_generation) &&
         writer.put_u64(pin.fee_generation) &&
@@ -140,7 +50,7 @@ private:
 }
 
 [[nodiscard]] bool write_policy_order(
-    CanonicalWriter& writer,
+    BatchWriter& writer,
     const policy::PolicyOrder& order) noexcept {
     return writer.put_u64(order.parent_order_id.value()) &&
         writer.put_u32(order.instrument.value()) &&
@@ -153,7 +63,7 @@ private:
 }
 
 [[nodiscard]] bool write_fact_versions(
-    CanonicalWriter& writer,
+    BatchWriter& writer,
     const policy::VenueFactPin& pin) noexcept {
     return writer.put_u32(pin.venue.value()) &&
         writer.put_u64(pin.versions.route_generation) &&
@@ -168,7 +78,7 @@ private:
 }
 
 [[nodiscard]] bool write_score(
-    CanonicalWriter& writer,
+    BatchWriter& writer,
     const policy::ScoreBreakdown& score) noexcept {
     return writer.put_i64(score.depth_reward) &&
         writer.put_i64(score.fee_economics) &&
@@ -180,7 +90,7 @@ private:
 }
 
 [[nodiscard]] bool write_adaptive_policy_overlay(
-    CanonicalWriter& writer,
+    BatchWriter& writer,
     const dataplane::AdaptivePolicyOverlay& overlay) noexcept {
     if (!writer.put_bool(overlay.applied)) {
         return false;
@@ -251,7 +161,7 @@ private:
 }
 
 [[nodiscard]] bool write_view_metadata(
-    CanonicalWriter& writer,
+    BatchWriter& writer,
     const dataplane::BookSlotView* const view) noexcept {
     if (!writer.put_bool(view != nullptr)) {
         return false;
@@ -297,7 +207,7 @@ private:
 }
 
 [[nodiscard]] bool write_depth_slice(
-    CanonicalWriter& writer,
+    BatchWriter& writer,
     const VenueId venue,
     const Side side,
     const std::uint16_t index,
@@ -310,7 +220,7 @@ private:
 }
 
 [[nodiscard]] bool write_risk_command(
-    CanonicalWriter& writer,
+    BatchWriter& writer,
     const risk::RiskCommand& command) noexcept {
     return writer.put_u8(static_cast<std::uint8_t>(command.kind)) &&
         writer.put_u64(command.request_id) &&
@@ -325,7 +235,7 @@ private:
 }
 
 [[nodiscard]] bool write_scope_counters(
-    CanonicalWriter& writer,
+    BatchWriter& writer,
     const risk::ScopeRiskCounters& counters) noexcept {
     return writer.put_bool(counters.found) &&
         writer.put_u64(counters.open_quantity.units) &&
@@ -855,7 +765,7 @@ bool RiskDispatchPipeline::build_durable_batch(
         return false;
     }
 
-    CanonicalWriter writer;
+    BatchWriter writer;
     if (!writer.put_u32(kRiskDispatchSchemaMagic) ||
         !writer.put_u16(kRiskDispatchRecordVersion) ||
         !writer.put_u64(metadata.producer_sequence) ||
