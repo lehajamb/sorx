@@ -2,13 +2,32 @@ name: SORX CI
 
 on:
   push:
+    branches: [main]
+    tags: ['**']
   pull_request:
   workflow_dispatch:
+
+concurrency:
+  group: sorx-ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
+  docs-smoke:
+    name: Docs / smoke and source links
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify interactive guide
+        run: node doc/.interaction-smoke.cjs
+      - name: Verify source links and Pages bundle
+        env:
+          DOCUMENTATION_COMMIT: ${{ github.sha }}
+        run: node doc/.prepare-pages.cjs "$DOCUMENTATION_COMMIT"
+
   linux-dependency-free:
     name: Linux / dependency-free
     runs-on: ubuntu-24.04
@@ -83,25 +102,37 @@ jobs:
     name: Linux / QuickFIX and integration
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      QUICKFIX_REF: 2ce8a60667d95a55cdc57a210f165e19cb757126 # v1.16.0
+      QUICKFIX_INSTALL_DIR: /tmp/sorx-quickfix-install
     steps:
       - uses: actions/checkout@v4
+      - name: Cache QuickFIX install
+        id: cache-quickfix
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.QUICKFIX_INSTALL_DIR }}
+          key: quickfix-ubuntu-24.04-release-${{ env.QUICKFIX_REF }}
       - name: Check out C++20-compatible QuickFIX
+        if: steps.cache-quickfix.outputs.cache-hit != 'true'
         uses: actions/checkout@v4
         with:
           repository: quickfix/quickfix
-          ref: 2ce8a60667d95a55cdc57a210f165e19cb757126 # v1.16.0
+          ref: ${{ env.QUICKFIX_REF }}
           path: build-dependencies/quickfix
           persist-credentials: false
       - name: Build and install QuickFIX
+        if: steps.cache-quickfix.outputs.cache-hit != 'true'
         run: |
           cmake -S build-dependencies/quickfix -B "$RUNNER_TEMP/quickfix-build" \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/quickfix-install" \
+            -DCMAKE_INSTALL_PREFIX="$QUICKFIX_INSTALL_DIR" \
             -DQUICKFIX_SHARED_LIBS=OFF \
             -DQUICKFIX_EXAMPLES=OFF \
             -DQUICKFIX_TESTS=OFF
-          cmake --build "$RUNNER_TEMP/quickfix-build" --target quickfix --parallel 2
+          cmake --build "$RUNNER_TEMP/quickfix-build" --target quickfix --parallel
           cmake --install "$RUNNER_TEMP/quickfix-build"
+          rm -rf build-dependencies
       - name: Configure
         run: >-
           cmake -S . -B build
@@ -109,7 +140,7 @@ jobs:
           -DBUILD_TESTING=ON
           -DSORX_ENABLE_QUICKFIX=ON
           -DSORX_ENABLE_INTEGRATION=ON
-          -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/quickfix-install"
+          -DCMAKE_PREFIX_PATH="$QUICKFIX_INSTALL_DIR"
       - name: Build
         run: cmake --build build --parallel
       - name: Test
