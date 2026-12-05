@@ -456,6 +456,7 @@ void mockx_v1_rejects_configuration_aliasing_test() {
     };
     assert(rejected(MockXFix44Config{2U, 0U, 32U, "DIFFERENT"}));
     assert(rejected(MockXFix44Config{2U, 0U, 31U, "SX"}));
+    assert(rejected(MockXFix44Config{4U, 3U, 32U, "SX"}));
 
     bool duplicate_rejected = false;
     try {

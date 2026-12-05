@@ -686,10 +686,25 @@ void publication_overload_fails_closed_without_network_input() {
     session.stop();
 }
 
+void default_frame_limits_allow_native_session_construction() {
+    MockXMdSessionConfig settings;
+    settings.adapter.feed.venue = VenueId{7};
+    settings.adapter.feed.channel = ChannelId{9};
+    settings.adapter.feed.profile = ProfileId{11};
+    settings.adapter.instruments = {{17, "ALPHA", InstrumentId{101}}};
+    settings.adapter.raw_queue_capacity = 8;
+    settings.transport_queue_capacity = 8;
+    settings.glimpse.password = "PASS";
+    MockXMdSession session{std::move(settings),
+        std::make_shared<BoundedMockXMdPublicationSink>(8)};
+    assert(session.state() == MockXMdSessionState::Stopped);
+}
+
 }  // namespace
 
 int main() {
     TestNetwork network;
+    default_frame_limits_allow_native_session_construction();
     bounded_sink_is_nonblocking_and_loss_explicit();
     loopback_session_stitches_recovers_and_stops();
     native_raw_ring_loss_is_immediately_visible();

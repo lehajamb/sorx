@@ -179,6 +179,12 @@ strict two-venue example used by acceptance tests and the demo.
 
 ## Deterministic multi-MockX demo
 
+For exchange-backed tests of the embedded runtime, run the [Docker MockX
+fixture](tests/exchange_mockx/README.md). It exercises a single venue, a
+two-venue IOC sweep, and recovery after a dropped MoldUDP64 datagram. Each
+run captures the exchange's FIX messages and reconciles them to the SORX
+children, parent and outstanding reservations.
+
 Run the demo from the repository root after building. On Windows, run
 
 ```powershell

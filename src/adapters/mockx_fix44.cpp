@@ -12,13 +12,17 @@
 namespace sorx::adapters::mockx {
 namespace {
 
-constexpr std::string_view kMockXFix44V1ProfileName{"MockXFix44V1"};
-
-bool locked_v1_config(const MockXFix44Config& config) noexcept {
-    return config.price_decimal_places == 2U &&
-           config.quantity_decimal_places == 0U &&
-           config.maximum_clordid_length == 32U &&
-           config.clordid_prefix == "SX";
+std::string_view profile_name(const MockXFix44Config& config) noexcept {
+    if (config.maximum_clordid_length != 32U || config.clordid_prefix != "SX") {
+        return {};
+    }
+    if (config.price_decimal_places == 2U && config.quantity_decimal_places == 0U) {
+        return "MockXFix44V1";
+    }
+    if (config.price_decimal_places == 4U && config.quantity_decimal_places == 3U) {
+        return "MockXFix44Price4Qty3";
+    }
+    return {};
 }
 
 const std::string* find_field(
@@ -259,8 +263,8 @@ MockXFix44WireIdentityFactory::MockXFix44WireIdentityFactory(
     for (auto& binding : bindings) {
         const auto& identity = binding.identity;
         if (!identity.venue || !identity.profile ||
-            identity.profile_name != kMockXFix44V1ProfileName ||
-            !locked_v1_config(binding.config) ||
+            identity.profile_name.empty() ||
+            identity.profile_name != profile_name(binding.config) ||
             identity.session_identity.empty() ||
             identity.dictionary_identity.empty() ||
             identity.sender_comp_id.empty() ||
@@ -325,9 +329,9 @@ WireIdentityResult MockXFix44WireIdentityFactory::make(
 
 MockXFix44Profile::MockXFix44Profile(MockXFix44Config config)
     : config_(std::move(config)) {
-    if (!locked_v1_config(config_)) {
+    if (profile_name(config_).empty()) {
         throw std::invalid_argument(
-            "MockXFix44V1 requires locked wire configuration");
+            "unsupported MockX FIX 4.4 wire configuration");
     }
 }
 
