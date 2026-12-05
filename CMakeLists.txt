@@ -316,6 +316,10 @@ if(BUILD_TESTING)
         PRIVATE SORX_PUBLIC_VALIDATION_HAS_MD_CORE=1)
 
     if(SORX_ENABLE_QUICKFIX)
+        # Driven by tests/exchange_mockx against the selected external venues.
+        add_executable(sorx_exchange_runner tests/exchange_mockx/runner.cpp)
+        sorx_target_defaults(sorx_exchange_runner)
+        target_link_libraries(sorx_exchange_runner PRIVATE sorx_quickfix)
         sorx_add_test(
             sorx_quickfix_session_tests
             tests/quickfix_session_tests.cpp

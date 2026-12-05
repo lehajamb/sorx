@@ -11,6 +11,14 @@ SORX provides a deterministic in-process MockX example and separate native marke
 | `MockXMdSession` | UDP receive, multicast/unicast selection, GLIMPSE connection/login/retry, and feed orchestration | Configured network endpoints and publication sink |
 | `QuickFixSessionAdapter` | One exact FIX session, normalized callbacks, new/cancel dispatch results, persistent native store | `SORX_ENABLE_QUICKFIX=ON` and a discoverable QuickFIX C++ installation |
 | `MockXVenueRuntime` | One venue's market-data session, QuickFIX adapter, bounded callback queues, adjacency, egress, and recovery gating | QuickFIX-enabled build and an already constructed `SorRuntime` |
+| `sorx_exchange_runner` | Embedded SORX against FIX-seeded MockX venues, including a split IOC and a forced feed gap | Docker, the pinned MockX checkout and a QuickFIX-enabled test build |
+
+The BTC-USDT exchange fixture uses the `MockXFix44Price4Qty3` profile. A
+quantity of two lots encodes as FIX OrderQty `0.002`. A native ITCH price
+of `1000000` encodes as FIX Price `100.0000`. The profile name is part of
+the child's durable wire identity. The fixture records actual venue books,
+FIX reports, parent and child snapshots, and recovery sequence cuts.
+[Build and run the external cases](https://github.com/lehajamb/sorx/tree/main/tests/exchange_mockx)
 
 The demo's FIX output is a field-value transcript, not a transmitted FIX session. The [Getting Started](https://github.com/lehajamb/sorx/wiki/Getting-Started) result demonstrates deterministic profile behavior; it does not prove remote server connectivity or certification.
 

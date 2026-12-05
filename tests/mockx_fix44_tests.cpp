@@ -84,6 +84,25 @@ int main() {
     assert(normalized.report.last_price == Price{123456U});
     assert(normalized.report.cumulative_quantity == Quantity{5U});
 
+    // The pinned BTC-USDT fixture uses thousandths on FIX and price4 on ITCH.
+    const MockXFix44Profile decimal_profile({4U, 3U, 32U, "SX"});
+    order.quantity = Quantity{2U};
+    order.limit_price = Price{1'000'000};
+    const auto decimal_order = decimal_profile.make_new_order(order);
+    assert(decimal_order.ok);
+    assert(field(decimal_order.message, 38) == "0.002");
+    assert(field(decimal_order.message, 44) == "100.0000");
+    const std::vector<FixField> decimal_fill{
+        {11, wire_id}, {17, "TRADE"}, {150, "F"}, {39, "2"},
+        {14, "0.002"}, {151, "0.000"}, {32, "0.002"}, {31, "100.00"},
+    };
+    const auto filled = decimal_profile.normalize_execution_report(
+        VenueId{1U}, 4U, decimal_fill);
+    assert(filled.ok);
+    assert(filled.report.last_quantity == Quantity{2U});
+    assert(filled.report.cumulative_quantity == Quantity{2U});
+    assert(filled.report.last_price == Price{1'000'000});
+
     const std::vector<FixField> imprecise{
         {11, wire_id},
         {17, "EXEC-2"},

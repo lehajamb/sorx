@@ -227,10 +227,10 @@ void append(
     return update.publications.front();
 }
 
-void fresh_glimpse_stitches_buffered_live_bytes() {
+void fresh_glimpse_stitches_buffered_live_bytes(const std::uint64_t initial_high_water) {
     MockXMdAdapter adapter{config()};
     const auto live_session = mockx_session_key("MX00000001");
-    adapter.begin_glimpse(live_session, 11);
+    adapter.begin_glimpse(live_session, initial_high_water);
 
     const auto live = mold_packet(10, {execution(100, 2, 5)});
     assert(adapter.try_enqueue_mold_datagram(live, 10, 11) ==
@@ -401,7 +401,10 @@ void external_transport_loss_aborts_partial_glimpse() {
 }  // namespace
 
 int main() {
-    fresh_glimpse_stitches_buffered_live_bytes();
+    fresh_glimpse_stitches_buffered_live_bytes(11);
+    // The exchange can take its snapshot after our GLIMPSE request, while
+    // Mold packets are still arriving. The buffered packet covers this cut.
+    fresh_glimpse_stitches_buffered_live_bytes(9);
     known_neutral_live_and_gap_are_deterministic();
     malformed_and_unknown_wire_inputs_withdraw();
     bounded_raw_queue_reports_continuity_loss();

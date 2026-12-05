@@ -542,6 +542,21 @@ struct MockXMdAdapter::Impl final {
         }
     }
 
+    void apply_mold_frame(
+        const md::PacketFrame& frame,
+        std::vector<md::EngineUpdate>& updates) {
+        updates.push_back(engine.apply_packet(frame));
+        if (glimpse_active && frame.session_key == glimpse_session_key &&
+            updates.back().error == md::FeedError::None &&
+            frame.declared_message_count != std::numeric_limits<std::uint16_t>::max()) {
+            // GLIMPSE takes its cut asynchronously. Include same-session Mold
+            // data and heartbeats observed after the snapshot request.
+            glimpse_high_water_sequence = std::max(glimpse_high_water_sequence,
+                frame.first_sequence + frame.declared_message_count);
+        }
+        maybe_complete_stitch(frame.local_publication_time_ns, updates);
+    }
+
     void process_mold(
         const RawInputView& input,
         std::vector<md::EngineUpdate>& updates) {
@@ -587,15 +602,14 @@ struct MockXMdAdapter::Impl final {
                     input.local_publication_time_ns));
                 return;
             }
-            updates.push_back(engine.apply_packet(md::PacketFrame{
+            apply_mold_frame(md::PacketFrame{
                 session_key,
                 first_sequence,
                 message_count,
                 {},
                 input.local_receive_time_ns,
                 input.local_publication_time_ns,
-            }));
-            maybe_complete_stitch(input.local_publication_time_ns, updates);
+            }, updates);
             return;
         }
         if (message_count > config.max_messages_per_mold_packet ||
@@ -660,15 +674,14 @@ struct MockXMdAdapter::Impl final {
             return;
         }
 
-        updates.push_back(engine.apply_packet(md::PacketFrame{
+        apply_mold_frame(md::PacketFrame{
             session_key,
             first_sequence,
             message_count,
             events,
             input.local_receive_time_ns,
             input.local_publication_time_ns,
-        }));
-        maybe_complete_stitch(input.local_publication_time_ns, updates);
+        }, updates);
     }
 
     [[nodiscard]] bool process_soup_packet(
