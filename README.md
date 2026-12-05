@@ -2,24 +2,17 @@
 
 [Browse the SORX wiki](https://github.com/lehajamb/sorx/wiki) for build and integration guides, routing and recovery contracts, and appliance implementation boundaries.
 
-SORX is a deterministic C++20 smart-order-routing codebase with two explicit
-execution tiers: the original embedded `SorCore`/`SorRuntime` reference model,
-and a new bounded appliance-path foundation for a fixed-hardware order-router.
-The appliance path adds fixed-capacity routing, market-data and TX primitives,
-a crash-recording/token gate contract, a binary client protocol, versioned
-configuration, audit/HA/readiness boundaries, and separately packaged process
-shells.
+SORX is a C++20 smart order router. Applications embed `SorRuntime`, which
+journals commands and venue events and dispatches committed effects. A single
+startup-sized `RouteKernel` owns route decisions, parents, children and their
+outstanding exposure. The exchange runner connects one native market-data
+session and one QuickFIX order-entry session per venue.
 
-This repository does **not** yet represent a venue-certified or latency-
-qualified physical appliance. The volatile recorder and portable transports
-are functional/fault-injection references; production sends reject them when
-hardware persistence is required. The exact implemented boundary and remaining
-release gates are documented in
-[`docs/APPLIANCE_IMPLEMENTATION.md`](docs/APPLIANCE_IMPLEMENTATION.md) and
-[`docs/HARDWARE_QUALIFICATION.md`](docs/HARDWARE_QUALIFICATION.md).
-
-The default build includes the in-process MockX demo and acceptance tests. The
-QuickFIX adapter is optional and requires a separately installed QuickFIX library.
+The default build includes the portable libraries, appliance commands and
+acceptance tests. Exchange-backed tests require QuickFIX and Docker. Bare-metal
+latency, power-fail persistence and venue certification require target
+qualification. See [the appliance implementation](docs/APPLIANCE_IMPLEMENTATION.md)
+and [hardware qualification](docs/HARDWARE_QUALIFICATION.md).
 
 ## Interactive visual guide
 
@@ -48,9 +41,9 @@ Then open `http://127.0.0.1:8000/doc/`.
 | --- | --- |
 | Management | Strict configuration, `RouteRib`, immutable compiled candidate tables, venue administration, kill switch, and hard risk limits. |
 | Control | Per-venue feed health and owned `BookView` generations, FIX-session readiness/epochs, and bounded normal and cancel egress classes. |
-| Forwarding | `SorCore::apply` as the deterministic state machine and `SorRuntime` as the journaled coordinator, queue owner, and side-effect boundary. |
+| Forwarding | `RouteKernel` selects children, accounts for executions and retains the original venue, session and wire identity for cancels. `SorRuntime` commits ownership before returning an outbound effect. |
 | Adapters | Neutral `sorx::md::FeedEngine`, native MockX UDP/GLIMPSE market-data session, MockX FIX 4.4 profile, optional QuickFIX session, and one concrete per-venue runtime. Protocol and wire types are prohibited from the core by a test gate. |
-| Appliance foundation | Bounded route and client/account risk kernels, fixed L3/A-B feed path, deterministic adaptive policy, schema-v3 one-batch dispatch, per-frame durable-effect-permit-gated TX, restart-safe native child ownership, v2 route/risk checkpoints, authenticated SOBP v1, strict FIX 4.4 translation, native OUCH/BOE codec foundations, DeviceConfig v2, recorder/audit/HA/readiness/telemetry contracts, and process/package shells. The RouteKernel's default construction policy requires adaptive evidence and a registered native wire-identity planner for every candidate venue; reference-generic identity and optional policy are explicit test/simulation choices. |
+| Appliance foundation | RouteKernel owns parent, child and risk state. Each instrument explicitly selects price/priority or adaptive routing. An unassigned instrument rejects new orders before child creation. The embedded runtime commits dispatch authorization before releasing a frame and recovers original identities from the journal. The repository also includes the A/B feed path, SOBP v1, FIX 4.4 translation, native OUCH/BOE codecs, recorder and management components. |
 
 The principal behavioral contracts are:
 
@@ -100,8 +93,7 @@ MSVC and `-Wall -Wextra -Wpedantic -Werror` elsewhere.
 ### Default build
 
 From the repository root, configure the project and run the test suite. The
-default build includes the SORX libraries, `sorxd`, `sorxctl`, the
-`sorx_multi_mockx_demo` executable, and its in-process integration tests.
+default build includes the SORX libraries, `sorxd`, `sorxctl`, and the in-process integration tests.
 
 On Windows with Visual Studio
 
@@ -120,7 +112,7 @@ ctest --test-dir build --output-on-failure
 ```
 
 Use `-DBUILD_TESTING=OFF` at configure time to omit the tests. Both appliance
-commands and the demo are still built. The appliance commands support
+commands are still built. The appliance commands support
 `--help`, `--version`, and offline validation of a strict v1 YAML file. For
 example, from the Windows build above, run
 
@@ -175,42 +167,15 @@ operational locators and are deliberately excluded. The journal stores the
 hash, schema, and account context and refuses incompatible recovery.
 
 [`configs/multi_mockx/sorx.yaml`](configs/multi_mockx/sorx.yaml) is the complete
-strict two-venue example used by acceptance tests and the demo.
+strict two-venue configuration example used by the acceptance tests.
 
-## Deterministic multi-MockX demo
+## Exchange-backed verification
 
-Run the demo from the repository root after building. On Windows, run
-
-```powershell
-.\build\Release\sorx_multi_mockx_demo.exe configs\multi_mockx\sorx.yaml
-```
-
-On Linux, run
-
-```bash
-./build/sorx_multi_mockx_demo configs/multi_mockx/sorx.yaml
-```
-
-The expected transcript is
-
-```text
-FEED venue=1 snapshot=FRESH state=LIVE ask=100x4
-FEED venue=2 snapshot=FRESH state=LIVE ask=101x6
-COMMAND parent=1 intent=IOC qty=10 limit=101 accepted
-DECISION parent=1 venue=1 qty=4 limit=100
-FIX venue=1 35=D|11=SXN1-1-1|55=ALPHA-A|54=1|38=4|40=2|44=1.00|59=3
-DECISION parent=1 venue=2 qty=6 limit=101
-FIX venue=2 35=D|11=SXN1-1-2|55=ALPHA-B|54=1|38=6|40=2|44=1.01|59=3
-OUTCOME parent=1 state=FILLED filled=10 children=2 risk=0
-CHECK deterministic_conservation=PASS
-```
-
-The executable returns nonzero if the transition sequence or conservation
-check differs. It intentionally uses normalized in-process events so its
-transcript is deterministic. Native socket/session behavior is covered by
-`sorx_mockx_md_session_tests`, `sorx_quickfix_store_recovery_tests`, and
-`sorx_mockx_venue_runtime_tests`; production venue certification remains
-external environment work.
+The [MockX exchange fixture](tests/exchange_mockx/README.md) runs an A-only
+round trip, a protected IOC across A and B, and withdrawal and fresh snapshot
+recovery after a dropped MoldUDP64 message. Each run captures the exchange's
+FIX traffic and depth snapshots, reconciles the final SORX parent, children
+and open risk, and tears down its Compose project.
 
 ## Production venue sessions
 
@@ -232,14 +197,20 @@ unusable `FileStorePath` settings fail closed.
 
 ## Persistence and recovery semantics
 
-Journal and checkpoint bytes use explicit canonical big-endian encoding, not
-raw C++ object representations. The journal has a checksummed header and
+Journal and checkpoint encoders write canonical big-endian fields. The journal has a checksummed header and
 checksummed logical batches with monotonic batch and record IDs. A batch is
 visible only after its commit marker and an OS durable flush. Replay validates
 complete batches, rejects incompatible headers or corruption in committed
 history, and ignores an incomplete torn tail. A process-wide exclusive lock
 prevents two owners of the same journal. Checkpoints use checksummed temporary
 write, durable flush, and atomic replacement.
+
+The embedded constructor also accepts an exclusively owned recorder. Each commit
+includes a recovery base or a checksummed delta. Together they preserve original
+identities, partial fills, reservations, pending replacements and execution
+deduplication. On the bounded recorder each queued new child holds space for
+dispatch authorization. Cancel and reconciliation traffic have reserved capacity.
+Recovery tests reopen committed file and FRAM bytes after an ambiguous send.
 
 Startup acquires the journal lock, validates the route-critical hash, replays
 durable state and ID/session counters, restores session stores, and remains in

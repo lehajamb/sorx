@@ -203,6 +203,7 @@ constexpr std::uint64_t kConfigurationGeneration = 13U;
     instrument.maximum_open_parents = 100U;
     instrument.maximum_open_children = 100U;
     instrument.maximum_gross_outstanding = Quantity{10'000U};
+    output.algorithms.push_back({instrument.instrument, RoutingAlgorithm::PricePriority});
     output.risk.instruments.push_back(instrument);
     output.risk.venues.push_back(
         VenueRiskLimit{kVenueOne, true, Quantity{10'000U}});
@@ -611,16 +612,14 @@ struct Fixture final {
           route_kernel(
               route_configuration,
               *candidates,
-              AdaptivePolicyMode::Optional,
               WireIdentityMode::ReferenceGeneric),
           accounts(account_configuration()),
           clients(client_configuration()),
-          risk_kernel(
-              make_risk_configuration(), accounts, clients, restricted),
+          risk_kernel(route_kernel.configure_account_risk(
+              make_risk_configuration(), accounts, clients, restricted)),
           tier0({64U, 4U, 4U, true}),
           recorder(tier0, risk_kernel, route_kernel, venue_one),
           pipeline(
-              risk_kernel,
               route_kernel,
               recorder,
               registry,
@@ -638,7 +637,7 @@ struct Fixture final {
     std::array<risk::AccountRiskConfig, 1U> accounts;
     std::array<risk::ClientRiskConfig, 1U> clients;
     std::array<InstrumentId, 0U> restricted{};
-    risk::RiskKernel risk_kernel;
+    risk::RiskKernel& risk_kernel;
     recorder::InMemoryCommitLog tier0;
     VenueTxQueues venue_one;
     VenueTxQueues venue_two;
@@ -981,6 +980,66 @@ void assert_batch_is_complete(
     assert(batch.dispatch_authorization() == expected_authorization);
 }
 
+void test_owner_checkpoint_restores_account_and_client() {
+    auto active = std::make_unique<Fixture>();
+    const auto command = make_command();
+    const auto result = active->pipeline.try_dispatch(command, make_parent(), live_views(), metadata());
+    assert(result.dispatched());
+    const auto image = active->route_kernel.save_state();
+    assert(image.size() <= active->route_kernel.maximum_saved_state_size());
+    std::vector<std::byte> destination{std::byte{0x73}};
+    destination.reserve(1 + image.size());
+    {
+        allocation_probe::Scope probe;
+        active->route_kernel.save_state_into(destination);
+        assert(probe.allocations() == 0);
+    }
+    assert(destination.front() == std::byte{0x73});
+    assert(std::equal(image.begin(), image.end(), destination.begin() + 1, destination.end()));
+    const auto saved_size = destination.size();
+    bool rejected{};
+    try {
+        active->route_kernel.save_state_into(destination);
+    } catch (const std::length_error&) { rejected = true; }
+    assert(rejected && destination.size() == saved_size);
+    auto restarted = std::make_unique<Fixture>();
+    restarted->route_kernel.restore_state(image);
+    const auto before = active->risk_kernel.account_counters(kAccount);
+    const auto after = restarted->risk_kernel.account_counters(kAccount);
+    assert(before.open_quantity && before.open_quantity == after.open_quantity);
+    assert(before.open_notional == after.open_notional && before.open_orders == after.open_orders);
+    assert(restarted->risk_kernel.client_counters(kClient).open_quantity == after.open_quantity);
+    assert(restarted->route_kernel.instrument_counters(kInstrument).gross_outstanding == after.open_quantity);
+    assert(restarted->risk_kernel.plan(command, metadata().decision_time_ns).disposition ==
+           risk::RiskPlanDisposition::DuplicateReplay);
+    const auto child = restarted->route_kernel.inspect().children.front();
+    adapters::NormalizedExecutionReport fill{};
+    fill.venue = child.venue;
+    fill.session_epoch = child.session_epoch;
+    fill.wire_order_id = child.wire_order_id;
+    fill.execution_id = "after-restart-fill";
+    fill.kind = adapters::ExecutionKind::Trade;
+    fill.status = adapters::NormalizedOrderStatus::PartiallyFilled;
+    fill.cumulative_quantity = Quantity{1};
+    fill.last_quantity = Quantity{1};
+    fill.last_price = child.limit_price;
+    fill.leaves_quantity = Quantity{child.ordered.units - 1U};
+    assert(restarted->route_kernel.execution(fill).status == LiveStatus::Applied);
+    assert(restarted->risk_kernel.client_counters(kClient).open_quantity.units == before.open_quantity.units - 1);
+    assert(restarted->risk_kernel.account_counters(kAccount).open_quantity ==
+           restarted->route_kernel.instrument_counters(kInstrument).gross_outstanding);
+    {
+        allocation_probe::Scope probe;
+        restarted->route_kernel.restore_committed_state(image);
+        assert(probe.allocations() == 0);
+    }
+    assert(restarted->route_kernel.save_state() == image);
+    assert(restarted->risk_kernel.account_counters(kAccount).open_quantity == before.open_quantity);
+    assert(restarted->risk_kernel.client_counters(kClient).open_notional == before.open_notional);
+    assert(restarted->route_kernel.execution(fill).status == LiveStatus::Applied);
+    assert(restarted->route_kernel.execution(fill).status == LiveStatus::Duplicate);
+}
+
 void test_success_one_append_exact_frames_and_conservation() {
     Fixture fixture;
     const auto views = live_views();
@@ -1051,8 +1110,7 @@ void test_success_one_append_exact_frames_and_conservation() {
            ReleaseStatus::Released);
     assert(fixture.route_kernel.release_child(parent.id, kVenueTwo) ==
            ReleaseStatus::Released);
-    assert(fixture.risk_kernel.terminal(parent.id) ==
-           risk::RiskAccountingStatus::Applied);
+    assert(!fixture.risk_kernel.active_parent(parent.id).found);
     assert(fixture.route_kernel.active_parent_count() == 0U);
     assert(fixture.route_kernel.instrument_counters(kInstrument)
                .gross_outstanding == Quantity{});
@@ -1160,12 +1218,8 @@ void test_partial_ioc_releases_unrouted_risk_and_replays_exact_durable_bytes() {
 
     assert(fixture.route_kernel.release_child(parent.id, kVenueOne) ==
            ReleaseStatus::Released);
-    assert(fixture.risk_kernel.release(parent.id, Quantity{4U}) ==
-           risk::RiskAccountingStatus::Applied);
     assert(fixture.route_kernel.release_child(parent.id, kVenueTwo) ==
            ReleaseStatus::Released);
-    assert(fixture.risk_kernel.release(parent.id, Quantity{6U}) ==
-           risk::RiskAccountingStatus::Applied);
     assert(fixture.route_kernel.active_parent_count() == 0U);
     assert(fixture.route_kernel.instrument_counters(kInstrument)
                .gross_outstanding == Quantity{});
@@ -1436,12 +1490,11 @@ void test_missing_receipt_is_explicit_incomplete_locator_failstop() {
     RouteKernel route_kernel(
         route_configuration,
         *candidates,
-        AdaptivePolicyMode::Optional,
         WireIdentityMode::ReferenceGeneric);
     const auto accounts = account_configuration();
     const auto clients = client_configuration();
     const std::array<InstrumentId, 0U> restricted{};
-    risk::RiskKernel risk_kernel(
+    auto& risk_kernel = route_kernel.configure_account_risk(
         make_risk_configuration(), accounts, clients, restricted);
     MissingReceiptCommitLog commit_log;
     VenueTxQueues venue_one;
@@ -1455,7 +1508,6 @@ void test_missing_receipt_is_explicit_incomplete_locator_failstop() {
            VenueRegistrationStatus::Registered);
     assert(registry.seal());
     DispatchPipeline pipeline(
-        risk_kernel,
         route_kernel,
         commit_log,
         registry,
@@ -1505,12 +1557,11 @@ void test_corrupt_receipt_and_ring_fram_hot_path_zero_alloc() {
         RouteKernel route_kernel(
             route_configuration,
             *candidates,
-            AdaptivePolicyMode::Optional,
             WireIdentityMode::ReferenceGeneric);
         const auto accounts = account_configuration();
         const auto clients = client_configuration();
         const std::array<InstrumentId, 0U> restricted{};
-        risk::RiskKernel risk_kernel(
+        route_kernel.configure_account_risk(
             make_risk_configuration(), accounts, clients, restricted);
         recorder::RingFramCommitLog fram_log({16U, 4U, 2U, false});
         VenueTxQueues venue_one;
@@ -1524,7 +1575,6 @@ void test_corrupt_receipt_and_ring_fram_hot_path_zero_alloc() {
                VenueRegistrationStatus::Registered);
         assert(registry.seal());
         DispatchPipeline pipeline(
-            risk_kernel,
             route_kernel,
             fram_log,
             registry,
@@ -1607,6 +1657,7 @@ void test_permissive_risk_helpers_enable_pure_routing_unit_tests() {
     const auto candidates = candidate_table();
     CoreConfiguration route_config;
     route_config.risk.generation = kRiskGeneration;
+    route_config.algorithms.push_back({kInstrument, RoutingAlgorithm::PricePriority});
     route_config.risk.instruments.push_back(
         InstrumentRiskLimit::permissive(kInstrument));
     route_config.risk.venues.push_back(VenueRiskLimit::permissive(kVenueOne));
@@ -1616,13 +1667,12 @@ void test_permissive_risk_helpers_enable_pure_routing_unit_tests() {
     RouteKernel route_kernel(
         route_config,
         *candidates,
-        AdaptivePolicyMode::Optional,
         WireIdentityMode::ReferenceGeneric);
     const std::array accounts{risk::AccountRiskConfig::permissive(kAccount)};
     const std::array clients{
         risk::ClientRiskConfig::permissive(kClient, kAccount)};
     const std::array<InstrumentId, 0U> restricted{};
-    risk::RiskKernel risk_kernel(
+    route_kernel.configure_account_risk(
         risk::RiskKernelConfig::permissive(
             kRiskGeneration, kConfigurationGeneration),
         accounts,
@@ -1642,7 +1692,6 @@ void test_permissive_risk_helpers_enable_pure_routing_unit_tests() {
     assert(registry.seal());
 
     DispatchPipeline pipeline(
-        risk_kernel,
         route_kernel,
         commit_log,
         registry,
@@ -1912,9 +1961,191 @@ void test_cancel_priority_survives_normal_saturation() {
 }
 
 
+void live_replace_waits_for_terminal_and_releases_racing_fill_risk() {
+    RouteKernel kernel(make_route_configuration(), *candidate_table(), WireIdentityMode::ReferenceGeneric);
+    auto views = live_views();
+    const auto request = make_parent(1, 4, Price{100});
+    const auto plan = kernel.plan(request, views, 1'050);
+    assert(plan.accepted() && plan.plan.allocation_count == 1);
+    assert(kernel.commit(plan.plan, views, 1'051).committed());
+    const auto first = *kernel.child(plan.plan.planned_children[0].child_order_id);
+    adapters::NormalizedExecutionReport trade;
+    trade.venue = first.venue;
+    trade.session_epoch = first.venue_session_epoch;
+    trade.wire_order_id.assign(reinterpret_cast<const char*>(first.wire_identity.bytes.data()), first.wire_identity.size);
+    trade.execution_id = "RACING";
+    trade.kind = adapters::ExecutionKind::Trade;
+    trade.status = NormalizedOrderStatus::PartiallyFilled;
+    trade.last_price = Price{100};
+    trade.last_quantity = Quantity{1};
+    trade.cumulative_quantity = Quantity{1};
+    trade.leaves_quantity = Quantity{3};
+    auto canceled = trade;
+    canceled.execution_id = "CANCEL";
+    canceled.kind = adapters::ExecutionKind::Canceled;
+    canceled.status = NormalizedOrderStatus::Canceled;
+    canceled.last_quantity.reset();
+    canceled.last_price.reset();
+    canceled.leaves_quantity = Quantity{};
+    adapters::LocalDispatchResult local;
+    local.child = first.child;
+    local.state = adapters::LocalDispatchState::AcceptedLocally;
+    local.kind = adapters::DispatchAttemptKind::New;
+    local.venue = first.venue;
+    local.session_epoch = first.venue_session_epoch;
+    local.wire_order_id = trade.wire_order_id;
+    InlineWireIdentity cancel_wire;
+    cancel_wire.bytes[0] = std::byte{'C'};
+    cancel_wire.size = 1;
+    const ParentReplace replacement{request.id, Quantity{5}, Price{100}};
+    for (auto& view : views) ++view.tx_credit_generation;
+    {
+        allocation_probe::Scope probe;
+        assert(kernel.request_status(request) == RequestStatus::Replay);
+        local.attempt_id = kernel.begin_dispatch(first.child, local.kind);
+        assert(local.attempt_id && kernel.dispatch_result(local).status == LiveStatus::Applied);
+        const auto cancel = kernel.replace(replacement);
+        assert(cancel.cancel_count == 1 && cancel.cancel_children.front() == first.child && !cancel.replacement);
+        assert(kernel.replace(replacement).status == LiveStatus::Duplicate);
+        assert(kernel.begin_dispatch(first.child, adapters::DispatchAttemptKind::Cancel, cancel_wire));
+        assert(!kernel.execution(trade).replacement);
+        assert(kernel.child(first.child)->state == ChildState::CancelPending);
+        assert(kernel.execution(trade).status == LiveStatus::Duplicate);
+        assert(kernel.instrument_counters(kInstrument).gross_outstanding == Quantity{3});
+        const auto ready = kernel.execution(canceled);
+        assert(ready.replacement && ready.replacement->quantity == Quantity{4});
+        assert(kernel.instrument_counters(kInstrument).gross_outstanding == Quantity{});
+        const auto next = kernel.plan(*ready.replacement, views, 1'055);
+        assert(next.accepted() && kernel.commit(next.plan, views, 1'056).committed());
+        const auto second = kernel.child(next.plan.planned_children[0].child_order_id);
+        assert(second && second->parent_revision == 2 && second->ordered == Quantity{4});
+        assert(kernel.child(first.child)->state == ChildState::Canceled);
+        assert(kernel.parent(request.id)->filled == Quantity{1} && kernel.parent(request.id)->requested_total == Quantity{5});
+        assert(probe.allocations() == 0);
+    }
+}
+
+void live_execution_dedup_is_per_venue_and_reordered_reports_reduce_risk_once() {
+    RouteKernel kernel(make_route_configuration(), *candidate_table(), WireIdentityMode::ReferenceGeneric);
+    auto views = live_views();
+    const auto order = make_parent();
+    const auto plan = kernel.plan(order, views, 1'050);
+    assert(plan.accepted() && plan.plan.allocation_count == 2);
+    assert(kernel.commit(plan.plan, views, 1'051).committed());
+    auto report = [&](std::size_t n, const char* id, std::uint64_t last, std::uint64_t cum, NormalizedOrderStatus status) {
+        const auto c = *kernel.child(plan.plan.planned_children[n].child_order_id);
+        adapters::NormalizedExecutionReport e;
+        e.venue = c.venue;
+        e.session_epoch = c.venue_session_epoch;
+        e.wire_order_id.assign(reinterpret_cast<const char*>(c.wire_identity.bytes.data()), c.wire_identity.size);
+        e.execution_id = id;
+        e.kind = adapters::ExecutionKind::Trade;
+        e.status = status;
+        e.last_price = c.limit_price;
+        e.last_quantity = Quantity{last};
+        e.cumulative_quantity = Quantity{cum};
+        e.leaves_quantity = Quantity{c.ordered.units - cum};
+        return e;
+    };
+    const auto final_a = report(0, "SAME", 2, 4, NormalizedOrderStatus::Filled);
+    const auto partial_a = report(0, "FIRST", 2, 2, NormalizedOrderStatus::PartiallyFilled);
+    const auto final_b = report(1, "SAME", 6, 6, NormalizedOrderStatus::Filled);
+    allocation_probe::Scope probe;
+    assert(kernel.execution(final_a).status == LiveStatus::Applied);
+    assert(kernel.execution(final_a).status == LiveStatus::Duplicate);
+    assert(kernel.instrument_counters(kInstrument).gross_outstanding == Quantity{10});
+    assert(kernel.execution(final_b).status == LiveStatus::Applied);
+    assert(kernel.instrument_counters(kInstrument).gross_outstanding == Quantity{4});
+    assert(kernel.execution(partial_a).status == LiveStatus::Applied);
+    assert(kernel.instrument_counters(kInstrument).gross_outstanding == Quantity{});
+    assert(kernel.parent(order.id)->filled == Quantity{10});
+    assert(kernel.parent(order.id)->state == ParentState::Filled);
+    assert(probe.allocations() == 0);
+}
+
+void completed_history_recycles_active_slots_without_forgetting_nonmonotone_ids() {
+    auto config = make_route_configuration();
+    config.capacities.parents = 1;
+    config.capacities.completed_parents = 2;
+    config.capacities.archived_children = 2;
+    const auto table = candidate_table();
+    RouteKernel kernel(config, *table, WireIdentityMode::ReferenceGeneric);
+    auto views = live_views();
+    const auto empty = kernel.save_state();
+    const auto first = make_parent(90, 1, Price{100});
+    const auto second = make_parent(12, 1, Price{100});
+    const auto third = make_parent(3, 1, Price{100});
+    for (const auto& order : {first, second, third}) {
+        for (auto& view : views) ++view.tx_credit_generation;
+        allocation_probe::Scope probe;
+        const auto plan = kernel.plan(order, views, 1'050);
+        assert(plan.accepted() && kernel.commit(plan.plan, views, 1'051).committed());
+        assert(kernel.release_child(order.id, kVenueOne) == ReleaseStatus::Released);
+        assert(kernel.active_parent_count() == 0);
+        assert(probe.allocations() == 0);
+    }
+    const auto image = kernel.save_state();
+    {
+        allocation_probe::Scope probe;
+        kernel.restore_committed_state(empty);
+        assert(kernel.request_status(first) == RequestStatus::New);
+        kernel.restore_committed_state(image);
+        assert(kernel.request_status(first) == RequestStatus::Replay);
+        assert(probe.allocations() == 0);
+    }
+    assert(kernel.save_state() == image);
+    RouteKernel restarted(config, *table, WireIdentityMode::ReferenceGeneric);
+    restarted.restore_state(image);
+    const auto snapshot = restarted.inspect();
+    assert(snapshot.parents.size() == 3 && snapshot.children.size() == 3);
+    for (const auto& order : {first, second, third}) {
+        assert(restarted.request_status(order) == RequestStatus::Replay);
+        auto conflict = order;
+        conflict.quantity = Quantity{2};
+        assert(restarted.request_status(conflict) == RequestStatus::Conflict);
+    }
+    assert(restarted.plan(make_parent(70, 1), views, 1'052).status == PlanStatus::CapacityExceeded);
+    assert(restarted.instrument_counters(kInstrument).gross_outstanding == Quantity{});
+}
+
+void configured_lifecycle_capacity_preserves_ownership() {
+    auto config = make_route_configuration();
+    config.capacities.parents = 1;
+    config.capacities.executions = 1;
+    config.capacities.archived_children = 0;
+    RouteKernel kernel(config, *candidate_table(), WireIdentityMode::ReferenceGeneric);
+    auto views = live_views();
+    const auto request = make_parent(1, 4, Price{100});
+    const auto plan = kernel.plan(request, views, 1'050);
+    assert(plan.accepted() && kernel.commit(plan.plan, views, 1'051).committed());
+    const auto child = *kernel.child(plan.plan.planned_children[0].child_order_id);
+    adapters::NormalizedExecutionReport ack;
+    ack.venue = child.venue;
+    ack.session_epoch = child.venue_session_epoch;
+    ack.wire_order_id.assign(reinterpret_cast<const char*>(child.wire_identity.bytes.data()), child.wire_identity.size);
+    ack.execution_id = "ONE";
+    ack.status = NormalizedOrderStatus::Working;
+    auto exhausted = ack;
+    exhausted.execution_id = "TWO";
+    allocation_probe::Scope probe;
+    assert(kernel.execution(ack).status == LiveStatus::Applied);
+    assert(kernel.execution(ack).status == LiveStatus::Duplicate);
+    assert(kernel.execution(exhausted).status == LiveStatus::CapacityExceeded);
+    assert(kernel.child(child.child)->state == ChildState::Ambiguous);
+    assert(kernel.child(child.child)->quantity == Quantity{4});
+    assert(kernel.replace({request.id, Quantity{3}, Price{100}}).status == LiveStatus::CapacityExceeded);
+    assert(kernel.plan(make_parent(2, 1), views, 1'052).status == PlanStatus::CapacityExceeded);
+    assert(kernel.instrument_counters(kInstrument).gross_outstanding == Quantity{4});
+    assert(probe.allocations() == 0);
+}
 }  // namespace
 
 int main() {
+    test_owner_checkpoint_restores_account_and_client();
+    live_replace_waits_for_terminal_and_releases_racing_fill_risk();
+    live_execution_dedup_is_per_venue_and_reordered_reports_reduce_risk_once();
+    configured_lifecycle_capacity_preserves_ownership();
+    completed_history_recycles_active_slots_without_forgetting_nonmonotone_ids();
     test_permissive_risk_helpers_enable_pure_routing_unit_tests();
     test_success_one_append_exact_frames_and_conservation();
     test_partial_ioc_releases_unrouted_risk_and_replays_exact_durable_bytes();

@@ -6,13 +6,20 @@ SORX provides a deterministic in-process MockX example and separate native marke
 
 | Boundary | What it exercises | Requirements |
 |---|---|---|
-| `sorx_multi_mockx_demo` | Two normalized feeds, `SorRuntime`, durable order ownership, normalized FIX fields, fills, and conservation | Part of the default build. Runs entirely in process. |
+| `sorx_exchange_runner` | Native market data, FIX order entry, fills and conservation through the embedded runtime | QuickFIX-enabled test build and Docker MockX fixture |
 | `MockXMdAdapter` | MockX MoldUDP64/ITCH and GLIMPSE/SoupBinTCP decoding through a bounded raw-input seam | Bytes supplied by a caller; no socket ownership in this class |
 | `MockXMdSession` | UDP receive, multicast/unicast selection, GLIMPSE connection/login/retry, and feed orchestration | Configured network endpoints and publication sink |
 | `QuickFixSessionAdapter` | One exact FIX session, normalized callbacks, new/cancel dispatch results, persistent native store | `SORX_ENABLE_QUICKFIX=ON` and a discoverable QuickFIX C++ installation |
 | `MockXVenueRuntime` | One venue's market-data session, QuickFIX adapter, bounded callback queues, adjacency, egress, and recovery gating | QuickFIX-enabled build and an already constructed `SorRuntime` |
+| `sorx_exchange_runner` | Embedded SORX against FIX-seeded MockX venues, including a split IOC and a forced feed gap | Docker, the pinned MockX checkout and a QuickFIX-enabled test build |
 
-The demo's FIX output is a field-value transcript, not a transmitted FIX session. The [Getting Started](https://github.com/lehajamb/sorx/wiki/Getting-Started) result demonstrates deterministic profile behavior; it does not prove remote server connectivity or certification.
+The BTC-USDT exchange fixture uses the `MockXFix44Price4Qty3` profile. A
+quantity of two lots encodes as FIX OrderQty `0.002`. A native ITCH price
+of `1000000` encodes as FIX Price `100.0000`. The profile name is part of
+the child's durable wire identity. The fixture records actual venue books,
+FIX reports, parent and child snapshots, and recovery sequence cuts.
+[Build and run the external cases](https://github.com/lehajamb/sorx/tree/main/tests/exchange_mockx)
+
 
 ## Build the optional QuickFIX layer in this checkout
 
@@ -72,7 +79,6 @@ Automatic recovery completion is enabled by default, but the venue runtime does 
 | Feed never reaches live | Snapshot session/cut, buffered sequences, GLIMPSE authentication, and raw/adapter queue-loss counters |
 | Session degrades under load | Bounded callback capacity, consumer progress, and retained-event failure counters |
 | Recovery remains closed after logon | Unresolved children, per-instrument live/fresh books, session epoch, and accounting consistency |
-| Demo passes but a remote venue fails | Native framing/session tests and the actual server configuration; the demo sends no network traffic |
 
 Native Nasdaq/Cboe codec foundations belong to the separate [Protocol and Connector Foundations](https://github.com/lehajamb/sorx/wiki/Protocol-and-Connector-Foundations) page. They are not additional ready-to-run `MockXVenueRuntime` replacements.
 

@@ -133,9 +133,9 @@ int main() {
                   sorx::recorder::kHotPathCommitIntentMaxBytes);
     static_assert(sorx::fastpath::kCancelCommitIntentBytes <=
                   sorx::recorder::kHotPathCommitIntentMaxBytes);
-    static_assert(sorx::fastpath::kDispatchRecordVersion == 1U);
+    static_assert(sorx::fastpath::kDispatchRecordVersion == 2U);
     static_assert(sorx::fastpath::kDispatchSchemaMagic == 0x53524450U);
-    static_assert(sorx::recovery::kRecoveryCheckpointVersion == 1U);
+    static_assert(sorx::recovery::kRecoveryCheckpointVersion == 2U);
     static_assert(std::is_trivially_copyable_v<sorx::recorder::CommitReceipt>);
     static_assert(sizeof(sorx::recorder::CommitReceipt) <= 160U);
     static_assert(sizeof(sorx::fastpath::AuthorizedFrame) <= 10U * 64U);

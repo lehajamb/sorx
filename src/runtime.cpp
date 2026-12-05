@@ -1,9 +1,17 @@
+#include "embedded_forwarder.hpp"
 #include "sorx/runtime.hpp"
+#include "persistence/transition_journal.hpp"
+#include "persistence/state_delta.hpp"
 
 #include "sorx/runtime_queues.hpp"
+#include "sorx/dataplane/route_kernel.hpp"
+#include "sorx/support/endian_io.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <exception>
 #include <functional>
 #include <future>
@@ -12,6 +20,8 @@
 #include <memory>
 #include <set>
 #include <span>
+#include <string>
+#include <string_view>
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
@@ -30,47 +40,116 @@ bool is_cancel_effect(const CoreEffect& effect) noexcept {
     return std::holds_alternative<DispatchCancelEffect>(effect);
 }
 
-DispatchStartedEvent dispatch_started_event(
-    const CoreEffect& effect,
-    const std::uint64_t attempt_id) {
-    return std::visit(
-        [attempt_id](const auto& dispatch) {
-            const auto& intent = dispatch.intent;
-            if constexpr (
-                std::is_same_v<
-                    std::decay_t<decltype(dispatch)>,
-                    DispatchNewEffect>) {
-                return DispatchStartedEvent{
-                    intent.child,
-                    adapters::DispatchAttemptKind::New,
-                    attempt_id,
-                    intent.venue,
-                    intent.session_epoch,
-                    intent.wire_order_id,
-                };
-            } else {
-                return DispatchStartedEvent{
-                    intent.child,
-                    adapters::DispatchAttemptKind::Cancel,
-                    attempt_id,
-                    intent.venue,
-                    intent.session_epoch,
-                    intent.cancel_wire_order_id,
-                };
-            }
-        },
-        effect);
-}
+struct QueuedWireId final {
+    std::array<char, adapters::kMaximumWireOrderIdLength> bytes{};
+    std::size_t length{};
 
-void assign_dispatch_attempt(
-    CoreEffect& effect,
-    const std::uint64_t attempt_id) {
-    std::visit(
-        [attempt_id](auto& dispatch) {
-            dispatch.intent.dispatch_attempt_id = attempt_id;
-        },
-        effect);
-}
+    bool assign(std::string_view text) noexcept {
+        if (text.empty() || text.size() > bytes.size()) return false;
+        std::copy(text.begin(), text.end(), bytes.begin());
+        length = text.size();
+        return true;
+    }
+
+    [[nodiscard]] std::string_view view() const noexcept { return {bytes.data(), length}; }
+};
+
+// Symbols refer to the runtime's immutable startup dictionary. A polled
+// envelope stays independent of the forwarding owner's next scratch output.
+struct QueuedEffect final {
+    adapters::DispatchAttemptKind kind{};
+    VenueId venue{};
+    ParentOrderId parent{};
+    ChildOrderId child{};
+    InstrumentId instrument{};
+    Side side{};
+    Quantity quantity{}, canonical_quantity{}, venue_quantity{};
+    Price price{}, canonical_price{}, venue_price{};
+    adapters::TimeInForce time_in_force{};
+    std::uint64_t revision{}, session_epoch{}, attempt{};
+    QueuedWireId wire_id, original_id;
+    std::string_view symbol;
+
+    bool assign(const CoreEffect& effect, const std::set<std::string, std::less<>>& symbols) {
+        return std::visit([&](const auto& dispatch) {
+            const auto& intent = dispatch.intent;
+            const auto name = symbols.find(intent.wire_symbol);
+            if (name == symbols.end()) return false;
+            symbol = *name;
+            venue = intent.venue;
+            parent = intent.parent;
+            child = intent.child;
+            side = intent.side;
+            session_epoch = intent.session_epoch;
+            attempt = intent.dispatch_attempt_id;
+            if constexpr (std::is_same_v<std::decay_t<decltype(dispatch)>, DispatchNewEffect>) {
+                kind = adapters::DispatchAttemptKind::New;
+                instrument = intent.instrument;
+                quantity = intent.quantity;
+                canonical_quantity = intent.canonical_quantity;
+                venue_quantity = intent.venue_quantity;
+                price = intent.limit_price;
+                canonical_price = intent.canonical_limit_price;
+                venue_price = intent.venue_limit_price;
+                revision = intent.parent_revision;
+                time_in_force = intent.time_in_force;
+                return wire_id.assign(intent.wire_order_id);
+            } else {
+                kind = adapters::DispatchAttemptKind::Cancel;
+                quantity = intent.original_quantity;
+                canonical_quantity = intent.canonical_original_quantity;
+                venue_quantity = intent.venue_original_quantity;
+                return wire_id.assign(intent.cancel_wire_order_id) && original_id.assign(intent.original_wire_order_id);
+            }
+        }, effect);
+    }
+
+    void write_into(CoreEffect& output) const {
+        if (kind == adapters::DispatchAttemptKind::Cancel) {
+            auto& cancel = std::get<DispatchCancelEffect>(output).intent;
+            cancel.venue = venue;
+            cancel.parent = parent;
+            cancel.child = child;
+            cancel.side = side;
+            cancel.original_quantity = quantity;
+            cancel.session_epoch = session_epoch;
+            cancel.original_wire_order_id.assign(original_id.view());
+            cancel.cancel_wire_order_id.assign(wire_id.view());
+            cancel.wire_symbol.assign(symbol);
+            cancel.dispatch_attempt_id = attempt;
+            cancel.canonical_original_quantity = canonical_quantity;
+            cancel.venue_original_quantity = venue_quantity;
+            return;
+        }
+        auto& send = std::get<DispatchNewEffect>(output).intent;
+        send.venue = venue;
+        send.parent = parent;
+        send.child = child;
+        send.instrument = instrument;
+        send.side = side;
+        send.quantity = quantity;
+        send.limit_price = price;
+        send.time_in_force = time_in_force;
+        send.parent_revision = revision;
+        send.session_epoch = session_epoch;
+        send.wire_order_id.assign(wire_id.view());
+        send.wire_symbol.assign(symbol);
+        send.dispatch_attempt_id = attempt;
+        send.canonical_quantity = canonical_quantity;
+        send.canonical_limit_price = canonical_price;
+        send.venue_quantity = venue_quantity;
+        send.venue_limit_price = venue_price;
+    }
+
+    void start(DispatchStartedEvent& event) const {
+        event.child = child;
+        event.kind = kind;
+        event.attempt_id = 0;
+        event.venue = venue;
+        event.session_epoch = session_epoch;
+        event.wire_order_id.assign(wire_id.view());
+    }
+};
 
 bool child_is_terminal(const ChildState state) noexcept {
     return state == ChildState::Filled ||
@@ -79,6 +158,8 @@ bool child_is_terminal(const ChildState state) noexcept {
 }
 
 inline constexpr persistence::RecordType runtime_state_record_type = 2'000U;
+inline constexpr persistence::RecordType runtime_delta_record_type = 2'001U;
+inline constexpr persistence::RecordType runtime_packed_base_record_type = 2'002U;
 inline constexpr std::uint32_t runtime_state_magic = 0x53585253U;
 inline constexpr std::uint16_t runtime_state_version = 1U;
 
@@ -181,10 +262,9 @@ struct SavedRuntimeState final {
     std::vector<std::byte> core_state;
 };
 
-std::vector<std::byte> encode_runtime_state(
+std::vector<std::byte> runtime_state_prefix(
     const RouteRib& rib,
-    const CandidateTable& candidates,
-    const SorCore& core) {
+    const CandidateTable& candidates) {
     std::map<VenueId, AdminState> venue_admin;
     for (const auto& route : rib.routes()) {
         const auto [found, inserted] =
@@ -194,12 +274,6 @@ std::vector<std::byte> encode_runtime_state(
                 "RIB venue has inconsistent administrative state");
         }
     }
-    const auto core_state = core.save_state();
-    if (venue_admin.size() > std::numeric_limits<std::uint32_t>::max() ||
-        core_state.size() > std::numeric_limits<std::uint32_t>::max()) {
-        throw std::length_error("runtime state image is too large");
-    }
-
     std::vector<std::byte> output;
     put_u32(output, runtime_state_magic);
     put_u16(output, runtime_state_version);
@@ -210,8 +284,6 @@ std::vector<std::byte> encode_runtime_state(
         put_u32(output, venue.value());
         put_u8(output, static_cast<std::uint8_t>(state));
     }
-    put_u32(output, static_cast<std::uint32_t>(core_state.size()));
-    output.insert(output.end(), core_state.begin(), core_state.end());
     return output;
 }
 
@@ -332,12 +404,18 @@ validate_wire_identity_factory(
 }  // namespace
 
 struct SorRuntime::Impl final {
-    using EgressQueue = runtime::PriorityEgressQueue<CoreEffect>;
-    using CoordinatorWork = std::function<void()>;
+    using EgressQueue = runtime::PriorityEgressQueue<QueuedEffect>;
+    struct CoordinatorWork {
+        void (*run)(void*);
+        void* context;
+    };
+
+    enum class AdmissionMode { WaitNormal, TryNormal, Critical };
 
     struct Processed final {
         CommandReceipt receipt;
-        std::vector<ParentReport> reports;
+        std::span<const ParentReport> reports;
+        std::uint64_t dispatch_attempt_id{};
     };
 
     struct HeldNormalReservation final {
@@ -346,33 +424,12 @@ struct SorRuntime::Impl final {
         std::size_t effect_index{};
     };
 
-    struct DeliveryTicket final {
-        std::shared_future<void> completed;
-
-        void wait() const {
-            if (completed.valid()) {
-                completed.get();
-            }
-        }
-    };
-
-    template <typename T>
-    struct Reported final {
-        T value;
-        DeliveryTicket delivery;
-    };
-
-    struct ReportBatch final {
-        std::vector<ParentReport> reports;
-        std::shared_ptr<std::promise<void>> completed;
-    };
-
     struct SinkChange final {
         IParentReportSink* sink{};
         std::shared_ptr<std::promise<void>> completed;
     };
 
-    using ReportWork = std::variant<ReportBatch, SinkChange>;
+    using ReportWork = std::variant<ParentReport, SinkChange>;
 
     struct VenueIngress final {
         std::unique_ptr<runtime::CapacityGate> market_data;
@@ -391,12 +448,30 @@ struct SorRuntime::Impl final {
     std::shared_ptr<const adapters::WireIdentityFactory>
         wire_identity_factory;
     std::shared_ptr<const CandidateTable> candidates;
-    std::unique_ptr<SorCore> core;
+    std::unique_ptr<detail::EmbeddedForwarder> core;
     std::filesystem::path checkpoint_path;
+    std::optional<persistence::CheckpointWriter> checkpoint_writer;
     std::size_t checkpoint_interval_batches{};
     std::size_t batches_since_checkpoint{};
-    persistence::Journal journal;
+    // A successful durable append swaps these images. A failed operation
+    // restores from the last commit without making another pre-command copy.
+    std::vector<std::byte> committed_image;
+    std::size_t committed_core_offset{};
+    std::vector<std::byte> state_image;
+    persistence::StateDeltaEncoder delta_encoder;
+    std::vector<std::byte> delta_bytes;
+    std::vector<std::byte> packed_base;
+    bool has_durable_base{};
+    std::size_t pending_normal_dispatches{};
+    std::size_t dispatch_slots_per_child{};
+    std::vector<std::byte> image_prefix;
+    std::uint64_t image_fib_generation{};
+    std::map<VenueId, std::size_t> cancel_counts;
+    persistence::TransitionJournal journal;
     std::map<VenueId, std::unique_ptr<EgressQueue>> egress;
+    std::set<std::string, std::less<>> wire_symbols;
+    std::array<QueuedEffect, dataplane::kMaximumCandidatesPerInstrument + 1> prepared_egress;
+    CoreEvent dispatch_start{0, DispatchStartedEvent{}};
     std::map<VenueId, VenueIngress> venue_ingress;
     std::unique_ptr<runtime::BoundedPriorityIngressQueue<CoordinatorWork>>
         coordinator_queue;
@@ -414,20 +489,21 @@ struct SorRuntime::Impl final {
     Impl(
         RuntimeConfiguration configuration,
         std::shared_ptr<const adapters::WireIdentityFactory>
-            input_wire_identity_factory)
+            input_wire_identity_factory,
+        std::unique_ptr<recorder::ICommitLog> transition_log)
         : core_configuration(configuration.validated.core),
           wire_identity_factory(validate_wire_identity_factory(
               configuration.validated,
               std::move(input_wire_identity_factory))),
           checkpoint_path(
-              configuration.checkpoint_path.empty()
+              configuration.checkpoint_path.empty() && !transition_log
                   ? std::filesystem::path{
                         configuration.journal_path.string() + ".checkpoint"}
                   : std::move(configuration.checkpoint_path)),
           checkpoint_interval_batches(configuration.checkpoint_interval_batches),
           journal(
               std::move(configuration.journal_path),
-              journal_header_for(configuration.validated)),
+              journal_header_for(configuration.validated), std::move(transition_log)),
           coordinator_queue(std::make_unique<
               runtime::BoundedPriorityIngressQueue<CoordinatorWork>>(
                   configuration.validated.ingress_capacity,
@@ -435,6 +511,7 @@ struct SorRuntime::Impl final {
                       1U, configuration.validated.venues.size()))),
           report_queue(std::make_unique<runtime::BoundedQueue<ReportWork>>(
               configuration.validated.ingress_capacity)) {
+        if (!checkpoint_path.empty()) checkpoint_writer.emplace(checkpoint_path, journal.header());
         if (checkpoint_interval_batches == 0U) {
             throw std::invalid_argument("checkpoint interval must be positive");
         }
@@ -461,37 +538,53 @@ struct SorRuntime::Impl final {
             venue_ingress.emplace(venue.id, std::move(ingress));
         }
         for (const auto& route : configuration.validated.routes) {
+            wire_symbols.insert(route.wire_symbol);
             if (!egress.contains(route.venue)) {
                 throw std::invalid_argument(
                     "configured route has no VenueRuntime");
             }
         }
 
+        std::get<DispatchStartedEvent>(dispatch_start.payload).wire_order_id.reserve(
+            adapters::kMaximumWireOrderIdLength);
         const auto replay = journal.replay();
         std::uint64_t restored_record_id = 0U;
         std::optional<SavedRuntimeState> restored;
-        const auto checkpoint = persistence::CheckpointStore::read(
-            checkpoint_path, journal.header());
+        const auto checkpoint = checkpoint_path.empty() ? std::nullopt :
+            persistence::CheckpointStore::read(checkpoint_path, journal.header());
         if (checkpoint.has_value()) {
             if (checkpoint->last_record_id > replay.last_record_id ||
                 checkpoint->last_batch_id > replay.last_batch_id) {
                 throw persistence::IncompatibleJournal(
                     "checkpoint is ahead of the journal");
             }
-            restored = decode_runtime_state(checkpoint->payload);
+            committed_image = checkpoint->payload;
             restored_record_id = checkpoint->last_record_id;
         }
         for (const auto& record : replay.records) {
-            if (record.record_id > restored_record_id &&
-                record.type == runtime_state_record_type) {
-                restored = decode_runtime_state(record.payload);
-                restored_record_id = record.record_id;
+            if (record.record_id <= restored_record_id) continue;
+            if (record.type != runtime_state_record_type && record.type != runtime_delta_record_type &&
+                record.type != runtime_packed_base_record_type) continue;
+            if (record.version != runtime_state_version)
+                throw persistence::IncompatibleJournal("unsupported runtime state version");
+            if (record.type == runtime_state_record_type) {
+                committed_image = record.payload;
+            } else if (record.type == runtime_packed_base_record_type) {
+                if (!persistence::decode_state_base(record.payload, committed_image))
+                    throw persistence::JournalCorruption("invalid packed runtime recovery base");
+            } else if (committed_image.empty() ||
+                       !persistence::apply_state_delta(committed_image, record.payload, committed_image)) {
+                throw persistence::JournalCorruption("runtime delta does not match the preceding recovery image");
             }
+            restored_record_id = record.record_id;
         }
-        if (!restored.has_value() && !replay.records.empty()) {
-            throw persistence::IncompatibleJournal(
-                "journal has no complete runtime state image");
+        if (!committed_image.empty()) {
+            restored = decode_runtime_state(committed_image);
+            committed_core_offset = committed_image.size() - restored->core_state.size();
+            has_durable_base = true;
         }
+        if (restored_record_id != replay.last_record_id || (!restored && !replay.records.empty()))
+            throw persistence::IncompatibleJournal("journal has no complete final runtime state");
 
         auto routes = std::move(configuration.validated.routes);
         report_thread = std::thread([this] { report_loop(); });
@@ -518,14 +611,14 @@ struct SorRuntime::Impl final {
     void require_coordinator() const {
         if (std::this_thread::get_id() != coordinator_thread_id) {
             throw std::logic_error(
-                "SorCore state accessed outside the coordinator thread");
+                "forwarding state accessed outside its coordinator");
         }
     }
 
     void coordinator_loop() noexcept {
         coordinator_thread_id = std::this_thread::get_id();
         while (auto work = coordinator_queue->wait_pop()) {
-            (*work)();
+            work->run(work->context);
         }
     }
 
@@ -538,18 +631,12 @@ struct SorRuntime::Impl final {
                     if constexpr (std::is_same_v<T, SinkChange>) {
                         sink = item.sink;
                         item.completed->set_value();
-                    } else {
-                        if (sink != nullptr) {
-                            for (const auto& report : item.reports) {
-                                try {
-                                    sink->on_parent_report(report);
-                                } catch (...) {
-                                    report_callback_failure_count.fetch_add(
-                                        1U, std::memory_order_relaxed);
-                                }
-                            }
+                    } else if (sink) {
+                        try {
+                            sink->on_parent_report(item);
+                        } catch (...) {
+                            report_callback_failure_count.fetch_add(1, std::memory_order_relaxed);
                         }
-                        item.completed->set_value();
                     }
                 },
                 *work);
@@ -575,64 +662,54 @@ struct SorRuntime::Impl final {
         }
     }
 
-    template <typename Function>
-    auto invoke_wait(Function function, const bool critical = false)
-        -> std::invoke_result_t<Function> {
-        using Result = std::invoke_result_t<Function>;
-        auto operation =
-            std::make_shared<std::decay_t<Function>>(std::move(function));
-        auto promise = std::make_shared<std::promise<Result>>();
-        auto future = promise->get_future();
-        CoordinatorWork work = [operation, promise]() mutable {
+    // Public entry points are synchronous. Each caller lends its command,
+    // reply and completion signal until the coordinator releases the mutex.
+    template<class Function>
+    auto invoke(Function& operation, AdmissionMode mode) {
+        using Value = std::invoke_result_t<Function&>;
+        using Reply = std::conditional_t<std::is_void_v<Value>, std::monostate, Value>;
+        std::optional<Reply> reply;
+        std::exception_ptr error;
+        std::mutex mutex;
+        std::condition_variable completion;
+        bool done{};
+        auto execute = [&] {
             try {
-                if constexpr (std::is_void_v<Result>) {
-                    std::invoke(*operation);
-                    promise->set_value();
+                if constexpr (std::is_void_v<Value>) {
+                    operation();
+                    reply.emplace();
                 } else {
-                    promise->set_value(std::invoke(*operation));
+                    reply.emplace(operation());
                 }
             } catch (...) {
-                promise->set_exception(std::current_exception());
+                error = std::current_exception();
             }
+            std::lock_guard lock(mutex);
+            done = true;
+            completion.notify_one();
         };
-        const bool queued = critical
-                                ? coordinator_queue->wait_push_critical(
-                                      std::move(work))
-                                : coordinator_queue->wait_push_normal(
-                                      std::move(work));
-        if (!queued) {
-            throw std::runtime_error("runtime coordinator is stopped");
-        }
-        if constexpr (std::is_void_v<Result>) {
-            future.get();
-        } else {
-            return future.get();
-        }
+        CoordinatorWork work{[](void* context) { (*static_cast<decltype(execute)*>(context))(); }, &execute};
+        bool queued;
+        if (mode == AdmissionMode::Critical) queued = coordinator_queue->wait_push_critical(work);
+        else if (mode == AdmissionMode::WaitNormal) queued = coordinator_queue->wait_push_normal(work);
+        else queued = accepting.load(std::memory_order_acquire) && coordinator_queue->try_push_normal(work);
+        if (!queued) return reply;
+        std::unique_lock lock(mutex);
+        completion.wait(lock, [&] { return done; });
+        if (error) std::rethrow_exception(error);
+        return reply;
     }
 
-    template <typename Function>
-    auto invoke_try(Function function)
-        -> std::optional<std::invoke_result_t<Function>> {
-        using Result = std::invoke_result_t<Function>;
-        static_assert(!std::is_void_v<Result>);
-        if (!accepting.load(std::memory_order_acquire)) {
-            return std::nullopt;
-        }
-        auto operation =
-            std::make_shared<std::decay_t<Function>>(std::move(function));
-        auto promise = std::make_shared<std::promise<Result>>();
-        auto future = promise->get_future();
-        CoordinatorWork work = [operation, promise]() mutable {
-            try {
-                promise->set_value(std::invoke(*operation));
-            } catch (...) {
-                promise->set_exception(std::current_exception());
-            }
-        };
-        if (!coordinator_queue->try_push_normal(std::move(work))) {
-            return std::nullopt;
-        }
-        return future.get();
+    template<class Function>
+    auto invoke_wait(Function operation, bool critical = false) -> std::invoke_result_t<Function> {
+        auto result = invoke(operation, critical ? AdmissionMode::Critical : AdmissionMode::WaitNormal);
+        if (!result) throw std::runtime_error("runtime coordinator is stopped");
+        if constexpr (!std::is_void_v<std::invoke_result_t<Function>>) return std::move(*result);
+    }
+
+    template<class Function>
+    auto invoke_try(Function operation) {
+        return invoke(operation, AdmissionMode::TryNormal);
     }
 
     void initialize_on_coordinator(
@@ -657,7 +734,7 @@ struct SorRuntime::Impl final {
             }
             candidates = compiler.compile_at_generation(
                 rib, restored->candidate_generation);
-            core = std::make_unique<SorCore>(
+            core = std::make_unique<detail::EmbeddedForwarder>(
                 core_configuration,
                 candidates,
                 wire_identity_factory);
@@ -689,7 +766,7 @@ struct SorRuntime::Impl final {
             }
         } else {
             candidates = compiler.compile(rib);
-            core = std::make_unique<SorCore>(
+            core = std::make_unique<detail::EmbeddedForwarder>(
                 core_configuration,
                 candidates,
                 wire_identity_factory);
@@ -704,38 +781,42 @@ struct SorRuntime::Impl final {
         }
     }
 
-    std::vector<persistence::RecordInput> journal_inputs(
-        const std::vector<DeterministicRecord>& records) const {
-        std::vector<persistence::RecordInput> output;
-        output.reserve(records.size());
-        for (const auto& record : records) {
-            output.push_back(persistence::RecordInput{
-                static_cast<persistence::RecordType>(record.kind),
-                1U,
-                record.ingress_sequence,
-                record.payload,
-            });
+    void rollback_core(
+        std::shared_ptr<const CandidateTable> previous_candidates,
+        const std::uint64_t sequence, const CoreEventPayload& payload) {
+        require_coordinator();
+        const auto bytes = std::span{committed_image}.subspan(committed_core_offset);
+        if (std::holds_alternative<RuntimeViewPublishedEvent>(payload) ||
+            std::holds_alternative<OrderEntrySessionEvent>(payload) ||
+            std::holds_alternative<CandidateTablePublishedEvent>(payload)) {
+            candidates = std::move(previous_candidates);
+            image_fib_generation = 0;
+            core = std::make_unique<detail::EmbeddedForwarder>(core_configuration, candidates, wire_identity_factory);
+            core->restore_state(bytes);
+        } else {
+            core->restore_committed_forwarding(bytes);
         }
-        return output;
+        next_ingress_sequence = sequence;
     }
 
-    void rollback_core(
-        const std::vector<std::byte>& state,
-        std::shared_ptr<const CandidateTable> previous_candidates,
-        const std::uint64_t sequence) {
-        require_coordinator();
-        candidates = std::move(previous_candidates);
-        core = std::make_unique<SorCore>(
-                core_configuration,
-                candidates,
-                wire_identity_factory);
-        core->restore_state(state);
-        next_ingress_sequence = sequence;
+    void publish_credits() {
+        for (const auto& [venue, queue] : egress) {
+            auto [normal, cancel] = queue->available_credits();
+            constexpr auto maximum = std::numeric_limits<std::uint32_t>::max();
+            core->set_egress_credits(venue, static_cast<std::uint32_t>(std::min<std::size_t>(normal, maximum)),
+                static_cast<std::uint32_t>(std::min<std::size_t>(cancel, maximum)));
+        }
     }
 
     Processed process_on_coordinator(
         CoreEventPayload payload,
         const bool public_command) {
+        CoreEvent event{0, std::move(payload)};
+        return process_event_on_coordinator(event, public_command);
+    }
+
+    Processed process_event_on_coordinator(CoreEvent& event, bool public_command) {
+        const auto& payload = event.payload;
         require_coordinator();
         Processed processed;
         if (fail_stopped) {
@@ -749,34 +830,74 @@ struct SorRuntime::Impl final {
         }
 
         const std::uint64_t sequence = next_ingress_sequence++;
-        const auto previous_state = core->save_state();
+        publish_credits();
+        if (state_image.capacity() == 0) {
+            const auto maximum = core->maximum_saved_state_size() + 64 + egress.size() * 5;
+            committed_image.reserve(maximum);
+            state_image.reserve(maximum);
+            delta_bytes.reserve(maximum);
+            if (journal.bounded()) packed_base.reserve(maximum);
+            if (!has_durable_base) core->save_state_into(committed_image);
+            for (const auto& [venue, _] : egress) cancel_counts.emplace(venue, 0);
+            // New dispatch changes only scalar fields in the current child, owner counters
+            // and up to three credits per venue. Each scalar can straddle two words.
+            // Its audit input contains fixed fields and the child's bounded wire ID.
+            const auto changed_words = 2 * (16 + 3 * egress.size());
+            const auto payload_bytes = 64 + adapters::kMaximumWireOrderIdLength + 20 + 12 * changed_words;
+            dispatch_slots_per_child = persistence::TransitionJournal::slots_for_payload(2, payload_bytes);
+        }
         const auto previous_candidates = candidates;
+        const auto rollback = [&] { rollback_core(previous_candidates, sequence, payload); };
         if (const auto* published =
                 std::get_if<CandidateTablePublishedEvent>(&payload);
             published != nullptr && published->table) {
             candidates = published->table;
         }
-        ApplyResult applied = core->apply(CoreEvent{sequence, std::move(payload)});
+        auto lane = recorder::DurabilityLane::Normal;
+        const auto* started = std::get_if<DispatchStartedEvent>(&payload);
+        const auto* dispatched = std::get_if<LocalDispatchEvent>(&payload);
+        if (std::holds_alternative<ParentCancelEvent>(payload) ||
+            std::holds_alternative<KillSwitchEvent>(payload) ||
+            (started && started->kind == adapters::DispatchAttemptKind::Cancel) ||
+            (dispatched && dispatched->result.kind == adapters::DispatchAttemptKind::Cancel)) {
+            lane = recorder::DurabilityLane::Cancel;
+        } else if (dispatched || std::holds_alternative<ExecutionReportEvent>(payload) ||
+                   std::holds_alternative<ReconciliationEvent>(payload) ||
+                   std::holds_alternative<DispatchTimeoutEvent>(payload) ||
+                   std::holds_alternative<RoutingGateEvent>(payload)) {
+            lane = recorder::DurabilityLane::Reconciliation;
+        }
+        event.ingress_sequence = sequence;
+        const auto growth_before = journal.bounded() ? core->completion_image_growth_bound() : 0;
+        const auto applied = core->apply_borrowed(event);
         processed.receipt.ingress_sequence = sequence;
         processed.receipt.error = applied.command_error;
         processed.receipt.idempotent_replay = applied.idempotent_replay;
         if (!applied.command_accepted) {
-            rollback_core(previous_state, previous_candidates, sequence);
+            if (applied.rejected_before_mutation) next_ingress_sequence = sequence;
+            else rollback();
             processed.receipt.ingress_sequence = 0U;
             return processed;
         }
 
-        std::vector<HeldNormalReservation> reservations;
-        reservations.reserve(applied.effects.size());
+        std::array<HeldNormalReservation, dataplane::kMaximumCandidatesPerInstrument> reservations;
+        std::size_t normal_count{};
         for (std::size_t index = 0U; index < applied.effects.size(); ++index) {
             const CoreEffect& effect = applied.effects[index];
+            if (index >= prepared_egress.size() || !prepared_egress[index].assign(effect, wire_symbols)) {
+                rollback();
+                fail_stopped = true;
+                processed.receipt.ingress_sequence = 0U;
+                processed.receipt.error = CommandError::JournalFailure;
+                return processed;
+            }
             if (is_cancel_effect(effect)) {
                 continue;
             }
             const VenueId venue = effect_venue(effect);
             const auto queue = egress.find(venue);
             if (queue == egress.end()) {
-                rollback_core(previous_state, previous_candidates, sequence);
+                rollback();
                 fail_stopped = true;
                 processed.receipt.ingress_sequence = 0U;
                 processed.receipt.error = CommandError::JournalFailure;
@@ -784,16 +905,16 @@ struct SorRuntime::Impl final {
             }
             auto reservation = queue->second->try_reserve_normal();
             if (!reservation.has_value()) {
-                rollback_core(previous_state, previous_candidates, sequence);
+                rollback();
                 processed.receipt.ingress_sequence = 0U;
                 processed.receipt.error = CommandError::IngressSaturated;
                 return processed;
             }
-            reservations.push_back(HeldNormalReservation{
-                queue->second.get(), std::move(*reservation), index});
+            reservations.at(normal_count++) = HeldNormalReservation{
+                queue->second.get(), std::move(*reservation), index};
         }
 
-        std::map<VenueId, std::size_t> required_cancel_capacity;
+        for (auto& [_, count] : cancel_counts) count = 0;
         for (const auto& effect : applied.effects) {
             if (!is_cancel_effect(effect)) {
                 continue;
@@ -801,17 +922,17 @@ struct SorRuntime::Impl final {
             const VenueId venue = effect_venue(effect);
             const auto queue = egress.find(venue);
             if (queue == egress.end()) {
-                rollback_core(previous_state, previous_candidates, sequence);
+                rollback();
                 fail_stopped = true;
                 processed.receipt.ingress_sequence = 0U;
                 processed.receipt.error = CommandError::JournalFailure;
                 return processed;
             }
-            ++required_cancel_capacity[venue];
+            ++cancel_counts.at(venue);
         }
-        for (const auto& [venue, required] : required_cancel_capacity) {
-            if (!egress.at(venue)->cancel_has_capacity(required)) {
-                rollback_core(previous_state, previous_candidates, sequence);
+        for (const auto& [venue, required] : cancel_counts) {
+            if (required && !egress.at(venue)->cancel_has_capacity(required)) {
+                rollback();
                 processed.receipt.ingress_sequence = 0U;
                 processed.receipt.error = CommandError::IngressSaturated;
                 return processed;
@@ -819,19 +940,83 @@ struct SorRuntime::Impl final {
         }
 
         persistence::BatchCommit commit;
-        std::vector<std::byte> state_image;
         try {
-            auto inputs = journal_inputs(applied.records);
-            state_image = encode_runtime_state(rib, *candidates, *core);
-            inputs.push_back(persistence::RecordInput{
-                runtime_state_record_type,
-                runtime_state_version,
-                sequence,
-                state_image,
-            });
-            commit = journal.append_batch(inputs);
+            if (image_fib_generation != candidates->generation()) {
+                image_prefix = runtime_state_prefix(rib, *candidates);
+                image_fib_generation = candidates->generation();
+            }
+            state_image.assign(image_prefix.begin(), image_prefix.end());
+            put_u32(state_image, 0);
+            const auto start = state_image.size();
+            core->save_state_into(state_image);
+            if (state_image.size() - start > UINT32_MAX) throw std::length_error("runtime checkpoint too large");
+            support::put_be32(state_image.data() + start - 4, static_cast<std::uint32_t>(state_image.size() - start));
+            std::array<persistence::RecordView, 4 * dataplane::kMaximumCandidatesPerInstrument + 16> records{};
+            std::size_t count{};
+            for (const auto& record : applied.records)
+                records.at(count++) = {static_cast<persistence::RecordType>(record.kind), 1,
+                                       record.ingress_sequence, record.payload};
+            records.at(count++) = {runtime_state_record_type, runtime_state_version, sequence, state_image};
+            const auto full = std::span{records}.first(count);
+            if (journal.bounded() && delta_encoder.encode_base(state_image, packed_base) &&
+                packed_base.size() < state_image.size())
+                full.back() = {runtime_packed_base_record_type, runtime_state_version, sequence, packed_base};
+            auto delta_records = records;
+            const auto delta = std::span{delta_records}.first(count);
+            const bool starts_new = started && started->kind == adapters::DispatchAttemptKind::New;
+            const bool encoded = has_durable_base && (starts_new
+                ? delta_encoder.encode_words(committed_image, state_image, delta_bytes)
+                : delta_encoder.encode(committed_image, state_image, delta_bytes));
+            delta.back() = {runtime_delta_record_type, runtime_state_version, sequence, delta_bytes};
+            if (starts_new && !pending_normal_dispatches)
+                throw std::logic_error("new dispatch has no authorization credit");
+            const auto pending = pending_normal_dispatches - static_cast<std::size_t>(starts_new) + normal_count;
+            if (pending > SIZE_MAX / dispatch_slots_per_child)
+                throw persistence::TransitionCapacityExceeded("normal dispatch hold exceeds journal capacity");
+            const auto held = pending * dispatch_slots_per_child;
+            const auto prior_held = pending_normal_dispatches * dispatch_slots_per_child;
+            const auto growth = journal.bounded() ? core->completion_image_growth_bound() : 0;
+            std::size_t lifecycle = growth;
+            if (growth) {
+                // A terminal can release the old reservation and prepare a replacement
+                // in the same commit. Budget the largest configured input and its audit
+                // records, discounting the audit bytes already counted in this batch.
+                const auto max_audit = core_configuration.capacities.audit_payload_bytes +
+                    160 + 232 * core_configuration.maximum_aggressive_venues;
+                std::size_t audit_bytes{};
+                for (const auto& record : full.first(count - 1)) audit_bytes += 16 + record.payload.size();
+                const auto extra = max_audit - std::min(max_audit, audit_bytes);
+                lifecycle = growth > UINT32_MAX - extra ? UINT32_MAX : growth + extra;
+            }
+            const bool admits_history = std::holds_alternative<ParentSubmitEvent>(payload) ||
+                std::holds_alternative<ParentReplaceEvent>(payload) ||
+                (growth && lane == recorder::DurabilityLane::Normal && !starts_new) ||
+                (growth && growth >= growth_before && std::holds_alternative<ExecutionReportEvent>(payload));
+            const bool admission_fits = !journal.bounded() || !admits_history ||
+                journal.can_admit_new(full, held, lifecycle, prior_held);
+            // A new child owns enough normal capacity for its bounded dispatch record.
+            bool use_base = !encoded || delta_bytes.size() >= full.back().payload.size() ||
+                            journal.should_refresh_base(full, delta, lane, held, prior_held, lifecycle);
+            if (starts_new && encoded && !journal.can_append(full, lane, held, true, prior_held)) use_base = false;
+            const auto chosen = use_base ? full : delta;
+            if (!admission_fits || !journal.can_append(chosen, lane, held, use_base, prior_held)) {
+                rollback();
+                processed.receipt.ingress_sequence = 0;
+                processed.receipt.error = CommandError::IngressSaturated;
+                return processed;
+            }
+            commit = journal.append_batch(chosen, lane, use_base);
+            has_durable_base = true;
+            pending_normal_dispatches = pending;
+            committed_image.swap(state_image);
+            committed_core_offset = start;
+        } catch (const persistence::TransitionCapacityExceeded&) {
+            rollback();
+            processed.receipt.ingress_sequence = 0U;
+            processed.receipt.error = CommandError::IngressSaturated;
+            return processed;
         } catch (const std::exception&) {
-            rollback_core(previous_state, previous_candidates, sequence);
+            rollback();
             fail_stopped = true;
             processed.receipt.ingress_sequence = 0U;
             processed.receipt.error = CommandError::JournalFailure;
@@ -839,16 +1024,9 @@ struct SorRuntime::Impl final {
         }
         processed.receipt.journal_record_id = commit.last_record_id;
         ++batches_since_checkpoint;
-        if (batches_since_checkpoint >= checkpoint_interval_batches) {
+        if (checkpoint_writer && batches_since_checkpoint >= checkpoint_interval_batches) {
             try {
-                persistence::CheckpointStore::write_atomic(
-                    checkpoint_path,
-                    journal.header(),
-                    persistence::Checkpoint{
-                        commit.last_record_id,
-                        commit.batch_id,
-                        std::move(state_image),
-                    });
+                checkpoint_writer->write(commit.last_record_id, commit.batch_id, committed_image);
                 batches_since_checkpoint = 0U;
             } catch (const std::exception&) {
                 // The journal batch is already durable. A checkpoint is only
@@ -856,24 +1034,24 @@ struct SorRuntime::Impl final {
             }
         }
 
-        for (auto& held : reservations) {
+        for (auto& held : std::span{reservations}.first(normal_count)) {
             if (!held.queue->commit(
                     std::move(held.reservation),
-                    std::move(applied.effects[held.effect_index]))) {
+                    prepared_egress[held.effect_index])) {
                 fail_stopped = true;
                 processed.receipt.error = CommandError::JournalFailure;
                 return processed;
             }
         }
         for (std::size_t index = 0U; index < applied.effects.size(); ++index) {
-            CoreEffect& effect = applied.effects[index];
+            const CoreEffect& effect = applied.effects[index];
             if (!is_cancel_effect(effect)) {
                 continue;
             }
             const VenueId venue = effect_venue(effect);
             const auto queue = egress.find(venue);
             if (queue == egress.end() ||
-                !queue->second->try_push_cancel(std::move(effect))) {
+                !queue->second->try_push_cancel(prepared_egress[index])) {
                 fail_stopped = true;
                 processed.receipt.error = CommandError::JournalFailure;
                 return processed;
@@ -882,33 +1060,24 @@ struct SorRuntime::Impl final {
 
         processed.receipt.status = CommandStatus::Accepted;
         processed.receipt.error = CommandError::None;
-        processed.reports = std::move(applied.reports);
+        processed.reports = applied.reports;
+        processed.dispatch_attempt_id = applied.dispatch_attempt_id;
         return processed;
     }
 
-    DeliveryTicket enqueue_reports(std::vector<ParentReport> reports) {
-        require_coordinator();
-        if (reports.empty()) {
-            return {};
+    void enqueue_reports(std::span<const ParentReport> reports) {
+        for (const auto& report : reports) {
+            if (!report_queue->wait_push(ReportWork{report})) {
+                fail_stopped = true;
+                throw std::runtime_error("runtime report worker is stopped");
+            }
         }
-        auto completed = std::make_shared<std::promise<void>>();
-        DeliveryTicket ticket{completed->get_future().share()};
-        if (!report_queue->wait_push(ReportWork{
-                ReportBatch{std::move(reports), std::move(completed)}})) {
-            fail_stopped = true;
-            throw std::runtime_error("runtime report worker is stopped");
-        }
-        return ticket;
     }
 
-    Reported<CommandReceipt> process_reported(
-        CoreEventPayload payload,
-        const bool public_command) {
-        Processed processed =
-            process_on_coordinator(std::move(payload), public_command);
-        DeliveryTicket delivery = enqueue_reports(std::move(processed.reports));
-        return Reported<CommandReceipt>{
-            std::move(processed.receipt), std::move(delivery)};
+    CommandReceipt process_reported(CoreEventPayload payload, bool public_command) {
+        auto result = process_on_coordinator(std::move(payload), public_command);
+        enqueue_reports(result.reports);
+        return result.receipt;
     }
 
     Admission admission_for(const AdapterEventPayload& event) {
@@ -960,10 +1129,10 @@ struct SorRuntime::Impl final {
             event);
     }
 
-    std::optional<Reported<bool>> publish_admitted(AdapterEventPayload event) {
+    std::optional<bool> publish_admitted(AdapterEventPayload event) {
         const Admission admission = admission_for(event);
         if (!admission.valid) {
-            return Reported<bool>{false, {}};
+            return false;
         }
         if (admission.gate != nullptr) {
             const bool acquired = admission.critical
@@ -974,64 +1143,37 @@ struct SorRuntime::Impl final {
             }
         }
 
-        auto promise =
-            std::make_shared<std::promise<Reported<bool>>>();
-        auto future = promise->get_future();
-        CoordinatorWork work =
-            [this,
-             event = std::move(event),
-             gate = admission.gate,
-             promise]() mutable {
-                try {
-                    std::optional<ChildOrderId> reconciled_child;
-                    if (const auto* reconciliation =
-                            std::get_if<ReconciliationEvent>(&event);
-                        reconciliation != nullptr) {
-                        reconciled_child = reconciliation->child;
-                    }
-                    CoreEventPayload core_event = std::visit(
-                        [](auto&& payload) -> CoreEventPayload {
-                            return CoreEventPayload{
-                                std::forward<decltype(payload)>(payload)};
-                        },
-                        std::move(event));
-                    Processed processed = process_on_coordinator(
-                        std::move(core_event), false);
-                    if (processed.receipt.accepted() &&
-                        reconciled_child.has_value()) {
-                        recovery_unreconciled.erase(*reconciled_child);
-                    }
-                    DeliveryTicket delivery =
-                        enqueue_reports(std::move(processed.reports));
-                    if (gate != nullptr) {
-                        gate->release();
-                    }
-                    promise->set_value(Reported<bool>{
-                        processed.receipt.accepted(),
-                        std::move(delivery)});
-                } catch (...) {
-                    if (gate != nullptr) {
-                        gate->release();
-                    }
-                    promise->set_exception(std::current_exception());
-                }
-            };
+        struct GateLease {
+            runtime::CapacityGate* gate;
+            ~GateLease() { if (gate) gate->release(); }
+        } lease{admission.gate};
 
-        const bool queued = admission.critical
-                                ? coordinator_queue->wait_push_critical(
-                                      std::move(work))
-                                : coordinator_queue->try_push_normal(
-                                      std::move(work));
-        if (!queued) {
-            if (admission.gate != nullptr) {
-                admission.gate->release();
+        auto apply = [&] {
+            std::optional<ChildOrderId> reconciled_child;
+            if (const auto* reconciliation =
+                    std::get_if<ReconciliationEvent>(&event);
+                reconciliation != nullptr) {
+                reconciled_child = reconciliation->child;
             }
-            return std::nullopt;
-        }
-        return future.get();
+            CoreEventPayload core_event = std::visit(
+                [](auto&& payload) -> CoreEventPayload {
+                    return CoreEventPayload{
+                        std::forward<decltype(payload)>(payload)};
+                },
+                std::move(event));
+            Processed processed = process_on_coordinator(
+                std::move(core_event), false);
+            if (processed.receipt.accepted() &&
+                reconciled_child.has_value()) {
+                recovery_unreconciled.erase(*reconciled_child);
+            }
+            enqueue_reports(processed.reports);
+            return processed.receipt.accepted();
+        };
+        return invoke(apply, admission.critical ? AdmissionMode::Critical : AdmissionMode::TryNormal);
     }
 
-    Reported<CommandReceipt> set_venue_admin_on_coordinator(
+    CommandReceipt set_venue_admin_on_coordinator(
         const VenueId venue,
         const AdminState state) {
         require_coordinator();
@@ -1041,7 +1183,7 @@ struct SorRuntime::Impl final {
         const std::uint64_t previous_revision = rib.revision();
         if (!rib.set_admin(venue, state)) {
             processed.receipt.error = CommandError::InvalidCommand;
-            return Reported<CommandReceipt>{processed.receipt, {}};
+            return processed.receipt;
         }
         const auto published = compiler.compile(rib);
         processed = process_on_coordinator(
@@ -1054,64 +1196,75 @@ struct SorRuntime::Impl final {
                 processed.receipt.error = CommandError::JournalFailure;
             }
         }
-        DeliveryTicket delivery = enqueue_reports(std::move(processed.reports));
-        return Reported<CommandReceipt>{
-            std::move(processed.receipt), std::move(delivery)};
+        enqueue_reports(processed.reports);
+        return processed.receipt;
     }
 
-    Reported<std::optional<CoreEffect>> poll_egress_on_coordinator(
+    std::optional<QueuedEffect> poll_egress_on_coordinator(
         const VenueId venue) {
         require_coordinator();
         const auto found = egress.find(venue);
         if (found == egress.end() || fail_stopped) {
-            return Reported<std::optional<CoreEffect>>{std::nullopt, {}};
+            return std::nullopt;
         }
-        auto pending = found->second->try_pop();
+        auto& queue = *found->second;
+        auto pending = queue.try_peek();
+        // A prepared new can be canceled locally. A queued cancel can also
+        // race a terminal fill. Neither needs another venue transmission.
+        while (pending && core->child_terminal(pending->value.child)) {
+            if (!queue.consume(*pending)) {
+                fail_stopped = true;
+                return std::nullopt;
+            }
+            if (pending->lane == runtime::EgressClass::new_or_replacement) {
+                if (!pending_normal_dispatches) {
+                    fail_stopped = true;
+                    return std::nullopt;
+                }
+                --pending_normal_dispatches;
+            }
+            pending = queue.try_peek();
+        }
         if (!pending.has_value()) {
-            return Reported<std::optional<CoreEffect>>{std::nullopt, {}};
+            return std::nullopt;
         }
 
-        CoreEffect effect = std::move(pending->second);
-        const SorSnapshot snapshot = core->snapshot();
-        if (snapshot.last_dispatch_attempt_id ==
-            std::numeric_limits<std::uint64_t>::max()) {
-            fail_stopped = true;
-            return Reported<std::optional<CoreEffect>>{std::nullopt, {}};
-        }
-        const std::uint64_t attempt_id =
-            snapshot.last_dispatch_attempt_id + 1U;
-        Processed started = process_on_coordinator(
-            dispatch_started_event(effect, attempt_id), false);
+        auto& effect = pending->value;
+        effect.start(std::get<DispatchStartedEvent>(dispatch_start.payload));
+        Processed started = process_event_on_coordinator(dispatch_start, false);
         if (!started.receipt.accepted()) {
+            if (started.receipt.error == CommandError::IngressSaturated) return std::nullopt;
             fail_stopped = true;
-            return Reported<std::optional<CoreEffect>>{std::nullopt, {}};
+            return std::nullopt;
         }
-        assign_dispatch_attempt(effect, attempt_id);
-        DeliveryTicket delivery = enqueue_reports(std::move(started.reports));
-        return Reported<std::optional<CoreEffect>>{
-            std::move(effect), std::move(delivery)};
+        if (!queue.consume(*pending)) {
+            fail_stopped = true;
+            return std::nullopt;
+        }
+        effect.attempt = started.dispatch_attempt_id;
+        enqueue_reports(started.reports);
+        return effect;
     }
 
-    Reported<bool> complete_recovery_on_coordinator() {
+    bool complete_recovery_on_coordinator() {
         require_coordinator();
         if (fail_stopped) {
-            return Reported<bool>{false, {}};
+            return false;
         }
         if (!recovery_is_pending) {
-            return Reported<bool>{true, {}};
+            return true;
         }
         if (!recovery_unreconciled.empty() ||
             !core->recovery_consistent()) {
-            return Reported<bool>{false, {}};
+            return false;
         }
         Processed processed =
             process_on_coordinator(RoutingGateEvent{true}, false);
         if (processed.receipt.accepted()) {
             recovery_is_pending = false;
         }
-        DeliveryTicket delivery = enqueue_reports(std::move(processed.reports));
-        return Reported<bool>{
-            processed.receipt.accepted(), std::move(delivery)};
+        enqueue_reports(processed.reports);
+        return processed.receipt.accepted();
     }
 
     void change_report_sink(IParentReportSink* sink) {
@@ -1129,9 +1282,14 @@ SorRuntime::SorRuntime(
     RuntimeConfiguration configuration,
     std::shared_ptr<const adapters::WireIdentityFactory>
         input_wire_identity_factory)
+    : SorRuntime(std::move(configuration), std::move(input_wire_identity_factory), nullptr) {}
+
+SorRuntime::SorRuntime(RuntimeConfiguration configuration,
+    std::shared_ptr<const adapters::WireIdentityFactory> input_wire_identity_factory,
+    std::unique_ptr<recorder::ICommitLog> transition_log)
     : impl_(std::make_unique<Impl>(
           std::move(configuration),
-          std::move(input_wire_identity_factory))) {}
+          std::move(input_wire_identity_factory), std::move(transition_log))) {}
 
 SorRuntime::~SorRuntime() = default;
 SorRuntime::SorRuntime(SorRuntime&&) noexcept = default;
@@ -1147,7 +1305,7 @@ CommandReceipt SorRuntime::submit(const ParentOrder& order) {
         return saturated;
     }
 
-    return std::move(result->value);
+    return *result;
 }
 
 CommandReceipt SorRuntime::cancel(const ParentOrderId parent) {
@@ -1157,7 +1315,7 @@ CommandReceipt SorRuntime::cancel(const ParentOrderId parent) {
         },
         true);
 
-    return std::move(result.value);
+    return result;
 }
 
 CommandReceipt SorRuntime::replace(const ParentReplace& replacement) {
@@ -1171,12 +1329,13 @@ CommandReceipt SorRuntime::replace(const ParentReplace& replacement) {
         return saturated;
     }
 
-    return std::move(result->value);
+    return *result;
 }
 
 RouteTrace SorRuntime::trace(const ParentOrder& order) const {
     return impl_->invoke_wait([this, order] {
         impl_->require_coordinator();
+        impl_->publish_credits();
         return impl_->core->trace(order);
     });
 }
@@ -1207,7 +1366,7 @@ CommandReceipt SorRuntime::set_venue_admin(
             },
             true);
 
-        return std::move(result.value);
+        return result;
     }
     auto result = impl_->invoke_try([this, venue, state] {
         return impl_->set_venue_admin_on_coordinator(venue, state);
@@ -1218,7 +1377,7 @@ CommandReceipt SorRuntime::set_venue_admin(
         return saturated;
     }
 
-    return std::move(result->value);
+    return *result;
 }
 
 CommandReceipt SorRuntime::set_kill_switch(
@@ -1232,7 +1391,7 @@ CommandReceipt SorRuntime::set_kill_switch(
             },
             true);
 
-        return std::move(result.value);
+        return result;
     }
     auto result = impl_->invoke_try(
         [this, active, reason = std::move(reason)]() mutable {
@@ -1245,7 +1404,7 @@ CommandReceipt SorRuntime::set_kill_switch(
         return saturated;
     }
 
-    return std::move(result->value);
+    return *result;
 }
 
 bool SorRuntime::publish(AdapterEventPayload event) {
@@ -1254,7 +1413,7 @@ bool SorRuntime::publish(AdapterEventPayload event) {
         return false;
     }
 
-    return result->value;
+    return *result;
 }
 
 std::optional<CoreEffect> SorRuntime::poll_egress(const VenueId venue) {
@@ -1262,7 +1421,40 @@ std::optional<CoreEffect> SorRuntime::poll_egress(const VenueId venue) {
         return impl_->poll_egress_on_coordinator(venue);
     });
 
-    return std::move(result.value);
+    if (!result) return std::nullopt;
+    CoreEffect effect;
+    if (result->kind == adapters::DispatchAttemptKind::Cancel) effect.emplace<DispatchCancelEffect>();
+    result->write_into(effect);
+    return effect;
+}
+
+SorRuntime::EgressBuffer::EgressBuffer(const Impl* runtime, VenueId venue, std::size_t symbol_length)
+    : runtime_(runtime), venue_(venue) {
+    auto& send = std::get<DispatchNewEffect>(new_order_).intent;
+    auto& cancel = std::get<DispatchCancelEffect>(cancel_).intent;
+    send.wire_order_id.reserve(adapters::kMaximumWireOrderIdLength);
+    cancel.original_wire_order_id.reserve(adapters::kMaximumWireOrderIdLength);
+    cancel.cancel_wire_order_id.reserve(adapters::kMaximumWireOrderIdLength);
+    send.wire_symbol.reserve(symbol_length);
+    cancel.wire_symbol.reserve(symbol_length);
+}
+
+SorRuntime::EgressBuffer SorRuntime::prepare_egress(const VenueId venue) const {
+    if (!impl_->egress.contains(venue)) throw std::invalid_argument("unknown egress venue");
+    std::size_t symbol_length{};
+    for (const auto& symbol : impl_->wire_symbols) symbol_length = std::max(symbol_length, symbol.size());
+    return EgressBuffer(impl_.get(), venue, symbol_length);
+}
+
+const CoreEffect* SorRuntime::poll_egress_into(EgressBuffer& buffer) {
+    if (buffer.runtime_ != impl_.get()) throw std::invalid_argument("egress buffer belongs to a different runtime");
+    auto result = impl_->invoke_wait([this, venue = buffer.venue_] {
+        return impl_->poll_egress_on_coordinator(venue);
+    });
+    if (!result) return nullptr;
+    auto& output = result->kind == adapters::DispatchAttemptKind::Cancel ? buffer.cancel_ : buffer.new_order_;
+    result->write_into(output);
+    return &output;
 }
 
 bool SorRuntime::complete_recovery() {
@@ -1270,7 +1462,7 @@ bool SorRuntime::complete_recovery() {
         return impl_->complete_recovery_on_coordinator();
     });
 
-    return result.value;
+    return result;
 }
 
 bool SorRuntime::recovery_pending() const {

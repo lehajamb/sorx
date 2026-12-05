@@ -1,6 +1,7 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include "../src/embedded_forwarder.hpp"
 #include <cassert>
 
 #include "sorx/order_core.hpp"
@@ -44,6 +45,7 @@ CoreConfiguration configuration() {
     CoreConfiguration result;
     result.maximum_aggressive_venues = 1U;
     result.risk.generation = 9U;
+    result.algorithms.push_back({InstrumentId{7U}, RoutingAlgorithm::PricePriority});
     result.risk.instruments.push_back(InstrumentRiskLimit{
         InstrumentId{7U},
         true,
@@ -114,7 +116,7 @@ void assert_same_records(
 
 int main() {
     const auto candidates = table();
-    SorCore original(configuration(), candidates);
+    detail::EmbeddedForwarder original(configuration(), candidates);
     std::uint64_t sequence = 0U;
     assert(original
                .apply(CoreEvent{
@@ -165,7 +167,7 @@ int main() {
                .command_accepted);
 
     const auto saved = original.save_state();
-    SorCore restored(configuration(), table());
+    detail::EmbeddedForwarder restored(configuration(), table());
     restored.restore_state(saved);
     assert(restored.save_state() == saved);
 

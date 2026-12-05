@@ -111,6 +111,7 @@ RuntimeConfiguration configuration(const std::filesystem::path& path) {
     };
     const VenueRiskLimit venue_limit{
         VenueId{1U}, true, Quantity{100'000U}};
+    validated.core.algorithms.push_back({instrument_limit.instrument, RoutingAlgorithm::PricePriority});
     validated.core.risk.instruments.push_back(instrument_limit);
     validated.core.risk.venues.push_back(venue_limit);
     validated.instruments.push_back(config::InstrumentConfiguration{

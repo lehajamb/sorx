@@ -3,6 +3,7 @@
 #include "sorx/types.hpp"
 
 #include <cstdint>
+#include <algorithm>
 #include <optional>
 #include <span>
 #include <string>
@@ -60,6 +61,18 @@ public:
         const noexcept = 0;
     [[nodiscard]] virtual WireIdentityResult make(
         const WireIdentityRequest& request) const = 0;
+    // Write into caller-owned storage. Native connectors implement this on
+    // their registered profile, including the connector's length limit.
+    [[nodiscard]] virtual std::size_t write(
+        const WireProfileIdentity& profile, DispatchAttemptKind kind, ChildOrderId child,
+        ParentOrderId parent, std::uint64_t revision, std::uint64_t epoch,
+        std::span<char> output) const {
+        const auto generated = make({profile, kind, child, parent, revision, epoch});
+        if (!generated.ok || generated.profile != profile || generated.wire_order_id.size() > output.size())
+            return 0;
+        std::copy(generated.wire_order_id.begin(), generated.wire_order_id.end(), output.begin());
+        return generated.wire_order_id.size();
+    }
 };
 
 struct NewOrderIntent final {

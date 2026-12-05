@@ -180,7 +180,8 @@ constexpr std::uint64_t kConfigurationGeneration = 13U;
     return compiler.compile(rib);
 }
 
-[[nodiscard]] CoreConfiguration route_configuration() {
+[[nodiscard]] CoreConfiguration route_configuration(
+    const RoutingAlgorithm algorithm = RoutingAlgorithm::PricePriority) {
     CoreConfiguration output;
     output.maximum_aggressive_venues = 2U;
     output.risk.generation = kRiskGeneration;
@@ -195,6 +196,7 @@ constexpr std::uint64_t kConfigurationGeneration = 13U;
     instrument.maximum_open_parents = 100U;
     instrument.maximum_open_children = 100U;
     instrument.maximum_gross_outstanding = Quantity{10'000U};
+    output.algorithms.push_back({instrument.instrument, algorithm});
     output.risk.instruments.push_back(instrument);
     output.risk.venues.push_back(
         VenueRiskLimit{kVenueOne, true, Quantity{10'000U}});
@@ -492,25 +494,35 @@ public:
     }
 };
 
+template <char Prefix>
+WireIdentityPlanStatus plan_receipt_id(const WireIdentityPlanRequest& request, InlineWireIdentity& id) noexcept {
+    id.bytes.fill(static_cast<std::byte>(Prefix));
+    id.size = static_cast<std::uint8_t>(id.bytes.size());
+    id.bytes.back() = static_cast<std::byte>(request.child_order_id.value());
+    return WireIdentityPlanStatus::Planned;
+}
+constexpr std::array receipt_bindings{
+    WireIdentityPlannerBinding{kVenueOne, 1, 1, plan_receipt_id<'N'>, nullptr, plan_receipt_id<'C'>},
+    WireIdentityPlannerBinding{kVenueTwo, 1, 1, plan_receipt_id<'N'>, nullptr, plan_receipt_id<'C'>},
+};
+
 struct Producer final {
-    Producer()
+    explicit Producer(const RoutingAlgorithm algorithm)
         : candidates(candidate_table()),
-          configuration(route_configuration()),
+          configuration(route_configuration(algorithm)),
           route_kernel(
               configuration,
               *candidates,
-              AdaptivePolicyMode::Optional,
-              WireIdentityMode::ReferenceGeneric),
+              WireIdentityMode::RequireRegistered, receipt_bindings),
           account_configs(accounts()),
           client_configs(clients()),
-          risk_kernel(
+          risk_kernel(route_kernel.configure_account_risk(
               risk_configuration(),
               account_configs,
               client_configs,
-              restricted),
+              restricted)),
           commit_log({64U, 4U, 4U, true}),
           pipeline(
-              risk_kernel,
               route_kernel,
               commit_log,
               registry,
@@ -528,7 +540,7 @@ struct Producer final {
     std::array<risk::AccountRiskConfig, 1U> account_configs;
     std::array<risk::ClientRiskConfig, 1U> client_configs;
     std::array<InstrumentId, 0U> restricted{};
-    risk::RiskKernel risk_kernel;
+    risk::RiskKernel& risk_kernel;
     recorder::InMemoryCommitLog commit_log;
     VenueTxQueues queues_one;
     VenueTxQueues queues_two;
@@ -563,16 +575,15 @@ struct RecoveryFixture final {
           route_kernel(
               configuration,
               *candidates,
-              AdaptivePolicyMode::Optional,
-              WireIdentityMode::ReferenceGeneric),
+              WireIdentityMode::RequireRegistered, receipt_bindings),
           account_configs(accounts()),
           client_configs(clients()),
-          risk_kernel(
+          risk_kernel(route_kernel.configure_account_risk(
               risk_configuration(),
               account_configs,
               client_configs,
-              restricted),
-          ledger(risk_kernel, route_kernel, recovery) {
+              restricted)),
+          ledger(route_kernel, recovery) {
         assert(ledger.ready());
     }
 
@@ -582,7 +593,7 @@ struct RecoveryFixture final {
     std::array<risk::AccountRiskConfig, 1U> account_configs;
     std::array<risk::ClientRiskConfig, 1U> client_configs;
     std::array<InstrumentId, 0U> restricted{};
-    risk::RiskKernel risk_kernel;
+    risk::RiskKernel& risk_kernel;
     RecoveryLedger ledger;
 };
 
@@ -597,7 +608,7 @@ void assert_recovered(const RecoveryFixture& fixture);
     const bool conflicting_payload = false,
     const bool adaptive_policy = false,
     const bool exclude_first = false) {
-    Producer producer;
+    Producer producer(adaptive_policy ? RoutingAlgorithm::Adaptive : RoutingAlgorithm::PricePriority);
     auto market = views();
     if (adaptive_policy) {
         apply_adaptive_fixture(market, exclude_first);
@@ -663,8 +674,8 @@ void test_adaptive_overlay_record_replay() {
                .gross_outstanding == Quantity{6U});
 }
 
-void test_frame_binding_rejects_tampered_frame_bytes(
-    const CapturedBatch& captured) {
+void test_receipt_rejects_modified_wire_bytes(
+    const CapturedBatch& captured, bool modify_cancel_wire) {
     recorder::DurableBatch tampered_frames(
         captured.batch.lane(), captured.batch.producer_sequence());
     tampered_frames.set_leadership_epoch(captured.batch.leadership_epoch());
@@ -675,19 +686,22 @@ void test_frame_binding_rejects_tampered_frame_bytes(
     for (std::size_t index{}; index < 5U; ++index) {
         const auto record = captured.batch.record(index);
         assert(record.has_value());
-        if (index != 4U) {
+        if (index != (modify_cancel_wire ? 3U : 4U)) {
             assert(tampered_frames.try_append_record(
                 record->type, record->version, record->payload));
             continue;
         }
-        // Flip one byte inside the first child's encoded frame payload.
-        std::vector<std::byte> payload(
-            record->payload.begin(), record->payload.end());
-        const std::size_t wire_size = std::to_integer<std::uint8_t>(
-            payload[2U + 4U + 32U + 1U]);
-        const std::size_t first_frame_byte = 2U + 4U + 32U + 1U + 1U + wire_size + 2U;
-        assert(first_frame_byte < payload.size());
-        payload[first_frame_byte] ^= std::byte{0x01U};
+        std::vector<std::byte> payload(record->payload.begin(), record->payload.end());
+        if (modify_cancel_wire) {
+            const auto first_cancel = std::search_n(payload.begin(), payload.end(), 127, std::byte{'C'});
+            assert(first_cancel != payload.end());
+            *first_cancel ^= std::byte{1};
+        } else {
+            const std::size_t wire_size = std::to_integer<std::uint8_t>(payload[2U + 4U + 32U + 1U]);
+            const std::size_t first_frame_byte = 2U + 4U + 32U + 1U + 1U + wire_size + 2U;
+            assert(first_frame_byte < payload.size());
+            payload[first_frame_byte] ^= std::byte{1};
+        }
         assert(tampered_frames.try_append_record(
             record->type, record->version, payload));
     }
@@ -929,6 +943,22 @@ void test_checkpoint_second_crash_and_accounting(
     assert(allocations == 0U);
     assert(restored.status == CheckpointRestoreStatus::Restored);
     assert(restored.restored_parents == 1U);
+    const auto owned_parent = second.route_kernel.parent(ParentOrderId{1});
+    const auto owned_child = second.route_kernel.child(ChildOrderId{authorization.first_child_id});
+    const auto original_child = first.route_kernel.child(ChildOrderId{authorization.first_child_id});
+    assert(owned_parent && owned_parent->original.id == ParentOrderId{1});
+    assert(owned_parent->original.quantity == Quantity{12} && owned_parent->remainder == Quantity{2});
+    assert(owned_parent->filled == Quantity{2});
+    assert(owned_child && original_child && owned_child->parent == owned_parent->original.id);
+    assert(owned_child->ordered == Quantity{4} && owned_child->quantity == Quantity{2} &&
+           owned_child->filled == Quantity{2} && owned_child->venue_ordered == Quantity{4});
+    assert(owned_child->wire_identity.size == 128 && owned_child->cancel_wire.size == 128);
+    assert(owned_child->wire_identity == original_child->wire_identity);
+    assert(owned_child->cancel_wire == original_child->cancel_wire);
+    assert(owned_child->cancel_wire.bytes.front() == std::byte{'C'});
+    assert(owned_child->limit_price.units > 0 && owned_child->limit_price == original_child->limit_price);
+    assert(owned_child->venue_limit_price.units > 0 &&
+           owned_child->venue_limit_price == original_child->venue_limit_price);
     assert(second.risk_kernel.client_counters(kClient).open_quantity ==
            Quantity{8U});
     assert(second.route_kernel.instrument_counters(kInstrument)
@@ -990,8 +1020,6 @@ void test_checkpoint_second_crash_and_accounting(
            Quantity{6U});
     assert(second.route_kernel.release_child(ParentOrderId{1U}, kVenueTwo) ==
            ReleaseStatus::Released);
-    assert(second.risk_kernel.fill(ParentOrderId{1U}, Quantity{6U}) ==
-           risk::RiskAccountingStatus::Applied);
     assert(second.risk_kernel.metadata().active_parents == 0U);
     assert(second.route_kernel.active_parent_count() == 0U);
 
@@ -1045,7 +1073,7 @@ static_assert(noexcept(std::declval<RecoveryLedger&>()
         1U,
         1U,
         1U)));
-static_assert(kRecoveryCheckpointVersion == 1U);
+static_assert(kRecoveryCheckpointVersion == 2U);
 
 }  // namespace
 
@@ -1054,7 +1082,8 @@ int main() {
     const CapturedBatch conflict = produce(true);
     test_all_crash_phases_and_exactly_once(captured);
     test_adaptive_overlay_record_replay();
-    test_frame_binding_rejects_tampered_frame_bytes(captured);
+    test_receipt_rejects_modified_wire_bytes(captured, false);
+    test_receipt_rejects_modified_wire_bytes(captured, true);
     test_duplicate_conflict(captured, conflict);
     test_integrity_and_missing_record_fail_closed(captured);
     test_checkpoint_second_crash_and_accounting(captured);

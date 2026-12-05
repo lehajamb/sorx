@@ -90,7 +90,7 @@ struct CallbackState final :
 
     [[nodiscard]] bool try_publish(
         OrderEntrySessionEvent event) override {
-        return try_publish_order_entry(OrderEntryCallback{std::move(event)});
+        return try_publish_order_entry(std::move(event));
     }
 
     [[nodiscard]] bool try_publish(LocalDispatchResult result) override {
@@ -98,8 +98,8 @@ struct CallbackState final :
             return false;
         }
         try {
-            if (dispatch.try_push(
-                    OrderEntryCallback{std::move(result)})) {
+            if (dispatch.try_emplace(
+                    std::in_place_type<LocalDispatchResult>, std::move(result))) {
                 order_entry_callbacks.fetch_add(1U, std::memory_order_relaxed);
                 wake.notify_one();
                 return true;
@@ -114,7 +114,7 @@ struct CallbackState final :
 
     [[nodiscard]] bool try_publish(
         NormalizedExecutionReport report) override {
-        return try_publish_order_entry(OrderEntryCallback{std::move(report)});
+        return try_publish_order_entry(std::move(report));
     }
 
     [[nodiscard]] bool empty() const {
@@ -147,13 +147,15 @@ struct CallbackState final :
     std::condition_variable wake;
 
 private:
-    [[nodiscard]] bool try_publish_order_entry(
-        OrderEntryCallback callback) noexcept {
+    template <typename Event>
+    [[nodiscard]] bool try_publish_order_entry(Event&& event) noexcept {
         if (!accepting.load(std::memory_order_acquire)) {
             return false;
         }
         try {
-            if (order_entry.try_push(std::move(callback))) {
+            if (order_entry.try_emplace(
+                    std::in_place_type<std::remove_cvref_t<Event>>,
+                    std::forward<Event>(event))) {
                 order_entry_callbacks.fetch_add(1U, std::memory_order_relaxed);
                 wake.notify_one();
                 return true;
@@ -177,7 +179,7 @@ void validate_config(
         config.order_entry_callback_capacity == 0U ||
         config.local_dispatch_callback_capacity == 0U ||
         config.worker_drain_batch == 0U ||
-        config.worker_idle_wait.count() <= 0 ||
+        config.worker_idle_wait.count() <= 0 || config.maximum_quote_age.count() <= 0 ||
         config.market_data.adapter.instruments.empty()) {
         throw std::invalid_argument(
             "invalid MockX venue-runtime configuration");
@@ -210,6 +212,7 @@ struct MockXVenueRuntime::Impl final {
         MockXVenueTestSeams input_seams)
         : runtime(input_runtime),
           config(std::move(input_config)),
+          egress(runtime.prepare_egress(config.order_entry.venue)),
           seams(std::move(input_seams)) {
         validate_config(config, seams);
         if (!runtime.recovery_pending()) {
@@ -347,6 +350,8 @@ struct MockXVenueRuntime::Impl final {
                                              : InstrumentState::Unknown;
             candidate.feed_sufficiently_fresh =
                 output->feed_ready && candidate.book.has_value();
+            if (!seams.disable_native_market_data)
+                candidate.maximum_quote_age_ns = static_cast<std::uint64_t>(config.maximum_quote_age.count());
             candidate.conversion_compatible = true;
             candidate.risk_allowed = !failed_closed;
             output->candidates.push_back(std::move(candidate));
@@ -590,11 +595,11 @@ struct MockXVenueRuntime::Impl final {
         }
     }
 
-    void dispatch_effect(CoreEffect effect) noexcept {
+    void dispatch_effect(const CoreEffect& effect) noexcept {
         const bool callback_loss_before =
             callbacks->dispatch_loss_pending.load(std::memory_order_acquire);
         LocalDispatchResult result = std::visit(
-            [this](auto&& dispatch) -> LocalDispatchResult {
+            [this](const auto& dispatch) -> LocalDispatchResult {
                 using T = std::decay_t<decltype(dispatch)>;
                 if constexpr (std::is_same_v<T, DispatchCancelEffect>) {
                     cancel_dispatches.fetch_add(1U,
@@ -606,7 +611,7 @@ struct MockXVenueRuntime::Impl final {
                     return order_entry->send_new(dispatch.intent);
                 }
             },
-            std::move(effect));
+            effect);
         const bool callback_lost =
             !callback_loss_before &&
             callbacks->dispatch_loss_pending.load(std::memory_order_acquire);
@@ -629,16 +634,16 @@ struct MockXVenueRuntime::Impl final {
         if (!can_poll_egress()) {
             return false;
         }
-        std::optional<CoreEffect> effect;
+        const CoreEffect* effect;
         try {
-            effect = runtime.poll_egress(venue());
+            effect = runtime.poll_egress_into(egress);
         } catch (...) {
             record_failure(
                 MockXVenueRuntimeError::WorkerFailure,
                 "SorRuntime egress polling threw");
             return false;
         }
-        if (!effect.has_value()) {
+        if (!effect) {
             return false;
         }
         if (fatal_failure.load(std::memory_order_acquire) &&
@@ -658,7 +663,7 @@ struct MockXVenueRuntime::Impl final {
             egress_blocked.store(true, std::memory_order_release);
             return true;
         }
-        dispatch_effect(std::move(*effect));
+        dispatch_effect(*effect);
         // A dispatch callback is always consumed before any reentrant FIX
         // execution callback on the next loop iteration.
         return true;
@@ -855,6 +860,7 @@ struct MockXVenueRuntime::Impl final {
 
     SorRuntime& runtime;
     MockXVenueRuntimeConfig config;
+    SorRuntime::EgressBuffer egress;
     MockXVenueTestSeams seams;
     std::shared_ptr<CallbackState> callbacks;
     std::unique_ptr<quickfix::QuickFixSessionAdapter> order_entry;

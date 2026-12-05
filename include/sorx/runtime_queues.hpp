@@ -3,11 +3,11 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace sorx::runtime {
 
@@ -16,21 +16,70 @@ enum class EgressClass : std::uint8_t {
     new_or_replacement,
 };
 
+namespace detail {
+
+// The containing queue holds its lock and checks available space before a push.
+template <typename T>
+class QueueRing final {
+public:
+    explicit QueueRing(std::size_t capacity) : slots_(capacity) {}
+
+    [[nodiscard]] std::size_t size() const noexcept { return size_; }
+    [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
+    [[nodiscard]] T& front() noexcept { return *slots_[head_]; }
+    [[nodiscard]] const T& front() const noexcept { return *slots_[head_]; }
+
+    void push_back(T&& value) {
+        emplace_back(std::move(value));
+    }
+
+    template <typename... Args>
+    void emplace_back(Args&&... args) {
+        slots_[tail_].emplace(std::forward<Args>(args)...);
+        tail_ = next(tail_);
+        ++size_;
+    }
+
+    void pop_front() noexcept {
+        slots_[head_].reset();
+        head_ = next(head_);
+        --size_;
+    }
+
+private:
+    [[nodiscard]] std::size_t next(std::size_t index) const noexcept {
+        return index + 1 == slots_.size() ? 0 : index + 1;
+    }
+
+    std::vector<std::optional<T>> slots_;
+    std::size_t head_{};
+    std::size_t tail_{};
+    std::size_t size_{};
+};
+
+}  // namespace detail
+
 template <typename T>
 class BoundedQueue {
 public:
-    explicit BoundedQueue(const std::size_t capacity) : capacity_(capacity) {
+    explicit BoundedQueue(const std::size_t capacity)
+        : capacity_(capacity), values_(capacity) {
         if (capacity_ == 0U) {
             throw std::invalid_argument("bounded queue capacity must be positive");
         }
     }
 
     [[nodiscard]] bool try_push(T value) {
+        return try_emplace(std::move(value));
+    }
+
+    template <typename... Args>
+    [[nodiscard]] bool try_emplace(Args&&... args) {
         std::scoped_lock lock(mutex_);
         if (closed_ || values_.size() >= capacity_) {
             return false;
         }
-        values_.push_back(std::move(value));
+        values_.emplace_back(std::forward<Args>(args)...);
         not_empty_.notify_one();
         return true;
     }
@@ -99,7 +148,7 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable not_empty_;
     std::condition_variable not_full_;
-    std::deque<T> values_;
+    detail::QueueRing<T> values_;
     bool closed_{};
 };
 
@@ -113,7 +162,9 @@ public:
         const std::size_t normal_capacity,
         const std::size_t critical_capacity)
         : normal_capacity_(normal_capacity),
-          critical_capacity_(critical_capacity) {
+          critical_capacity_(critical_capacity),
+          normal_(normal_capacity),
+          critical_(critical_capacity) {
         if (normal_capacity_ == 0U || critical_capacity_ == 0U) {
             throw std::invalid_argument("both ingress capacities must be positive");
         }
@@ -193,8 +244,8 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable not_empty_;
     std::condition_variable not_full_;
-    std::deque<T> normal_;
-    std::deque<T> critical_;
+    detail::QueueRing<T> normal_;
+    detail::QueueRing<T> critical_;
     bool closed_{};
 };
 
@@ -259,6 +310,13 @@ private:
 template <typename T>
 class PriorityEgressQueue {
 public:
+    struct Head {
+        const PriorityEgressQueue* queue;
+        EgressClass lane;
+        std::uint64_t generation;
+        T value;
+    };
+
     class NormalReservation {
     public:
         NormalReservation() = default;
@@ -307,7 +365,8 @@ public:
     PriorityEgressQueue(
         const std::size_t cancel_capacity,
         const std::size_t normal_capacity)
-        : cancel_capacity_(cancel_capacity), normal_capacity_(normal_capacity) {
+        : cancel_capacity_(cancel_capacity), normal_capacity_(normal_capacity),
+          cancel_(cancel_capacity), normal_(normal_capacity) {
         if (cancel_capacity_ == 0U || normal_capacity_ == 0U) {
             throw std::invalid_argument("both egress capacities must be positive");
         }
@@ -328,8 +387,8 @@ public:
         if (reservation.owner_ != this || normal_reservations_ == 0U) {
             return false;
         }
-        --normal_reservations_;
         normal_.push_back(std::move(value));
+        --normal_reservations_;
         reservation.owner_ = nullptr;
         reservation.generation_ = 0U;
         return true;
@@ -344,16 +403,43 @@ public:
         return true;
     }
 
+    // Peek leaves the head and its credit in place while dispatch is committed.
+    // The generation prevents an old authorization from removing a later head.
+    [[nodiscard]] std::optional<Head> try_peek() const {
+        std::scoped_lock lock(mutex_);
+        if (!cancel_.empty()) {
+            return Head{this, EgressClass::cancel_or_risk_off, cancel_generation_, cancel_.front()};
+        }
+        if (!normal_.empty()) {
+            return Head{this, EgressClass::new_or_replacement, normal_generation_, normal_.front()};
+        }
+        return std::nullopt;
+    }
+
+    [[nodiscard]] bool consume(const Head& head) {
+        std::scoped_lock lock(mutex_);
+        if (head.queue != this) return false;
+        const bool cancel = head.lane == EgressClass::cancel_or_risk_off;
+        auto& lane = cancel ? cancel_ : normal_;
+        auto& generation = cancel ? cancel_generation_ : normal_generation_;
+        if (lane.empty() || generation != head.generation) return false;
+        lane.pop_front();
+        ++generation;
+        return true;
+    }
+
     [[nodiscard]] std::optional<std::pair<EgressClass, T>> try_pop() {
         std::scoped_lock lock(mutex_);
         if (!cancel_.empty()) {
             T value = std::move(cancel_.front());
             cancel_.pop_front();
+            ++cancel_generation_;
             return std::pair{EgressClass::cancel_or_risk_off, std::move(value)};
         }
         if (!normal_.empty()) {
             T value = std::move(normal_.front());
             normal_.pop_front();
+            ++normal_generation_;
             return std::pair{EgressClass::new_or_replacement, std::move(value)};
         }
         return std::nullopt;
@@ -384,6 +470,11 @@ public:
         return normal_reservations_;
     }
 
+    [[nodiscard]] std::pair<std::size_t, std::size_t> available_credits() const {
+        std::scoped_lock lock(mutex_);
+        return {normal_capacity_ - normal_.size() - normal_reservations_, cancel_capacity_ - cancel_.size()};
+    }
+
 private:
     void release_reservation(const std::uint64_t generation) noexcept {
         std::scoped_lock lock(mutex_);
@@ -395,10 +486,12 @@ private:
     const std::size_t cancel_capacity_;
     const std::size_t normal_capacity_;
     mutable std::mutex mutex_;
-    std::deque<T> cancel_;
-    std::deque<T> normal_;
+    detail::QueueRing<T> cancel_;
+    detail::QueueRing<T> normal_;
     std::size_t normal_reservations_{};
     std::uint64_t reservation_generation_{};
+    std::uint64_t normal_generation_{};
+    std::uint64_t cancel_generation_{};
 };
 
 }  // namespace sorx::runtime

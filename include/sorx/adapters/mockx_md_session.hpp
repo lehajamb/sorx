@@ -138,7 +138,7 @@ struct MockXMdSessionConfig final {
     MockXGlimpseEndpoint glimpse;
     std::size_t transport_queue_capacity{1'024};
     std::size_t max_udp_datagram_bytes{65'507};
-    std::size_t max_soup_frame_bytes{131'072};
+    std::size_t max_soup_frame_bytes{65'507};
     std::size_t coordinator_drain_batch{256};
 };
 

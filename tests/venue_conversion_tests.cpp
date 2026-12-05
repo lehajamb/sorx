@@ -1,6 +1,7 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include "../src/embedded_forwarder.hpp"
 #include <cassert>
 
 #include "sorx/adapters/mockx_fix44.hpp"
@@ -59,6 +60,7 @@ CoreConfiguration configuration() {
     CoreConfiguration value;
     value.maximum_aggressive_venues = 1U;
     value.risk.generation = 21U;
+    value.algorithms.push_back({kInstrument, RoutingAlgorithm::PricePriority});
     value.risk.instruments.push_back(InstrumentRiskLimit{
         kInstrument,
         true,
@@ -119,13 +121,13 @@ CandidateRuntimeView runtime_view() {
 
 template <typename Event>
 ApplyResult apply_event(
-    SorCore& core,
+    detail::EmbeddedForwarder& core,
     std::uint64_t& sequence,
     Event event) {
     return core.apply(CoreEvent{++sequence, std::move(event)});
 }
 
-void publish_ready(SorCore& core, std::uint64_t& sequence) {
+void publish_ready(detail::EmbeddedForwarder& core, std::uint64_t& sequence) {
     assert(apply_event(
                core,
                sequence,
@@ -162,7 +164,7 @@ struct Submitted final {
 };
 
 Submitted submit_one(
-    SorCore& core,
+    detail::EmbeddedForwarder& core,
     std::uint64_t& sequence,
     const std::uint64_t parent_id) {
     const auto submitted = apply_event(
@@ -180,7 +182,7 @@ Submitted submit_one(
 }
 
 void accept_new(
-    SorCore& core,
+    detail::EmbeddedForwarder& core,
     std::uint64_t& sequence,
     const Submitted& submitted,
     const std::uint64_t attempt_id) {
@@ -252,7 +254,7 @@ NormalizeResult venue_trade(
 
 void outbound_restore_and_fill_test() {
     const auto table = make_table();
-    SorCore core(configuration(), table);
+    detail::EmbeddedForwarder core(configuration(), table);
     std::uint64_t sequence = 0U;
     publish_ready(core, sequence);
     const Submitted submitted = submit_one(core, sequence, 1U);
@@ -288,7 +290,7 @@ void outbound_restore_and_fill_test() {
 
     accept_new(core, sequence, submitted, 1U);
     const std::vector<std::byte> before_fill = core.save_state();
-    SorCore restored(configuration(), table);
+    detail::EmbeddedForwarder restored(configuration(), table);
     restored.restore_state(before_fill);
     sequence = restored.snapshot().last_ingress_sequence;
     const ChildSnapshot durable_child = restored.snapshot().children.front();
@@ -317,7 +319,7 @@ void outbound_restore_and_fill_test() {
     assert(state.parents.front().state == ParentState::Filled);
 
     const std::vector<std::byte> after_fill = restored.save_state();
-    SorCore replayed(configuration(), table);
+    detail::EmbeddedForwarder replayed(configuration(), table);
     replayed.restore_state(after_fill);
     state = replayed.snapshot();
     assert(state.children.front().filled == Quantity{3U});
@@ -327,7 +329,7 @@ void outbound_restore_and_fill_test() {
 }
 
 void cancel_uses_venue_original_quantity_test() {
-    SorCore core(configuration(), make_table());
+    detail::EmbeddedForwarder core(configuration(), make_table());
     std::uint64_t sequence = 0U;
     publish_ready(core, sequence);
     const Submitted submitted = submit_one(core, sequence, 2U);
@@ -360,7 +362,7 @@ void cancel_uses_venue_original_quantity_test() {
 }
 
 void inexact_venue_execution_fails_closed_test() {
-    SorCore core(configuration(), make_table());
+    detail::EmbeddedForwarder core(configuration(), make_table());
     std::uint64_t sequence = 0U;
     publish_ready(core, sequence);
     const Submitted submitted = submit_one(core, sequence, 3U);

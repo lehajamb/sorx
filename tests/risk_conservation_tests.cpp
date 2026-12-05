@@ -1,6 +1,7 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include "../src/embedded_forwarder.hpp"
 #include <cassert>
 
 #include "sorx/order_core.hpp"
@@ -66,6 +67,7 @@ CoreConfiguration configuration(const std::size_t venue_count) {
     CoreConfiguration value;
     value.maximum_aggressive_venues = venue_count;
     value.risk.generation = 91U;
+    value.algorithms.push_back({kInstrument, RoutingAlgorithm::PricePriority});
     value.risk.instruments.push_back(InstrumentRiskLimit{
         kInstrument,
         true,
@@ -144,7 +146,7 @@ CandidateRuntimeView runtime_view(md::BookView value) {
 
 template <typename Event>
 ApplyResult apply_event(
-    SorCore& core,
+    detail::EmbeddedForwarder& core,
     std::uint64_t& ingress_sequence,
     Event event) {
     return core.apply(CoreEvent{
@@ -154,7 +156,7 @@ ApplyResult apply_event(
 }
 
 void publish_views(
-    SorCore& core,
+    detail::EmbeddedForwarder& core,
     std::uint64_t& ingress_sequence,
     const std::size_t venue_count,
     const std::uint64_t depth = 100U) {
@@ -286,7 +288,7 @@ void expect_hard_rejection(
     CoreConfiguration value,
     const ParentOrder& parent,
     const CommandError expected) {
-    SorCore core(std::move(value), make_table(1U));
+    detail::EmbeddedForwarder core(std::move(value), make_table(1U));
     std::uint64_t sequence = 0U;
     const RouteTrace trace = core.trace(parent);
     assert(!trace.hard_risk_accepted);
@@ -304,7 +306,7 @@ void expect_hard_rejection(
 }
 
 void expect_route_rejection(
-    SorCore& core,
+    detail::EmbeddedForwarder& core,
     std::uint64_t& sequence,
     const ParentOrder& parent,
     const CandidateExclusionReason exclusion_reason,
@@ -392,7 +394,7 @@ void hard_parent_guardrail_matrix_test() {
     {
         auto value = configuration(1U);
         instrument_limit(value).maximum_open_parents = 1U;
-        SorCore core(std::move(value), make_table(1U));
+        detail::EmbeddedForwarder core(std::move(value), make_table(1U));
         std::uint64_t sequence = 0U;
         publish_views(core, sequence, 1U);
         assert(apply_event(
@@ -410,7 +412,7 @@ void hard_parent_guardrail_matrix_test() {
         assert(core.snapshot().children.size() == 1U);
     }
     {
-        SorCore core(configuration(1U), make_table(1U));
+        detail::EmbeddedForwarder core(configuration(1U), make_table(1U));
         std::uint64_t sequence = 0U;
         publish_views(core, sequence, 1U);
         const ParentOrder active = order(9U, 5U);
@@ -456,7 +458,7 @@ void hard_parent_guardrail_matrix_test() {
         assert(total_reservation(canceled_state) == Quantity{});
     }
     {
-        SorCore core(configuration(1U), make_table(1U));
+        detail::EmbeddedForwarder core(configuration(1U), make_table(1U));
         std::uint64_t sequence = 0U;
         assert(apply_event(
                    core,
@@ -476,7 +478,7 @@ void route_level_guardrail_matrix_test() {
     {
         auto value = configuration(1U);
         venue_limit(value).allowed = false;
-        SorCore core(std::move(value), make_table(1U));
+        detail::EmbeddedForwarder core(std::move(value), make_table(1U));
         std::uint64_t sequence = 0U;
         publish_views(core, sequence, 1U);
         expect_route_rejection(
@@ -489,7 +491,7 @@ void route_level_guardrail_matrix_test() {
     {
         auto value = configuration(1U);
         instrument_limit(value).maximum_child_quantity = Quantity{4U};
-        SorCore core(std::move(value), make_table(1U));
+        detail::EmbeddedForwarder core(std::move(value), make_table(1U));
         std::uint64_t sequence = 0U;
         publish_views(core, sequence, 1U);
         expect_route_rejection(
@@ -502,7 +504,7 @@ void route_level_guardrail_matrix_test() {
     {
         auto value = configuration(1U);
         instrument_limit(value).maximum_child_notional = Notional{499U};
-        SorCore core(std::move(value), make_table(1U));
+        detail::EmbeddedForwarder core(std::move(value), make_table(1U));
         std::uint64_t sequence = 0U;
         publish_views(core, sequence, 1U);
         expect_route_rejection(
@@ -515,7 +517,7 @@ void route_level_guardrail_matrix_test() {
     {
         auto value = configuration(1U);
         instrument_limit(value).maximum_open_children = 1U;
-        SorCore core(std::move(value), make_table(1U));
+        detail::EmbeddedForwarder core(std::move(value), make_table(1U));
         std::uint64_t sequence = 0U;
         publish_views(core, sequence, 1U);
         assert(apply_event(
@@ -534,7 +536,7 @@ void route_level_guardrail_matrix_test() {
     {
         auto value = configuration(1U);
         instrument_limit(value).maximum_gross_outstanding = Quantity{10U};
-        SorCore core(std::move(value), make_table(1U));
+        detail::EmbeddedForwarder core(std::move(value), make_table(1U));
         std::uint64_t sequence = 0U;
         publish_views(core, sequence, 1U);
         assert(apply_event(
@@ -553,7 +555,7 @@ void route_level_guardrail_matrix_test() {
     {
         auto value = configuration(1U);
         venue_limit(value).maximum_outstanding = Quantity{10U};
-        SorCore core(std::move(value), make_table(1U));
+        detail::EmbeddedForwarder core(std::move(value), make_table(1U));
         std::uint64_t sequence = 0U;
         publish_views(core, sequence, 1U);
         assert(apply_event(
@@ -572,7 +574,7 @@ void route_level_guardrail_matrix_test() {
                    VenueId{1U}) == Quantity{6U});
     }
     {
-        SorCore core(
+        detail::EmbeddedForwarder core(
             configuration(1U),
             make_table(1U, AdminState::Down));
         std::uint64_t sequence = 0U;
@@ -591,7 +593,7 @@ bool definite_reject_release_and_remainder_test() {
     instrument_limit(value).maximum_gross_outstanding = Quantity{5U};
     venue_limit(value, 0U).maximum_outstanding = Quantity{5U};
     venue_limit(value, 1U).maximum_outstanding = Quantity{5U};
-    SorCore core(std::move(value), make_table(2U));
+    detail::EmbeddedForwarder core(std::move(value), make_table(2U));
     std::uint64_t sequence = 0U;
     publish_views(core, sequence, 2U, 10U);
 
@@ -655,7 +657,7 @@ void ambiguous_retention_and_same_wire_retry_test() {
     auto value = configuration(1U);
     instrument_limit(value).maximum_gross_outstanding = Quantity{5U};
     venue_limit(value).maximum_outstanding = Quantity{5U};
-    SorCore core(std::move(value), make_table(1U));
+    detail::EmbeddedForwarder core(std::move(value), make_table(1U));
     std::uint64_t sequence = 0U;
     publish_views(core, sequence, 1U);
 
@@ -783,7 +785,7 @@ void fill_terminal_release_and_duplicate_test() {
     auto value = configuration(1U);
     instrument_limit(value).maximum_gross_outstanding = Quantity{5U};
     venue_limit(value).maximum_outstanding = Quantity{5U};
-    SorCore core(std::move(value), make_table(1U));
+    detail::EmbeddedForwarder core(std::move(value), make_table(1U));
     std::uint64_t sequence = 0U;
     publish_views(core, sequence, 1U);
 
@@ -843,7 +845,7 @@ void cancel_terminal_release_test() {
     auto value = configuration(1U);
     instrument_limit(value).maximum_gross_outstanding = Quantity{5U};
     venue_limit(value).maximum_outstanding = Quantity{5U};
-    SorCore core(std::move(value), make_table(1U));
+    detail::EmbeddedForwarder core(std::move(value), make_table(1U));
     std::uint64_t sequence = 0U;
     publish_views(core, sequence, 1U);
 
@@ -915,7 +917,7 @@ void reordered_terminal_and_duplicate_report_test() {
     auto value = configuration(1U);
     instrument_limit(value).maximum_gross_outstanding = Quantity{5U};
     venue_limit(value).maximum_outstanding = Quantity{5U};
-    SorCore core(std::move(value), make_table(1U));
+    detail::EmbeddedForwarder core(std::move(value), make_table(1U));
     std::uint64_t sequence = 0U;
     publish_views(core, sequence, 1U);
 

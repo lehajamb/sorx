@@ -1,3 +1,4 @@
+#include "embedded_forwarder.hpp"
 #include "sorx/transcript.hpp"
 
 #include "sorx/support/crc32c.hpp"
@@ -19,7 +20,7 @@ using Bytes = std::vector<std::byte>;
 
 constexpr std::array<std::byte, 4U> magic{
     std::byte{'S'}, std::byte{'X'}, std::byte{'T'}, std::byte{'R'}};
-constexpr std::uint16_t schema_version = 1U;
+constexpr std::uint16_t schema_version = 2U;
 constexpr std::size_t transcript_header_size = 10U;
 constexpr std::size_t minimum_frame_size = 18U;
 constexpr std::uint32_t maximum_collection_size = 1'000'000U;
@@ -35,8 +36,14 @@ constexpr std::uint32_t maximum_collection_size = 1'000'000U;
 
 class Writer final {
 public:
+    Writer() = default;
+    Writer(Bytes& destination, std::size_t maximum) : bytes_(destination), maximum_(maximum) {
+        bytes_.clear();
+    }
+    [[nodiscard]] bool complete() const noexcept { return !overflow_; }
+
     void u8(const std::uint8_t value) {
-        bytes_.push_back(static_cast<std::byte>(value));
+        if (fits(1U)) bytes_.push_back(static_cast<std::byte>(value));
     }
 
     void u16(const std::uint16_t value) {
@@ -66,6 +73,7 @@ public:
 
     void string(const std::string& value) {
         u32(checked_u32(value.size(), "transcript string"));
+        if (!fits(value.size())) return;
         bytes_.insert(
             bytes_.end(),
             reinterpret_cast<const std::byte*>(value.data()),
@@ -74,7 +82,7 @@ public:
 
     void blob(const std::span<const std::byte> value) {
         u32(checked_u32(value.size(), "transcript byte field"));
-        bytes_.insert(bytes_.end(), value.begin(), value.end());
+        if (fits(value.size())) bytes_.insert(bytes_.end(), value.begin(), value.end());
     }
 
     template <typename Enum>
@@ -97,7 +105,14 @@ public:
     [[nodiscard]] Bytes take() && { return std::move(bytes_); }
 
 private:
-    Bytes bytes_;
+    bool fits(std::size_t n) noexcept {
+        if (n > maximum_ - bytes_.size()) overflow_ = true;
+        return !overflow_;
+    }
+    Bytes owned_;
+    Bytes& bytes_{owned_};
+    std::size_t maximum_{std::numeric_limits<std::size_t>::max()};
+    bool overflow_{};
 };
 
 class Reader final {
@@ -475,6 +490,7 @@ void put_runtime_view(Writer& writer, const CandidateRuntimeView& view) {
     writer.boolean(view.feed_sufficiently_fresh);
     writer.boolean(view.conversion_compatible);
     writer.boolean(view.risk_allowed);
+    writer.u64(view.maximum_quote_age_ns);
 }
 
 [[nodiscard]] CandidateRuntimeView read_runtime_view(Reader& reader) {
@@ -495,6 +511,7 @@ void put_runtime_view(Writer& writer, const CandidateRuntimeView& view) {
     view.feed_sufficiently_fresh = reader.boolean();
     view.conversion_compatible = reader.boolean();
     view.risk_allowed = reader.boolean();
+    view.maximum_quote_age_ns = reader.u64();
     return view;
 }
 
@@ -595,20 +612,18 @@ void put_execution_report(
     return report;
 }
 
-[[nodiscard]] std::pair<CoreTranscriptEventKind, Bytes> encode_core_event(
-    const CoreEvent& event) {
-    Writer writer;
+CoreTranscriptEventKind write_core_event(const CoreEvent& event, Writer& writer) {
     switch (event.payload.index()) {
         case 0U:
             put_parent_order(writer, std::get<ParentSubmitEvent>(event.payload).order);
-            return {CoreTranscriptEventKind::ParentSubmit, std::move(writer).take()};
+            return CoreTranscriptEventKind::ParentSubmit;
         case 1U:
             writer.u64(std::get<ParentCancelEvent>(event.payload).parent.value());
-            return {CoreTranscriptEventKind::ParentCancel, std::move(writer).take()};
+            return CoreTranscriptEventKind::ParentCancel;
         case 2U:
             put_parent_replace(
                 writer, std::get<ParentReplaceEvent>(event.payload).replacement);
-            return {CoreTranscriptEventKind::ParentReplace, std::move(writer).take()};
+            return CoreTranscriptEventKind::ParentReplace;
         case 3U: {
             const auto& table =
                 std::get<CandidateTablePublishedEvent>(event.payload).table;
@@ -616,20 +631,14 @@ void put_execution_report(
                 throw std::invalid_argument("null candidate table in transcript");
             }
             put_candidate_table(writer, *table);
-            return {
-                CoreTranscriptEventKind::CandidateTablePublished,
-                std::move(writer).take(),
-            };
+            return CoreTranscriptEventKind::CandidateTablePublished;
         }
         case 4U: {
             const auto& published =
                 std::get<RuntimeViewPublishedEvent>(event.payload);
             writer.u32(published.instrument.value());
             put_runtime_view(writer, published.view);
-            return {
-                CoreTranscriptEventKind::RuntimeViewPublished,
-                std::move(writer).take(),
-            };
+            return CoreTranscriptEventKind::RuntimeViewPublished;
         }
         case 5U: {
             const auto& session = std::get<OrderEntrySessionEvent>(event.payload);
@@ -639,10 +648,7 @@ void put_execution_report(
                 session.state,
                 OrderEntryState::Degraded,
                 "order-entry state");
-            return {
-                CoreTranscriptEventKind::OrderEntrySession,
-                std::move(writer).take(),
-            };
+            return CoreTranscriptEventKind::OrderEntrySession;
         }
         case 6U: {
             const auto& started = std::get<DispatchStartedEvent>(event.payload);
@@ -655,40 +661,31 @@ void put_execution_report(
             writer.u32(started.venue.value());
             writer.u64(started.session_epoch);
             writer.string(started.wire_order_id);
-            return {
-                CoreTranscriptEventKind::DispatchStarted,
-                std::move(writer).take(),
-            };
+            return CoreTranscriptEventKind::DispatchStarted;
         }
         case 7U:
             put_local_dispatch(
                 writer, std::get<LocalDispatchEvent>(event.payload).result);
-            return {CoreTranscriptEventKind::LocalDispatch, std::move(writer).take()};
+            return CoreTranscriptEventKind::LocalDispatch;
         case 8U:
             put_execution_report(
                 writer, std::get<ExecutionReportEvent>(event.payload).report);
-            return {
-                CoreTranscriptEventKind::ExecutionReport,
-                std::move(writer).take(),
-            };
+            return CoreTranscriptEventKind::ExecutionReport;
         case 9U: {
             const auto& timeout = std::get<DispatchTimeoutEvent>(event.payload);
             writer.u64(timeout.child.value());
             writer.string(timeout.reason);
-            return {
-                CoreTranscriptEventKind::DispatchTimeout,
-                std::move(writer).take(),
-            };
+            return CoreTranscriptEventKind::DispatchTimeout;
         }
         case 10U: {
             const auto& kill = std::get<KillSwitchEvent>(event.payload);
             writer.boolean(kill.active);
             writer.string(kill.reason);
-            return {CoreTranscriptEventKind::KillSwitch, std::move(writer).take()};
+            return CoreTranscriptEventKind::KillSwitch;
         }
         case 11U:
             writer.boolean(std::get<RoutingGateEvent>(event.payload).enabled);
-            return {CoreTranscriptEventKind::RoutingGate, std::move(writer).take()};
+            return CoreTranscriptEventKind::RoutingGate;
         case 12U: {
             const auto& reconciliation =
                 std::get<ReconciliationEvent>(event.payload);
@@ -698,14 +695,18 @@ void put_execution_report(
                 ReconciliationDisposition::Unresolved,
                 "reconciliation disposition");
             writer.u64(reconciliation.cumulative_quantity.units);
-            return {
-                CoreTranscriptEventKind::Reconciliation,
-                std::move(writer).take(),
-            };
+            return CoreTranscriptEventKind::Reconciliation;
         }
         default:
             throw std::invalid_argument("unknown CoreEvent variant in transcript");
     }
+}
+
+
+[[nodiscard]] std::pair<CoreTranscriptEventKind, Bytes> encode_core_event(const CoreEvent& event) {
+    Writer writer;
+    const auto kind = write_core_event(event, writer);
+    return {kind, std::move(writer).take()};
 }
 
 [[nodiscard]] CoreEvent decode_core_event(const TranscriptEvent& frame) {
@@ -842,7 +843,7 @@ void put_cancel_intent(
     writer.boolean(result.idempotent_replay);
     writer.enum8(
         result.command_error,
-        CommandError::RecoveryInProgress,
+        CommandError::AlgorithmUnassigned,
         "command error");
 
     writer.u32(checked_u32(result.records.size(), "deterministic record count"));
@@ -887,7 +888,7 @@ void put_cancel_intent(
 }
 
 [[nodiscard]] CoreReplayImage replay_decoded(
-    SorCore& core,
+    detail::EmbeddedForwarder& core,
     const std::span<const CoreEvent> events) {
     std::vector<TranscriptEvent> outcomes;
     outcomes.reserve(events.size());
@@ -1026,6 +1027,17 @@ std::vector<std::byte> TranscriptReplay::run(
     return TranscriptCodec::encode(outcomes);
 }
 
+std::vector<std::byte> CoreEventTranscriptCodec::encode_payload(const CoreEvent& event) {
+    return encode_core_event(event).second;
+}
+
+bool CoreEventTranscriptCodec::encode_payload_into(const CoreEvent& event,
+        std::vector<std::byte>& output, std::size_t maximum_bytes) {
+    Writer writer(output, maximum_bytes);
+    static_cast<void>(write_core_event(event, writer));
+    return writer.complete();
+}
+
 std::vector<std::byte> CoreEventTranscriptCodec::encode(
     const std::span<const CoreEvent> events) {
     std::vector<TranscriptEvent> frames;
@@ -1059,7 +1071,7 @@ std::vector<CoreEvent> CoreEventTranscriptCodec::decode(
 }
 
 CoreReplayImage CoreTranscriptReplay::run(
-    SorCore& core,
+    detail::EmbeddedForwarder& core,
     const std::span<const CoreEvent> events) {
     // Encode/decode before mutation: this validates ordering, all enums, all
     // lengths, and reconstructed candidate tables as one atomic preflight.
@@ -1072,7 +1084,7 @@ CoreReplayImage CoreTranscriptReplay::run(
 }
 
 CoreReplayImage CoreTranscriptReplay::run_encoded(
-    SorCore& core,
+    detail::EmbeddedForwarder& core,
     const std::span<const std::byte> transcript) {
     const std::vector<CoreEvent> events =
         CoreEventTranscriptCodec::decode(transcript);

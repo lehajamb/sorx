@@ -1,6 +1,7 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include "../src/embedded_forwarder.hpp"
 #include <cassert>
 
 #include "sorx/adapters/mockx_fix44.hpp"
@@ -82,6 +83,7 @@ CoreConfiguration core_configuration(
     CoreConfiguration value;
     value.maximum_aggressive_venues = two_venues ? 2U : 1U;
     value.risk.generation = 31U;
+    value.algorithms.push_back({kInstrument, RoutingAlgorithm::PricePriority});
     value.risk.instruments.push_back(InstrumentRiskLimit{
         kInstrument,
         true,
@@ -147,14 +149,14 @@ CandidateRuntimeView runtime_view(md::BookView value) {
 
 template <typename Event>
 ApplyResult apply_event(
-    SorCore& core,
+    detail::EmbeddedForwarder& core,
     std::uint64_t& sequence,
     Event event) {
     return core.apply(CoreEvent{++sequence, std::move(event)});
 }
 
 void publish_ready(
-    SorCore& core,
+    detail::EmbeddedForwarder& core,
     std::uint64_t& sequence,
     const VenueId venue,
     const std::uint64_t epoch,
@@ -250,7 +252,7 @@ void profile_owned_two_venue_retry_restore_test() {
     assert(factory->profiles().size() == 2U);
     assert(factory->profiles()[0].venue == kVenueOne);
     assert(factory->profiles()[1].venue == kVenueTwo);
-    SorCore core(core_configuration(), candidates, factory);
+    detail::EmbeddedForwarder core(core_configuration(), candidates, factory);
     std::uint64_t sequence = 0U;
     publish_ready(core, sequence, kVenueOne, 11U, Price{100}, 100U);
     publish_ready(core, sequence, kVenueTwo, 22U, Price{101}, 200U);
@@ -294,7 +296,7 @@ void profile_owned_two_venue_retry_restore_test() {
            second.wire_order_id);
 
     const std::vector<std::byte> saved = core.save_state();
-    SorCore restored(core_configuration(), candidates, factory);
+    detail::EmbeddedForwarder restored(core_configuration(), candidates, factory);
     restored.restore_state(saved);
     state = restored.snapshot();
     sequence = state.last_ingress_sequence;
@@ -377,10 +379,10 @@ public:
     FixedWireIdentityFactory(
         WireProfileIdentity profile,
         std::string new_id,
-        std::string cancel_id)
+        std::string cancel_id, bool swap_for_later_children = false)
         : profiles_{std::move(profile)},
           new_id_(std::move(new_id)),
-          cancel_id_(std::move(cancel_id)) {}
+          cancel_id_(std::move(cancel_id)), swap_for_later_children_(swap_for_later_children) {}
 
     std::span<const WireProfileIdentity> profiles()
         const noexcept override {
@@ -392,7 +394,7 @@ public:
         return WireIdentityResult{
             true,
             request.profile,
-            request.kind == DispatchAttemptKind::New ?
+            ((request.kind == DispatchAttemptKind::New) != (swap_for_later_children_ && request.child.value() > 1)) ?
                 new_id_ :
                 cancel_id_,
         };
@@ -402,6 +404,7 @@ private:
     std::vector<WireProfileIdentity> profiles_;
     std::string new_id_;
     std::string cancel_id_;
+    bool swap_for_later_children_{};
 };
 
 class ProfileSetWireIdentityFactory final : public WireIdentityFactory {
@@ -424,7 +427,7 @@ private:
     std::vector<WireProfileIdentity> profiles_;
 };
 
-void publish_single_ready(SorCore& core, std::uint64_t& sequence) {
+void publish_single_ready(detail::EmbeddedForwarder& core, std::uint64_t& sequence) {
     publish_ready(core, sequence, kVenueOne, 5U, Price{100}, 100U);
 }
 
@@ -456,6 +459,7 @@ void mockx_v1_rejects_configuration_aliasing_test() {
     };
     assert(rejected(MockXFix44Config{2U, 0U, 32U, "DIFFERENT"}));
     assert(rejected(MockXFix44Config{2U, 0U, 31U, "SX"}));
+    assert(rejected(MockXFix44Config{4U, 3U, 32U, "SX"}));
 
     bool duplicate_rejected = false;
     try {
@@ -479,7 +483,7 @@ void maximum_length_and_duplicate_fail_transactionally_test() {
         identity,
         std::string(kMaximumWireOrderIdLength + 1U, 'N'),
         "VALID-CANCEL");
-    SorCore failing(core_configuration(false), candidates, too_long);
+    detail::EmbeddedForwarder failing(core_configuration(false), candidates, too_long);
     std::uint64_t sequence = 0U;
     publish_single_ready(failing, sequence);
     const auto before = failing.snapshot();
@@ -496,7 +500,7 @@ void maximum_length_and_duplicate_fail_transactionally_test() {
 
     const auto constant = std::make_shared<FixedWireIdentityFactory>(
         identity, "CONSTANT-NEW", "CONSTANT-CANCEL");
-    SorCore duplicate(core_configuration(false), candidates, constant);
+    detail::EmbeddedForwarder duplicate(core_configuration(false), candidates, constant);
     sequence = 0U;
     publish_single_ready(duplicate, sequence);
     assert(apply_event(
@@ -518,6 +522,40 @@ void maximum_length_and_duplicate_fail_transactionally_test() {
     assert(still_one.children.front().wire_order_id == "CONSTANT-NEW");
     assert(still_one.children.front().cancel_wire_order_id ==
            "CONSTANT-CANCEL");
+}
+
+void maximum_ids_are_retained_across_terminal_and_restart() {
+    const auto candidates = table(false);
+    const auto profile = profile_identity(kVenueOne, ProfileId{301U}, "SESSION-A");
+    const std::string new_id(kMaximumWireOrderIdLength, 'N');
+    const std::string cancel_id(kMaximumWireOrderIdLength, 'C');
+    const auto factory = std::make_shared<FixedWireIdentityFactory>(profile, new_id, cancel_id, true);
+    auto config = core_configuration(false);
+    config.capacities.parents = 1;
+    detail::EmbeddedForwarder core(config, candidates, factory);
+    std::uint64_t sequence{};
+    publish_single_ready(core, sequence);
+    assert(apply_event(core, sequence, ParentSubmitEvent{single_order(41)}).command_accepted);
+    auto child = core.snapshot().children.front();
+    assert(child.wire_order_id == new_id && child.cancel_wire_order_id == cancel_id);
+    assert(apply_event(core, sequence, ParentCancelEvent{ParentOrderId{41}}).command_accepted);
+    assert(core.snapshot().children.front().risk_reservation == Quantity{});
+    detail::EmbeddedForwarder restored(config, candidates, factory);
+    restored.restore_state(core.save_state());
+    assert(!apply_event(restored, sequence, ParentSubmitEvent{single_order(42)}).command_accepted);
+    assert(restored.snapshot().children.size() == 1);
+    publish_ready(restored, sequence, kVenueOne, 6, Price{100}, 110U);
+    assert(apply_event(restored, sequence, ParentSubmitEvent{single_order(42)}).command_accepted);
+    const auto reopened = restored.snapshot();
+    assert(reopened.children.size() == 2 && reopened.children.back().session_epoch == 6);
+    assert(reopened.children.back().wire_order_id == cancel_id && reopened.children.back().cancel_wire_order_id == new_id);
+
+    detail::EmbeddedForwarder colliding(config, candidates,
+        std::make_shared<FixedWireIdentityFactory>(profile, new_id, new_id));
+    sequence = 0;
+    publish_single_ready(colliding, sequence);
+    assert(!apply_event(colliding, sequence, ParentSubmitEvent{single_order(1)}).command_accepted);
+    assert(colliding.snapshot().children.empty());
 }
 
 config::VenueConfiguration configured_venue(
@@ -775,6 +813,7 @@ int main() {
     profile_owned_two_venue_retry_restore_test();
     mockx_v1_rejects_configuration_aliasing_test();
     maximum_length_and_duplicate_fail_transactionally_test();
+    maximum_ids_are_retained_across_terminal_and_restart();
     runtime_requires_pinned_profile_and_emits_mockx_ids_test();
     return 0;
 }

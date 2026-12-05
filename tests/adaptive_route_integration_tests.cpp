@@ -115,6 +115,7 @@ constexpr std::uint64_t kConfigurationGeneration = 13U;
     instrument.maximum_open_parents = 100U;
     instrument.maximum_open_children = 100U;
     instrument.maximum_gross_outstanding = Quantity{10'000U};
+    output.algorithms.push_back({instrument.instrument, RoutingAlgorithm::Adaptive});
     output.risk.instruments.push_back(instrument);
     output.risk.venues.push_back(
         VenueRiskLimit{kVenueOne, true, Quantity{10'000U}});
@@ -298,18 +299,18 @@ constexpr std::uint64_t kConfigurationGeneration = 13U;
     return plan.candidate_pins[0U];
 }
 
-void test_optional_mode_preserves_legacy_and_required_fails_closed() {
+void test_algorithm_assignment_controls_overlay_requirement() {
     const auto table = candidate_table();
     const CoreConfiguration config = configuration();
     const auto current_views = views();
     const ParentOrder order = parent();
 
+    auto price_config = config;
+    price_config.algorithms.front().algorithm = RoutingAlgorithm::PricePriority;
     RouteKernel optional{
-        config,
+        price_config,
         *table,
-        AdaptivePolicyMode::Optional,
         WireIdentityMode::ReferenceGeneric};
-    assert(optional.adaptive_policy_mode() == AdaptivePolicyMode::Optional);
     const PlanResult legacy =
         optional.plan(order, current_views, kDecisionTimeNs);
     assert(legacy.accepted());
@@ -319,9 +320,7 @@ void test_optional_mode_preserves_legacy_and_required_fails_closed() {
     }
 
     RouteKernel required{
-        config, *table, AdaptivePolicyMode::Required,
-        WireIdentityMode::ReferenceGeneric};
-    assert(required.adaptive_policy_mode() == AdaptivePolicyMode::Required);
+        config, *table, WireIdentityMode::ReferenceGeneric};
     const PlanResult rejected =
         required.plan(order, current_views, kDecisionTimeNs);
     assert(rejected.status == PlanStatus::AdaptivePolicyRejected);
@@ -337,8 +336,7 @@ void test_dynamic_rank_overrides_static_tie_and_hard_exclusion() {
         const PolicyDecision decision = apply_policy(order, ranked_views);
         assert(decision.ranked[0U].venue == kVenueTwo);
         RouteKernel kernel{
-            config, *table, AdaptivePolicyMode::Required,
-            WireIdentityMode::ReferenceGeneric};
+            config, *table, WireIdentityMode::ReferenceGeneric};
         const std::uint64_t before =
             allocation_calls.load(std::memory_order_relaxed);
         const PlanResult planned =
@@ -359,8 +357,7 @@ void test_dynamic_rank_overrides_static_tie_and_hard_exclusion() {
         assert(decision.exclusions[0U].reason ==
                PolicyExclusionReason::RiskDenied);
         RouteKernel kernel{
-            config, *table, AdaptivePolicyMode::Required,
-            WireIdentityMode::ReferenceGeneric};
+            config, *table, WireIdentityMode::ReferenceGeneric};
         const PlanResult planned =
             kernel.plan(order, ranked_views, kDecisionTimeNs);
         assert(planned.accepted());
@@ -383,8 +380,7 @@ void test_partial_or_inconsistent_overlay_fails_closed() {
         auto partial = ranked_views;
         partial[1U].adaptive_policy = {};
         RouteKernel kernel{
-            config, *table, AdaptivePolicyMode::Required,
-            WireIdentityMode::ReferenceGeneric};
+            config, *table, WireIdentityMode::ReferenceGeneric};
         assert(kernel.plan(order, partial, kDecisionTimeNs).status ==
                PlanStatus::AdaptivePolicyRejected);
     }
@@ -392,8 +388,7 @@ void test_partial_or_inconsistent_overlay_fails_closed() {
         auto inconsistent = ranked_views;
         ++inconsistent[1U].adaptive_policy.versions.weight_generation;
         RouteKernel kernel{
-            config, *table, AdaptivePolicyMode::Required,
-            WireIdentityMode::ReferenceGeneric};
+            config, *table, WireIdentityMode::ReferenceGeneric};
         assert(kernel.plan(order, inconsistent, kDecisionTimeNs).status ==
                PlanStatus::AdaptivePolicyRejected);
     }
@@ -401,16 +396,14 @@ void test_partial_or_inconsistent_overlay_fails_closed() {
         auto inconsistent_score = ranked_views;
         inconsistent_score[0U].adaptive_policy.evidence.score.total = 1'000;
         RouteKernel kernel{
-            config, *table, AdaptivePolicyMode::Required,
-            WireIdentityMode::ReferenceGeneric};
+            config, *table, WireIdentityMode::ReferenceGeneric};
         assert(kernel.plan(order, inconsistent_score, kDecisionTimeNs).status ==
                PlanStatus::AdaptivePolicyRejected);
     }
     {
         auto replayed_for_other_parent = ranked_views;
         RouteKernel kernel{
-            config, *table, AdaptivePolicyMode::Required,
-            WireIdentityMode::ReferenceGeneric};
+            config, *table, WireIdentityMode::ReferenceGeneric};
         assert(kernel.plan(parent(2U), replayed_for_other_parent, kDecisionTimeNs).status ==
                PlanStatus::AdaptivePolicyRejected);
     }
@@ -424,8 +417,7 @@ void test_commit_rejects_version_and_score_tamper() {
     (void)apply_policy(order, ranked_views);
     {
         RouteKernel kernel{
-            config, *table, AdaptivePolicyMode::Required,
-            WireIdentityMode::ReferenceGeneric};
+            config, *table, WireIdentityMode::ReferenceGeneric};
         const PlanResult planned =
             kernel.plan(order, ranked_views, kDecisionTimeNs);
         assert(planned.accepted());
@@ -437,8 +429,7 @@ void test_commit_rejects_version_and_score_tamper() {
     }
     {
         RouteKernel kernel{
-            config, *table, AdaptivePolicyMode::Required,
-            WireIdentityMode::ReferenceGeneric};
+            config, *table, WireIdentityMode::ReferenceGeneric};
         const PlanResult planned =
             kernel.plan(order, ranked_views, kDecisionTimeNs);
         assert(planned.accepted());
@@ -457,11 +448,9 @@ void test_deterministic_replay_with_overlay() {
     auto ranked_views = views();
     (void)apply_policy(order, ranked_views);
     RouteKernel first{
-        config, *table, AdaptivePolicyMode::Required,
-        WireIdentityMode::ReferenceGeneric};
+        config, *table, WireIdentityMode::ReferenceGeneric};
     RouteKernel second{
-        config, *table, AdaptivePolicyMode::Required,
-        WireIdentityMode::ReferenceGeneric};
+        config, *table, WireIdentityMode::ReferenceGeneric};
     const PlanResult first_plan =
         first.plan(order, ranked_views, kDecisionTimeNs);
     std::reverse(ranked_views.begin(), ranked_views.end());
@@ -536,17 +525,16 @@ void test_dispatch_record_contains_exact_policy_pin_rank_and_score() {
     (void)apply_policy(order, ranked_views);
 
     RouteKernel kernel{
-        config, *table, AdaptivePolicyMode::Required,
-        WireIdentityMode::ReferenceGeneric};
+        config, *table, WireIdentityMode::ReferenceGeneric};
     const std::array accounts{risk::AccountRiskConfig::permissive(1U)};
     const std::array clients{risk::ClientRiskConfig::permissive(1U, 1U)};
     const std::array<InstrumentId, 0U> restricted{};
-    risk::RiskKernel risk_kernel{
+    kernel.configure_account_risk(
         risk::RiskKernelConfig::permissive(
             config.risk.generation, kConfigurationGeneration),
         accounts,
         clients,
-        restricted};
+        restricted);
     recorder::InMemoryCommitLog commit_log({32U, 4U, 4U, true});
     VenueTxQueues venue_one;
     VenueTxQueues venue_two;
@@ -559,7 +547,6 @@ void test_dispatch_record_contains_exact_policy_pin_rank_and_score() {
            VenueRegistrationStatus::Registered);
     assert(registry.seal());
     DispatchPipeline pipeline(
-        risk_kernel,
         kernel,
         commit_log,
         registry,
@@ -628,7 +615,7 @@ void test_dispatch_record_contains_exact_policy_pin_rank_and_score() {
 }  // namespace
 
 int main() {
-    test_optional_mode_preserves_legacy_and_required_fails_closed();
+    test_algorithm_assignment_controls_overlay_requirement();
     test_dynamic_rank_overrides_static_tie_and_hard_exclusion();
     test_partial_or_inconsistent_overlay_fails_closed();
     test_commit_rejects_version_and_score_tamper();

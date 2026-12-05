@@ -1,24 +1,14 @@
 # Embedded Cpp API
 
-The embedded API lets a strategy own a deterministic routing library inside its process. `SorCore` applies ordered protocol-neutral events; `SorRuntime` adds journal durability, serialized ownership, bounded queues, and report delivery. This API is separate from the [appliance execution foundation](https://github.com/lehajamb/sorx/wiki/Appliance-Execution-Foundation).
+`SorRuntime` is the C++ interface for embedding the router in a strategy process. Its coordinator sequences commands and normalized venue events. One startup-sized `RouteKernel` owns the resulting parents, children and risk reservations. Each configured MockX venue uses one `MockXVenueRuntime` for FIX order entry and native market data. The exchange fixture exercises these interfaces against Dockerized exchanges. [Fixture and commands](https://github.com/lehajamb/sorx/tree/main/tests/exchange_mockx)
 
-Start with the runnable [Getting Started](https://github.com/lehajamb/sorx/wiki/Getting-Started) demo. It supplies feed views, dispatch outcomes, and venue reports in process, so the complete ownership contract can be inspected without running an exchange.
-
-## Choose the integration boundary
-
-| Surface | Use it for | Caller responsibility |
-|---|---|---|
-| `SorCore::apply(CoreEvent)` | Deterministic state-machine tests and explicitly owned orchestration | Supply ordered events; persist records and govern effects yourself. `apply` alone does not flush a journal or send to a venue. |
-| `SorRuntime` | Embedded routing with the supplied durable coordinator | Supply validated configuration, durable paths, a wire-identity factory, and adapter events. |
-| `RoutingPolicy` | Pure route-policy evaluation | Supply a candidate table and immutable per-venue runtime views; this does not create reservations or children. |
-
-`SorRuntime` serializes its core operations on a coordinator worker. Its public methods are typed C++ calls, not HTTP endpoints. FIX and feed wire objects stay in the adapter boundary.
+Management configures the candidate venues and assigns an algorithm per instrument. `price_priority` uses protected prices and venue priority. `adaptive` requires matching policy evidence. An order for a configured instrument with no assignment returns `CommandError::AlgorithmUnassigned` and creates zero children. Venue eligibility also depends on current feed and order-entry readiness.
 
 ## Construct a runtime with profile-owned identities
 
-The one-argument `SorRuntime(RuntimeConfiguration)` constructor is deleted. Supply a `shared_ptr<const WireIdentityFactory>` whose immutable profile identities match the validated venue configuration. Production direct-core construction also requires an explicit factory; the two-argument `SorCore` overload exists for test compatibility.
+Supply validated configuration and a `shared_ptr<const adapters::WireIdentityFactory>` whose immutable profile identities match the configured venues. The runtime can use its file journal or take exclusive ownership of an `ICommitLog`. When injecting a recorder backed by caller-owned storage, keep that storage alive for the lifetime of the runtime.
 
-This complete helper opens a runtime for the checked-in MockX INI schema. It constructs the same identity bindings and decimal settings as the acceptance demo. It does not start network sessions or open the recovery gate.
+The helper opens a file-backed runtime for the two-venue YAML example with two price decimal places and integer quantities. The BTC-USDT exchange fixture uses four price decimal places and three quantity decimal places. [Example YAML](https://github.com/lehajamb/sorx/blob/main/configs/multi_mockx/sorx.yaml)
 
 ```cpp
 #include "sorx/adapters/mockx_fix44.hpp"
@@ -32,9 +22,9 @@ This complete helper opens a runtime for the checked-in MockX INI schema. It con
 #include <vector>
 
 std::unique_ptr<sorx::SorRuntime> open_mockx_runtime(
-    const std::filesystem::path& ini,
+    const std::filesystem::path& yaml,
     const std::filesystem::path& journal) {
-    auto loaded = sorx::config::ConfigurationLoader::load_ini_file(ini);
+    auto loaded = sorx::config::ConfigurationLoader::load_yaml_file(yaml);
     if (!loaded) {
         throw std::runtime_error("invalid SORX configuration");
     }
@@ -60,7 +50,7 @@ std::unique_ptr<sorx::SorRuntime> open_mockx_runtime(
 }
 ```
 
-Link the containing target to `sorx::runtime` and `sorx::order_entry_profiles`. The latter supplies the MockX profile and does not require QuickFIX. Inspect `loaded.errors` in an application to report precise configuration diagnostics; the helper deliberately uses one generic exception. Choose an application-owned journal path and retain it across restarts.
+Link the containing target to `sorx::runtime` and `sorx::adapters`. A QuickFIX-enabled installation also exports `sorx::quickfix` for live FIX sessions. Inspect `loaded.errors` for configuration diagnostics. Choose an application-owned journal path and retain it across restarts.
 
 Construction pins the configured profile/session/dictionary identities. Wire IDs for new and cancel intents are created before durable child preparation, validated, persisted, and reused across retries. An adapter must not invent a replacement identity after receiving an effect.
 
@@ -75,12 +65,12 @@ Construction pins the configured profile/session/dictionary identities. Wire IDs
 | `inspect()` | Returns an owned snapshot of parents, children, generations, reservations, and routing/kill-switch state. |
 | `set_venue_admin`, `set_kill_switch` | Apply sequenced, journaled administrative changes. |
 
-A ready runtime can receive the demo's canonical order through this helper:
+The example below submits a canonical order to a ready runtime.
 
 ```cpp
 #include "sorx/runtime.hpp"
 
-sorx::CommandReceipt submit_demo_parent(sorx::SorRuntime& runtime) {
+sorx::CommandReceipt submit_parent(sorx::SorRuntime& runtime) {
     return runtime.submit(sorx::ParentOrder{
         sorx::ParentOrderId{1U}, sorx::InstrumentId{7U},
         sorx::Side::Buy, sorx::Quantity{10U}, sorx::Price{101},
@@ -95,7 +85,7 @@ Check `receipt.accepted()` and `receipt.error`. Retain `ingress_sequence` and `j
 ## Adapter and reporting contract
 
 1. Publish immutable `AdapterEventPayload` values for runtime views, session state, local dispatch results, executions, timeouts, and reconciliation. Check the returned Boolean; rejection or capacity exhaustion must not be silently treated as successful publication.
-2. Poll `poll_egress(venue)` for `DispatchNewEffect` or `DispatchCancelEffect`. A returned effect already has a durable `DispatchStarted` record and a dispatch attempt ID. Cancel/risk-off traffic drains before normal traffic for that venue.
+2. At startup, call `auto buffer = runtime.prepare_egress(venue);` for the venue connection. Its consumer calls `runtime.poll_egress_into(buffer)` to borrow a `DispatchNewEffect` or `DispatchCancelEffect` until the next successful poll or buffer destruction. A returned effect has a durably committed dispatch attempt ID. Queue pressure can delay dispatch, and cancels have priority. The convenience overload `poll_egress(venue)` returns an owned effect and may allocate when copying its wire fields.
 3. Preserve venue, session epoch, wire ID, attempt kind, and attempt ID when publishing the corresponding `LocalDispatchResult`. Local acceptance is distinct from a venue acknowledgement.
 4. Normalize execution quantities into a labeled `ExecutionValueDomain`; venue-domain reports are converted once using the child's durable conversion identity before accounting.
 
@@ -105,7 +95,7 @@ Startup remains recovery-only until reconciliation and accounting/market gates a
 
 ## Source references
 
-- [Runtime public contract and coordinator](https://github.com/lehajamb/sorx/blob/3234de923d6497b9a119c80485a717ac24d4e6fe/include/sorx/runtime.hpp), [implementation](https://github.com/lehajamb/sorx/blob/3234de923d6497b9a119c80485a717ac24d4e6fe/src/runtime.cpp)
-- [Core events, effects, reports, and snapshots](https://github.com/lehajamb/sorx/blob/3234de923d6497b9a119c80485a717ac24d4e6fe/include/sorx/order_core.hpp)
-- [Runnable integration and factory setup](https://github.com/lehajamb/sorx/blob/3234de923d6497b9a119c80485a717ac24d4e6fe/examples/multi_mockx/main.cpp)
-- [Wire-identity construction, retry, and restore tests](https://github.com/lehajamb/sorx/blob/3234de923d6497b9a119c80485a717ac24d4e6fe/tests/wire_identity_tests.cpp)
+- [Public runtime interface](https://github.com/lehajamb/sorx/blob/main/include/sorx/runtime.hpp)
+- [Core events, effects, reports and snapshots](https://github.com/lehajamb/sorx/blob/main/include/sorx/order_core.hpp)
+- [Exchange runner](https://github.com/lehajamb/sorx/blob/main/tests/exchange_mockx/runner.cpp)
+- [Wire-identity construction, retry and restore tests](https://github.com/lehajamb/sorx/blob/main/tests/wire_identity_tests.cpp)

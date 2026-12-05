@@ -55,7 +55,7 @@ struct AdaptivePolicyOverlay final {
 };
 
 // The complete immutable input consumed by one routing decision for one
-// venue/instrument adjacency. The owning market-data/session thread builds a
+// venue/instrument adjacency. The market-data/session publisher builds a
 // value locally and publishes it as one unit.
 struct BookSlotView final {
     VenueId venue{};
@@ -337,7 +337,7 @@ enum class BookPublishStatus : std::uint8_t {
 // a monotonic publication generation. A tiny per-buffer try-lock closes the
 // stale-reader race that makes a traditional C++ seqlock over non-atomic data
 // undefined behaviour. Neither reader nor writer blocks or allocates. One
-// thread owns publication; any number of readers may call try_read().
+// writer owns publication. Concurrent readers may call try_read().
 class BookSlotPublisher final {
 public:
     BookSlotPublisher() noexcept = default;

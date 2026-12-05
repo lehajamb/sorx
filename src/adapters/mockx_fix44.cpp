@@ -12,13 +12,38 @@
 namespace sorx::adapters::mockx {
 namespace {
 
-constexpr std::string_view kMockXFix44V1ProfileName{"MockXFix44V1"};
+std::size_t write_wire_id(ChildOrderId child, std::uint64_t revision, std::uint64_t epoch,
+                          bool cancel, std::span<char> output) noexcept {
+    if (output.size() < 3) return 0;
+    char* cursor = output.data();
+    char* end = cursor + std::min<std::size_t>(32U, output.size());
+    *cursor++ = 'S';
+    *cursor++ = 'X';
+    *cursor++ = cancel ? 'C' : 'N';
+    const std::uint64_t parts[]{epoch, revision, child.value()};
+    for (std::size_t i = 0; i < std::size(parts); ++i) {
+        if (i != 0) {
+            if (cursor == end) return 0;
+            *cursor++ = '-';
+        }
+        const auto result = std::to_chars(cursor, end, parts[i]);
+        if (result.ec != std::errc{}) return 0;
+        cursor = result.ptr;
+    }
+    return static_cast<std::size_t>(cursor - output.data());
+}
 
-bool locked_v1_config(const MockXFix44Config& config) noexcept {
-    return config.price_decimal_places == 2U &&
-           config.quantity_decimal_places == 0U &&
-           config.maximum_clordid_length == 32U &&
-           config.clordid_prefix == "SX";
+std::string_view profile_name(const MockXFix44Config& config) noexcept {
+    if (config.maximum_clordid_length != 32U || config.clordid_prefix != "SX") {
+        return {};
+    }
+    if (config.price_decimal_places == 2U && config.quantity_decimal_places == 0U) {
+        return "MockXFix44V1";
+    }
+    if (config.price_decimal_places == 4U && config.quantity_decimal_places == 3U) {
+        return "MockXFix44Price4Qty3";
+    }
+    return {};
 }
 
 const std::string* find_field(
@@ -259,8 +284,8 @@ MockXFix44WireIdentityFactory::MockXFix44WireIdentityFactory(
     for (auto& binding : bindings) {
         const auto& identity = binding.identity;
         if (!identity.venue || !identity.profile ||
-            identity.profile_name != kMockXFix44V1ProfileName ||
-            !locked_v1_config(binding.config) ||
+            identity.profile_name.empty() ||
+            identity.profile_name != profile_name(binding.config) ||
             identity.session_identity.empty() ||
             identity.dictionary_identity.empty() ||
             identity.sender_comp_id.empty() ||
@@ -323,11 +348,21 @@ WireIdentityResult MockXFix44WireIdentityFactory::make(
     return result;
 }
 
+std::size_t MockXFix44WireIdentityFactory::write(
+    const WireProfileIdentity& identity, DispatchAttemptKind kind, ChildOrderId child,
+    ParentOrderId parent, std::uint64_t revision, std::uint64_t epoch, std::span<char> output) const {
+    if (!child || !parent || !revision || !epoch || output.size() < 3 ||
+        (kind != DispatchAttemptKind::New && kind != DispatchAttemptKind::Cancel) ||
+        std::find(impl_->identities.begin(), impl_->identities.end(), identity) == impl_->identities.end())
+        return 0;
+    return write_wire_id(child, revision, epoch, kind == DispatchAttemptKind::Cancel, output);
+}
+
 MockXFix44Profile::MockXFix44Profile(MockXFix44Config config)
     : config_(std::move(config)) {
-    if (!locked_v1_config(config_)) {
+    if (profile_name(config_).empty()) {
         throw std::invalid_argument(
-            "MockXFix44V1 requires locked wire configuration");
+            "unsupported MockX FIX 4.4 wire configuration");
     }
 }
 
@@ -340,17 +375,12 @@ std::string MockXFix44Profile::make_wire_order_id(
     const std::uint64_t parent_revision,
     const std::uint64_t session_epoch,
     const bool cancel) const {
-    std::string output = config_.clordid_prefix;
-    output += cancel ? "C" : "N";
-    output += std::to_string(session_epoch);
-    output += "-";
-    output += std::to_string(parent_revision);
-    output += "-";
-    output += std::to_string(child.value());
-    if (!valid_wire_order_id(output)) {
+    char output[32];
+    const auto length = write_wire_id(child, parent_revision, session_epoch, cancel, output);
+    if (!length) {
         throw std::length_error("generated ClOrdID exceeds venue contract");
     }
-    return output;
+    return std::string(output, length);
 }
 
 bool MockXFix44Profile::valid_wire_order_id(
