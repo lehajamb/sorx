@@ -30,7 +30,12 @@ public:
     [[nodiscard]] const T& front() const noexcept { return *slots_[head_]; }
 
     void push_back(T&& value) {
-        slots_[tail_].emplace(std::move(value));
+        emplace_back(std::move(value));
+    }
+
+    template <typename... Args>
+    void emplace_back(Args&&... args) {
+        slots_[tail_].emplace(std::forward<Args>(args)...);
         tail_ = next(tail_);
         ++size_;
     }
@@ -65,11 +70,16 @@ public:
     }
 
     [[nodiscard]] bool try_push(T value) {
+        return try_emplace(std::move(value));
+    }
+
+    template <typename... Args>
+    [[nodiscard]] bool try_emplace(Args&&... args) {
         std::scoped_lock lock(mutex_);
         if (closed_ || values_.size() >= capacity_) {
             return false;
         }
-        values_.push_back(std::move(value));
+        values_.emplace_back(std::forward<Args>(args)...);
         not_empty_.notify_one();
         return true;
     }

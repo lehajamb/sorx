@@ -90,7 +90,7 @@ struct CallbackState final :
 
     [[nodiscard]] bool try_publish(
         OrderEntrySessionEvent event) override {
-        return try_publish_order_entry(OrderEntryCallback{std::move(event)});
+        return try_publish_order_entry(std::move(event));
     }
 
     [[nodiscard]] bool try_publish(LocalDispatchResult result) override {
@@ -98,8 +98,8 @@ struct CallbackState final :
             return false;
         }
         try {
-            if (dispatch.try_push(
-                    OrderEntryCallback{std::move(result)})) {
+            if (dispatch.try_emplace(
+                    std::in_place_type<LocalDispatchResult>, std::move(result))) {
                 order_entry_callbacks.fetch_add(1U, std::memory_order_relaxed);
                 wake.notify_one();
                 return true;
@@ -114,7 +114,7 @@ struct CallbackState final :
 
     [[nodiscard]] bool try_publish(
         NormalizedExecutionReport report) override {
-        return try_publish_order_entry(OrderEntryCallback{std::move(report)});
+        return try_publish_order_entry(std::move(report));
     }
 
     [[nodiscard]] bool empty() const {
@@ -147,13 +147,15 @@ struct CallbackState final :
     std::condition_variable wake;
 
 private:
-    [[nodiscard]] bool try_publish_order_entry(
-        OrderEntryCallback callback) noexcept {
+    template <typename Event>
+    [[nodiscard]] bool try_publish_order_entry(Event&& event) noexcept {
         if (!accepting.load(std::memory_order_acquire)) {
             return false;
         }
         try {
-            if (order_entry.try_push(std::move(callback))) {
+            if (order_entry.try_emplace(
+                    std::in_place_type<std::remove_cvref_t<Event>>,
+                    std::forward<Event>(event))) {
                 order_entry_callbacks.fetch_add(1U, std::memory_order_relaxed);
                 wake.notify_one();
                 return true;
