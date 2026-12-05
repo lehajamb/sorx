@@ -1,6 +1,8 @@
 # CMake build trees and generated package/test evidence.
 /build/
 /build-*/
+build/
+build-*/
 /out/
 
 # Compiler and IDE by-products that must never enter the source package.
@@ -12,8 +14,13 @@
 *.so
 *.dylib
 *.exe
+*.exp
 *.pdb
+*.idb
+*.ipdb
+*.iobj
 *.ilk
+*.tlog
 *.user
 *.suo
 *.VC.db
