@@ -26,12 +26,6 @@ set(install_command
     "${CMAKE_COMMAND}"
     --install "${SORX_TEST_BUILD_DIR}"
     --prefix "${SORX_TEST_PREFIX}")
-if(DEFINED SORX_TEST_MSVC_DEBUG_FORMAT AND
-   NOT SORX_TEST_MSVC_DEBUG_FORMAT STREQUAL "")
-    list(APPEND configure_command
-        "-DCMAKE_POLICY_DEFAULT_CMP0141=NEW"
-        "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=${SORX_TEST_MSVC_DEBUG_FORMAT}")
-endif()
 if(SORX_TEST_MULTI_CONFIG)
     list(APPEND install_command --config "${SORX_TEST_CONFIG}")
 endif()
@@ -55,38 +49,21 @@ add_executable(sorx_installed_consumer main.cpp)
 target_link_libraries(
     sorx_installed_consumer
     PRIVATE
+        sorx::core
         sorx::runtime
-        sorx::recorder
-        sorx::protocol
-        sorx::appliance
-        sorx::fastpath
-        sorx::risk_fastpath
-        sorx::recovery
-        sorx::telemetry
-        sorx::dataplane
-        sorx::marketdata
-        sorx::risk
-        sorx::adaptive_policy)
-if(TARGET sorx::md_core)
-    target_link_libraries(sorx_installed_consumer PRIVATE sorx::md_core)
-    target_compile_definitions(sorx_installed_consumer PRIVATE SORX_CONSUMER_HAS_MD=1)
-endif()
-if(TARGET sorx::mockx_md_adapter)
-    target_link_libraries(
-        sorx_installed_consumer PRIVATE sorx::mockx_md_adapter)
+        sorx::adapters)
+target_compile_definitions(
+    sorx_installed_consumer
+    PRIVATE
+        SORX_CONSUMER_HAS_MD=1
+        SORX_CONSUMER_HAS_MOCKX_MD=1)
+if(TARGET sorx::quickfix)
+    target_link_libraries(sorx_installed_consumer PRIVATE sorx::quickfix)
     target_compile_definitions(
-        sorx_installed_consumer PRIVATE SORX_CONSUMER_HAS_MOCKX_MD=1)
-endif()
-if(TARGET sorx::quickfix_adapter)
-    target_link_libraries(sorx_installed_consumer PRIVATE sorx::quickfix_adapter)
-    target_compile_definitions(
-        sorx_installed_consumer PRIVATE SORX_CONSUMER_HAS_QUICKFIX=1)
-endif()
-if(TARGET sorx::mockx_venue_runtime)
-    target_link_libraries(
-        sorx_installed_consumer PRIVATE sorx::mockx_venue_runtime)
-    target_compile_definitions(
-        sorx_installed_consumer PRIVATE SORX_CONSUMER_HAS_MOCKX_VENUE=1)
+        sorx_installed_consumer
+        PRIVATE
+            SORX_CONSUMER_HAS_QUICKFIX=1
+            SORX_CONSUMER_HAS_MOCKX_VENUE=1)
 endif()
 add_test(NAME sorx_installed_consumer_runs COMMAND sorx_installed_consumer)
 ]=])
@@ -277,12 +254,6 @@ set(build_command
     "${CMAKE_COMMAND}"
     --build "${SORX_TEST_CONSUMER_BUILD}"
     --parallel)
-if(DEFINED SORX_TEST_MSVC_DEBUG_FORMAT AND
-   NOT SORX_TEST_MSVC_DEBUG_FORMAT STREQUAL "")
-    list(APPEND configure_command
-        "-DCMAKE_POLICY_DEFAULT_CMP0141=NEW"
-        "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=${SORX_TEST_MSVC_DEBUG_FORMAT}")
-endif()
 if(SORX_TEST_MULTI_CONFIG)
     list(APPEND build_command --config "${SORX_TEST_CONFIG}")
 endif()
@@ -301,12 +272,6 @@ set(test_command
     "${SORX_TEST_CTEST_COMMAND}"
     --test-dir "${SORX_TEST_CONSUMER_BUILD}"
     --output-on-failure)
-if(DEFINED SORX_TEST_MSVC_DEBUG_FORMAT AND
-   NOT SORX_TEST_MSVC_DEBUG_FORMAT STREQUAL "")
-    list(APPEND configure_command
-        "-DCMAKE_POLICY_DEFAULT_CMP0141=NEW"
-        "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=${SORX_TEST_MSVC_DEBUG_FORMAT}")
-endif()
 if(SORX_TEST_MULTI_CONFIG)
     list(APPEND test_command -C "${SORX_TEST_CONFIG}")
 endif()

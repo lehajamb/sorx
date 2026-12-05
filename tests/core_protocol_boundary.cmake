@@ -20,16 +20,28 @@ set(SORX_CORE_FILES
     "include/sorx/adapters/order_entry.hpp"
     "include/sorx/order_core.hpp"
     "include/sorx/transcript.hpp"
+    "include/sorx/policy/adaptive_policy.hpp"
+    "include/sorx/risk/risk_kernel.hpp"
+    "include/sorx/marketdata/fixed_l3_book.hpp"
+    "include/sorx/marketdata/feed_arbiter.hpp"
     "src/route_rib.cpp"
     "src/routing_policy.cpp"
     "src/order_core.cpp"
-    "src/transcript.cpp")
+    "src/transcript.cpp"
+    "src/policy/adaptive_policy.cpp"
+    "src/risk/risk_kernel.cpp"
+    "src/marketdata/fixed_l3_book.cpp"
+    "src/marketdata/feed_arbiter.cpp")
 
 set(SORX_CORE_TARGET_SOURCES
     "src/route_rib.cpp"
     "src/routing_policy.cpp"
     "src/order_core.cpp"
-    "src/transcript.cpp")
+    "src/transcript.cpp"
+    "src/policy/adaptive_policy.cpp"
+    "src/risk/risk_kernel.cpp"
+    "src/marketdata/fixed_l3_book.cpp"
+    "src/marketdata/feed_arbiter.cpp")
 
 # Patterns use identifier boundaries so legitimate neutral names such as
 # Stitching and KillSwitch are not mistaken for ITCH or switch/socket APIs.
