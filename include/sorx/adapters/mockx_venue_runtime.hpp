@@ -76,6 +76,7 @@ struct MockXVenueRuntimeConfig final {
     std::size_t worker_drain_batch{256U};
     std::chrono::milliseconds worker_idle_wait{1};
     bool automatically_complete_recovery{true};
+    std::chrono::nanoseconds maximum_quote_age{std::chrono::seconds{30}};
 };
 
 // Offline construction still owns the same concrete QuickFixSessionAdapter,

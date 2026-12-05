@@ -29,13 +29,13 @@ enum class DispatchRecordType : std::uint16_t {
     ExactChildFrames = 0x1205U,
 };
 
-inline constexpr std::uint16_t kDispatchRecordVersion = 1U;
+inline constexpr std::uint16_t kDispatchRecordVersion = 2U;
 inline constexpr std::uint32_t kDispatchSchemaMagic = 0x53524450U;  // SRDP
 
 // Compact synchronous pre-TX intent record constants (<= 128 B for 1-2 child
 // decisions and cancels).
 inline constexpr std::uint32_t kCommitIntentMagic = 0x53524349U;  // SRCI
-inline constexpr std::uint8_t kCommitIntentVersion = 1U;
+inline constexpr std::uint8_t kCommitIntentVersion = 2U;
 inline constexpr std::uint8_t kDispatchCommitIntentKind = 1U;
 inline constexpr std::uint8_t kCancelCommitIntentKind = 2U;
 
@@ -53,10 +53,13 @@ static_assert(
     kTwoChildDispatchIntentBytes <= recorder::kHotPathCommitIntentMaxBytes);
 static_assert(kCancelCommitIntentBytes <= recorder::kHotPathCommitIntentMaxBytes);
 
+[[nodiscard]] std::uint32_t dispatch_child_binding_crc(
+    std::span<const std::byte> frame, std::span<const std::byte> cancel_wire) noexcept;
+
 struct DispatchCommitIntentChild final {
     std::uint32_t venue_id{};
     std::uint64_t quantity_units{};
-    std::uint32_t frame_crc32c{};
+    std::uint32_t binding_crc32c{};
 };
 
 struct DispatchCommitIntent final {
@@ -292,7 +295,6 @@ struct DispatchPipelineResult final {
 class DispatchPipeline final {
 public:
     DispatchPipeline(
-        risk::RiskKernel& account_risk,
         dataplane::RouteKernel& route_kernel,
         recorder::ICommitLog& commit_log,
         const FixedVenueRegistry& venues,
@@ -326,7 +328,6 @@ private:
         Quantity unrouted_remainder,
         RemainderAccountingStatus remainder_status) noexcept;
 
-    risk::RiskKernel* account_risk_{};
     dataplane::RouteKernel* route_kernel_{};
     recorder::ICommitLog* commit_log_{};
     const FixedVenueRegistry* venues_{};

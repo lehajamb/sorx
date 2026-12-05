@@ -1,8 +1,8 @@
 # SORX Wiki
 
-SORX is a deterministic C++20 smart-order-routing codebase. It contains an embedded library for integrating routing into a strategy process and a separate bounded appliance software foundation. This wiki helps users build and exercise the library, developers understand its contracts, and appliance contributors identify the remaining implementation and qualification work.
+The embedded C++20 smart-order router and native appliance libraries share a bounded forwarding owner. This wiki covers the embedding interface, exchange integration, durability and target-hardware qualification.
 
-The build, quickstart and offline CLI instructions apply to the checkout containing those pages. Architecture descriptions and historical CI evidence are pinned to [3234de9, reviewed 1 November 2026](https://github.com/lehajamb/sorx/tree/3234de923d6497b9a119c80485a717ac24d4e6fe).
+Current instructions describe this checkout. The November 2026 source and CI evidence document an earlier revision. [Historical source](https://github.com/lehajamb/sorx/tree/3234de923d6497b9a119c80485a717ac24d4e6fe)
 
 ## Choose a starting point
 
@@ -22,17 +22,17 @@ The build, quickstart and offline CLI instructions apply to the checkout contain
 
 | Tier | What exists | Integration boundary |
 |---|---|---|
-| Embedded reference model | `SorCore`, `SorRuntime`, strict INI configuration, durable journal, neutral feed engine, MockX profiles and optional QuickFIX adapter | A hosting process supplies configuration, profile-owned identities, venue views, adapter events and reconciliation. The checked-in demo runs entirely in process. |
-| Appliance foundation | Bounded route/risk kernels, exact-frame durable authorization, codecs, configuration, recovery, audit, HA and readiness contracts | Five command shells provide offline validation. Network supervisors, qualified persistence/NIC backends, security services and venue certification remain release gates. |
+| Embedded runtime | `SorRuntime`, strict YAML configuration, per-instrument algorithm assignment, journal, feed and venue adapters | A hosting process supplies validated configuration, profile identities, venue events and reconciliation. The exchange fixture starts one or two MockX venues in Docker. |
+| Appliance foundation | Bounded forwarding, risk, recorder, recovery and venue-protocol components | `sorxd` and `sorxctl` provide offline configuration validation. Live daemon activation follows in [#17](https://github.com/lehajamb/sorx/issues/17). |
 
-The appliance foundation does not place `SorRuntime` and its file journal on the proposed appliance hot path. They remain the reference behavioral and recovery model. Portable tests are software evidence; this revision has no measured production latency or destructive power-loss certificate.
+Local exchange runs verify application behavior. Power-interruption tests and latency measurements require the target hardware.
 
 ```mermaid
 flowchart TB
     Strategy["Hosting strategy"] --> API["Typed C++ API"]
-    Config["Validated INI / RouteRib"] --> Views["Immutable candidates and risk"]
+    Config["Validated YAML / RouteRib"] --> Views["Configured candidates and assigned algorithms"]
     Feed["Feed and session owners"] --> Views
-    API --> Runtime["SorRuntime / SorCore"]
+    API --> Runtime["SorRuntime / RouteKernel"]
     Views --> Runtime
     Runtime <--> Journal["Durable embedded journal"]
     Runtime --> Effects["Protocol-neutral effects"]

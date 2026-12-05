@@ -6,6 +6,7 @@
 #include "sorx/runtime_queues.hpp"
 
 #include <future>
+#include <memory>
 #include <string>
 
 int main() {
@@ -51,6 +52,22 @@ int main() {
     }
     assert(egress.normal_has_capacity());
 
+    auto reserved = egress.try_reserve_normal();
+    assert(reserved && egress.commit(std::move(*reserved), "retry"));
+    auto delayed = egress.try_peek();
+    assert(delayed && delayed->value == "retry" && !egress.normal_has_capacity());
+    assert(egress.try_push_cancel("urgent"));
+    auto urgent = egress.try_peek();
+    assert(urgent && urgent->lane == EgressClass::cancel_or_risk_off && urgent->value == "urgent");
+    assert(egress.consume(*urgent) && !egress.consume(*urgent));
+    auto retried = egress.try_peek();
+    assert(retried && retried->generation == delayed->generation && retried->value == delayed->value);
+    assert(egress.consume(*retried) && egress.normal_has_capacity());
+    reserved = egress.try_reserve_normal();
+    assert(reserved && egress.commit(std::move(*reserved), "next"));
+    assert(!egress.consume(*delayed));
+    assert(egress.try_pop()->second == "next");
+
     BoundedQueue<int> bounded(1U);
     assert(bounded.try_push(1));
     assert(!bounded.try_push(2));
@@ -63,6 +80,19 @@ int main() {
     bounded.close();
     assert(!bounded.wait_push(3));
     assert(!bounded.wait_pop().has_value());
+
+    BoundedQueue<std::unique_ptr<int>> wrapped(3U);
+    assert(wrapped.try_push(std::make_unique<int>(0)));
+    assert(wrapped.try_push(std::make_unique<int>(1)));
+    for (int next = 2; next < 32; ++next) {
+        assert(wrapped.try_push(std::make_unique<int>(next)));
+        assert(wrapped.size() == wrapped.capacity());
+        assert(**wrapped.try_pop() == next - 2);
+    }
+    wrapped.close();
+    assert(**wrapped.wait_pop() == 30);
+    assert(**wrapped.wait_pop() == 31);
+    assert(!wrapped.wait_pop());
 
     BoundedPriorityIngressQueue<std::string> ingress(1U, 1U);
     assert(ingress.try_push_normal("normal"));

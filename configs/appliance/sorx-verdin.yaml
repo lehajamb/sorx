@@ -4,6 +4,11 @@ sorx_version: 1
 device_id: SORX-VERDIN-01
 account_id: ACCOUNT-APPLIANCE-PRIMARY
 maximum_aggressive_venues: 2
+maximum_active_parents: 128
+execution_dedup_capacity: 8192
+completed_child_capacity: 8192
+completed_parent_capacity: 4096
+audit_payload_bytes: 65536
 ingress_capacity: 2048
 risk_generation: 1
 
@@ -22,6 +27,7 @@ daemon:
 instruments:
   - id: 1
     symbol: BTC-USD
+    algorithm: price_priority
     allowed: true
     maximum_parent_quantity: 5000
     maximum_child_quantity: 2500

@@ -54,6 +54,7 @@ daemon:
     return R"yaml(instruments:
   - id: 7
     symbol: ALPHA
+    algorithm: price_priority
     allowed: true
     maximum_parent_quantity: 1000
     maximum_child_quantity: 500
@@ -275,6 +276,40 @@ void valid_parse_and_model_tests() {
     assert(parsed);
     assert(parsed.errors.empty());
     const auto& configuration = *parsed.configuration;
+    assert(configuration.core.algorithms.size() == 1U);
+    assert(configuration.core.algorithms[0].instrument == InstrumentId{7U});
+    assert(configuration.core.algorithms[0].algorithm == sorx::RoutingAlgorithm::PricePriority);
+
+    const auto unassigned = ConfigurationLoader::parse_yaml(
+        replace_once(valid_yaml(), "    algorithm: price_priority\n", ""));
+    assert(unassigned && unassigned.configuration->core.algorithms.empty());
+    assert(unassigned.configuration->routes.size() == configuration.routes.size());
+    assert(hash_of(*unassigned.configuration) != hash_of(configuration));
+    const auto adaptive = ConfigurationLoader::parse_yaml(
+        replace_once(valid_yaml(), "algorithm: price_priority", "algorithm: adaptive"));
+    assert(adaptive && adaptive.configuration->core.algorithms[0].algorithm ==
+                           sorx::RoutingAlgorithm::Adaptive);
+    assert(hash_of(*adaptive.configuration) != hash_of(configuration));
+    expect_failure(replace_once(valid_yaml(), "algorithm: price_priority", "algorithm: unknown"),
+                   ConfigurationErrorCode::InvalidValue);
+    const auto capacities = ConfigurationLoader::parse_yaml(replace_once(
+        valid_yaml(), "ingress_capacity: 1024", "ingress_capacity: 1024\nmaximum_active_parents: 2\n"
+        "execution_dedup_capacity: 7\ncompleted_child_capacity: 0\ncompleted_parent_capacity: 3\n"
+        "audit_payload_bytes: 4096"));
+    assert(capacities);
+    assert(capacities.configuration->core.capacities.parents == 2);
+    assert(capacities.configuration->core.capacities.executions == 7);
+    assert(capacities.configuration->core.capacities.archived_children == 0);
+    assert(capacities.configuration->core.capacities.completed_parents == 3);
+    assert(capacities.configuration->core.capacities.audit_payload_bytes == 4096);
+    assert(configuration.core.capacities.audit_payload_bytes == 65'536);
+    expect_failure(replace_once(valid_yaml(), "ingress_capacity: 1024",
+                                "ingress_capacity: 1024\naudit_payload_bytes: 67108865"),
+                   ConfigurationErrorCode::Overflow);
+    assert(hash_of(*capacities.configuration) != hash_of(configuration));
+    expect_failure(replace_once(valid_yaml(), "ingress_capacity: 1024",
+                                "ingress_capacity: 1024\nmaximum_active_parents: 4097"),
+                   ConfigurationErrorCode::Overflow);
     assert(configuration.schema_version == 1U);
     assert(configuration.device_id == "SORX-VERDIN-TEST");
     assert(configuration.account_id == "ACCOUNT-ALPHA");
@@ -338,10 +373,12 @@ void canonical_hash_and_journal_enforcement_tests() {
 
     ValidatedConfiguration empty;
     assert(hash_of(empty) ==
-           "66563055ee10f18c7158419c01f51d35d627fdcac857cf4b11e984d884a94b4e");
+           "76daafb778702b79c0f381379c1f6b84718480d2d6ab88ceb378c9695f0a59ec");
 
     const auto& baseline = *ordered.configuration;
     const auto baseline_hash = hash_of(baseline);
+    assert(baseline_hash ==
+           "53ec4ad64805f385e7d013d57e4e5f89a74b76f1673cdcef7f8bfff66f1aa197");
     auto assert_sensitive = [&baseline_hash](ValidatedConfiguration changed) {
         assert(hash_of(changed) != baseline_hash);
     };

@@ -59,6 +59,9 @@ public:
         const noexcept override;
     [[nodiscard]] WireIdentityResult make(
         const WireIdentityRequest& request) const override;
+    [[nodiscard]] std::size_t write(
+        const WireProfileIdentity&, DispatchAttemptKind, ChildOrderId, ParentOrderId,
+        std::uint64_t revision, std::uint64_t epoch, std::span<char> output) const override;
 
 private:
     struct Impl;

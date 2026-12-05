@@ -1,6 +1,6 @@
 # Routing and Risk
 
-Embedded SORX makes one deterministic decision from an immutable candidate table and per-venue runtime views. It uses exact canonical integer prices and quantities, configured venue eligibility, displayed depth, and explicit risk reservations. The appliance has a separate bounded route/risk kernel and adaptive-policy foundation, described in [Appliance Execution Foundation](https://github.com/lehajamb/sorx/wiki/Appliance-Execution-Foundation).
+`SorRuntime` uses `RouteKernel` for allocation and risk reservations. It plans with exact integer prices and quantities, immutable candidates and per-venue views. Each configured instrument selects `price_priority` or `adaptive`. An unassigned order receives `AlgorithmUnassigned` and creates zero children. [Appliance execution foundation](https://github.com/lehajamb/sorx/wiki/Appliance-Execution-Foundation)
 
 ## Inputs and eligibility
 
@@ -65,7 +65,7 @@ After forming a proposal, it checks child quantity/notional, open-child count, i
 
 Accepted child allocations create reservations in the same logical transition as `ChildPrepared`. In this embedded implementation, the original child allocation remains reserved through partial fills; the reservation is released when the child reaches a definite terminal state. An ambiguous child retains its reservation. The coordinator therefore continues accounting conservatively for orders whose venue outcome cannot be proved.
 
-The embedded kill switch blocks new and replacement command validation. Setting it does not automatically cancel every active child; cancellation remains an explicit parent operation. Feed withdrawal and venue administration also do not erase existing ownership. See [Order Lifecycle](https://github.com/lehajamb/sorx/wiki/Order-Lifecycle).
+The kill switch blocks new and replacement commands. Cancellation remains an explicit parent operation. Feed withdrawal removes a venue from eligibility while preserving its configured FIB entry and the ownership of its existing orders. [Order lifecycle](https://github.com/lehajamb/sorx/wiki/Order-Lifecycle)
 
 ## Diagnose a decision
 
@@ -76,6 +76,6 @@ For interactive examples, open the [route decision lab](https://lehajamb.github.
 ## Source references
 
 - [Policy inputs, decisions, and reason enums](https://github.com/lehajamb/sorx/blob/3234de923d6497b9a119c80485a717ac24d4e6fe/include/sorx/routing_policy.hpp)
-- [Sweep, exact trimming, and passive selection implementation](https://github.com/lehajamb/sorx/blob/3234de923d6497b9a119c80485a717ac24d4e6fe/src/routing_policy.cpp)
-- [Hard limits, proposal checks, reservations, and trace](https://github.com/lehajamb/sorx/blob/3234de923d6497b9a119c80485a717ac24d4e6fe/src/order_core.cpp)
+- [Routing, exact conversions and risk reservations](https://github.com/lehajamb/sorx/blob/main/src/dataplane/route_kernel.cpp)
+- [Frozen routing decisions checked by the single-kernel corpus](https://github.com/lehajamb/sorx/blob/main/tests/data/route_decisions.txt)
 - [Routing scenarios](https://github.com/lehajamb/sorx/blob/3234de923d6497b9a119c80485a717ac24d4e6fe/tests/routing_tests.cpp) and [risk conservation tests](https://github.com/lehajamb/sorx/blob/3234de923d6497b9a119c80485a717ac24d4e6fe/tests/risk_conservation_tests.cpp)

@@ -3,7 +3,8 @@
 #endif
 
 #include "sorx/dataplane/route_kernel.hpp"
-#include "sorx/routing_policy.hpp"
+#include <fstream>
+#include <sstream>
 
 #include <algorithm>
 #include <array>
@@ -31,7 +32,7 @@ constexpr std::size_t kVenueCount = 6U;
 [[noreturn]] void fail_setup(const char* const detail) {
     std::fprintf(
         stderr,
-        "dataplane equivalence failure seed=0x%llx detail=%s\n",
+        "route corpus failure seed=0x%llx detail=%s\n",
         static_cast<unsigned long long>(kCorpusSeed),
         detail);
     std::abort();
@@ -145,6 +146,7 @@ struct Fixture final {
     instrument.maximum_open_parents = 2'000U;
     instrument.maximum_open_children = 10'000U;
     instrument.maximum_gross_outstanding = Quantity{1'000'000U};
+    configuration.algorithms.push_back({instrument.instrument, RoutingAlgorithm::PricePriority});
     configuration.risk.instruments.push_back(instrument);
     for (std::size_t index = 0U; index < kVenueCount; ++index) {
         configuration.risk.venues.push_back(VenueRiskLimit{
@@ -161,7 +163,6 @@ struct Fixture final {
     result.kernel = std::make_unique<RouteKernel>(
         result.configuration,
         *result.candidates,
-        AdaptivePolicyMode::Optional,
         WireIdentityMode::ReferenceGeneric);
     return result;
 }
@@ -179,11 +180,6 @@ enum class ViewMode : std::uint8_t {
     RiskProhibited,
     NoDepth,
     SourceUnhealthy,
-};
-
-struct ViewPair final {
-    BookSlotView fast;
-    CandidateRuntimeView reference;
 };
 
 [[nodiscard]] BookSlotView make_view(
@@ -300,39 +296,17 @@ struct ViewPair final {
     return output;
 }
 
-[[nodiscard]] CandidateRuntimeView reference_view(
-    const BookSlotView& input,
-    const std::uint64_t now) {
-    CandidateRuntimeView output;
-    output.venue = input.venue;
-    output.adjacency_generation = input.adjacency_generation;
-    if (input.has_book) {
-        output.book = input.book;
-    }
-    output.market_data_state = input.market_data_state;
-    output.order_entry_state = input.order_entry_state;
-    output.egress_state = input.egress_state;
-    output.instrument_state = input.instrument_state;
-    output.feed_sufficiently_fresh = input.fresh_at(now);
-    output.conversion_compatible = input.conversion_compatible;
-    output.risk_allowed = input.risk_allowed;
-    return output;
-}
-
-struct GeneratedViews final {
-    std::vector<BookSlotView> fast;
-    std::vector<CandidateRuntimeView> reference;
-};
+using GeneratedViews = std::vector<BookSlotView>;
 
 [[nodiscard]] GeneratedViews generate_views(
     const Fixture& fixture,
     FixedPrng& random,
     const std::uint64_t case_number,
     const std::uint64_t now) {
-    std::vector<ViewPair> pairs;
+    GeneratedViews slots;
     const CandidateSet* const set = fixture.candidates->find(kInstrument);
     require(set != nullptr, "fixture candidate set absent");
-    pairs.reserve(set->candidates.size());
+    slots.reserve(set->candidates.size());
     for (const CandidateHandle& candidate : set->candidates) {
         const std::uint64_t roll = random.bounded(100U);
         ViewMode mode = ViewMode::Live;
@@ -347,190 +321,71 @@ struct GeneratedViews final {
             candidate.venue.value() * 3U);
         const std::int64_t best_bid =
             980 + static_cast<std::int64_t>(random.bounded(70U)) + venue_offset;
-        const BookSlotView fast = make_view(
+        // Preserve the MSVC baseline's PRNG draw order on every compiler.
+        const bool truncated = random.bounded(23U) == 0U;
+        const auto second_depth = 4U + random.bounded(60U);
+        const auto first_depth = 4U + random.bounded(60U);
+        const BookSlotView slot = make_view(
             candidate.venue,
             case_number,
             now,
             best_bid,
-            4U + random.bounded(60U),
-            4U + random.bounded(60U),
-            mode,
-            random.bounded(23U) == 0U);
-        pairs.push_back(ViewPair{fast, reference_view(fast, now)});
+            first_depth, second_depth, mode, truncated);
+        slots.push_back(slot);
     }
 
-    for (std::size_t index = pairs.size(); index > 1U; --index) {
+    for (std::size_t index = slots.size(); index > 1U; --index) {
         const std::size_t selected = static_cast<std::size_t>(
             random.bounded(static_cast<std::uint64_t>(index)));
-        std::swap(pairs[index - 1U], pairs[selected]);
+        std::swap(slots[index - 1U], slots[selected]);
     }
 
-    GeneratedViews result;
-    result.fast.reserve(pairs.size());
-    result.reference.reserve(pairs.size());
-    for (ViewPair& pair : pairs) {
-        result.fast.push_back(std::move(pair.fast));
-        result.reference.push_back(std::move(pair.reference));
-    }
-    return result;
+    return slots;
 }
 
-[[nodiscard]] RouteDecision reference_decision(
-    const ParentOrder& parent,
-    const Fixture& fixture,
-    const std::span<const CandidateRuntimeView> views) {
-    return parent.intent == RoutingIntent::AggressiveIOC
-        ? RoutingPolicy::aggressive_ioc(
-              parent,
-              *fixture.candidates,
-              views,
-              fixture.configuration.maximum_aggressive_venues)
-        : RoutingPolicy::passive_gtc(parent, *fixture.candidates, views);
+// route_decisions.txt was captured after the reference and kernel agreed on
+// every case at 83ab38b. Each line records parent ID, plan status, error,
+// rejection, allocated/remainder lots, remainder reason, truncation and FIB
+// generation, then ordered allocations (A), exclusions (E) and market pins (P).
+void book_version(std::ostream& out, const md::BookVersion& b) {
+    out << b.venue.value() << ',' << b.instrument.value() << ',' << b.feed_session_epoch
+        << ',' << b.recovery_generation << ',' << b.view_generation
+        << ',' << b.last_applied_sequence << ',' << b.next_sequence;
 }
 
-void print_reference(const RouteDecision& decision) {
-    std::fprintf(
-        stderr,
-        "reference reject=%u allocated=%llu remainder=%llu remainder_reason=%u "
-        "allocations=%zu exclusions=%zu truncated=%u\n",
-        static_cast<unsigned>(decision.reject_reason),
-        static_cast<unsigned long long>(decision.allocated.units),
-        static_cast<unsigned long long>(decision.remainder.units),
-        static_cast<unsigned>(decision.remainder_reason),
-        decision.allocations.size(),
-        decision.exclusions.size(),
-        decision.observed_truncated_depth ? 1U : 0U);
-    for (const ChildAllocation& allocation : decision.allocations) {
-        std::fprintf(
-            stderr,
-            "  ref allocation venue=%u qty=%llu price=%lld venue_qty=%llu "
-            "venue_price=%lld order=%u\n",
-            allocation.venue.value(),
-            static_cast<unsigned long long>(allocation.quantity.units),
-            static_cast<long long>(allocation.limit_price.units),
-            static_cast<unsigned long long>(allocation.venue_quantity.units),
-            static_cast<long long>(allocation.venue_limit_price.units),
-            allocation.allocation_order);
+std::string corpus_result(const PlanResult& r) {
+    const RoutePlan& p = r.plan;
+    std::ostringstream out;
+    out << p.parent.id.value() << ' ' << static_cast<unsigned>(r.status) << ' '
+        << static_cast<unsigned>(r.hard_error) << ' ' << static_cast<unsigned>(p.reject_reason)
+        << ' ' << p.allocated.units << ' ' << p.remainder.units << ' '
+        << static_cast<unsigned>(p.remainder_reason) << ' ' << p.observed_truncated_depth
+        << ' ' << p.candidate_table_generation;
+    for (const auto& a : p.child_allocations()) {
+        out << " A:" << a.venue.value() << ',' << a.quantity.units << ',' << a.limit_price.units
+            << ',' << a.venue_quantity.units << ',' << a.venue_limit_price.units << ','
+            << a.allocation_order << ',' << a.adjacency_generation << ',';
+        book_version(out, a.book_version);
     }
-    for (const CandidateExclusion& exclusion : decision.exclusions) {
-        std::fprintf(
-            stderr,
-            "  ref exclusion venue=%u reason=%u\n",
-            exclusion.venue.value(),
-            static_cast<unsigned>(exclusion.reason));
-    }
-}
-
-void print_fast(const PlanResult& result) {
-    std::fprintf(
-        stderr,
-        "fast status=%u hard=%u reject=%u allocated=%llu remainder=%llu "
-        "remainder_reason=%u allocations=%u exclusions=%u truncated=%u\n",
-        static_cast<unsigned>(result.status),
-        static_cast<unsigned>(result.hard_error),
-        static_cast<unsigned>(result.plan.reject_reason),
-        static_cast<unsigned long long>(result.plan.allocated.units),
-        static_cast<unsigned long long>(result.plan.remainder.units),
-        static_cast<unsigned>(result.plan.remainder_reason),
-        static_cast<unsigned>(result.plan.allocation_count),
-        static_cast<unsigned>(result.plan.exclusion_count),
-        result.plan.observed_truncated_depth ? 1U : 0U);
-    for (const ChildAllocation& allocation : result.plan.child_allocations()) {
-        std::fprintf(
-            stderr,
-            "  fast allocation venue=%u qty=%llu price=%lld venue_qty=%llu "
-            "venue_price=%lld order=%u\n",
-            allocation.venue.value(),
-            static_cast<unsigned long long>(allocation.quantity.units),
-            static_cast<long long>(allocation.limit_price.units),
-            static_cast<unsigned long long>(allocation.venue_quantity.units),
-            static_cast<long long>(allocation.venue_limit_price.units),
-            allocation.allocation_order);
-    }
-    for (const CandidateExclusion& exclusion :
-         result.plan.candidate_exclusions()) {
-        std::fprintf(
-            stderr,
-            "  fast exclusion venue=%u reason=%u\n",
-            exclusion.venue.value(),
-            static_cast<unsigned>(exclusion.reason));
-    }
-}
-
-[[noreturn]] void fail_equivalence(
-    const std::size_t fixture_variant,
-    const std::uint64_t case_number,
-    const ParentOrder& parent,
-    const char* const detail,
-    const RouteDecision& reference,
-    const PlanResult& fast) {
-    std::fprintf(
-        stderr,
-        "dataplane equivalence mismatch seed=0x%llx fixture=%zu case=%llu "
-        "detail=%s parent={id=%llu instrument=%u side=%u qty=%llu price=%lld "
-        "intent=%u}\n",
-        static_cast<unsigned long long>(kCorpusSeed),
-        fixture_variant,
-        static_cast<unsigned long long>(case_number),
-        detail,
-        static_cast<unsigned long long>(parent.id.value()),
-        parent.instrument.value(),
-        static_cast<unsigned>(parent.side),
-        static_cast<unsigned long long>(parent.quantity.units),
-        static_cast<long long>(parent.limit_price.units),
-        static_cast<unsigned>(parent.intent));
-    print_reference(reference);
-    print_fast(fast);
-    std::abort();
-}
-
-void compare_shared_semantics(
-    const Fixture& fixture,
-    const std::uint64_t case_number,
-    const ParentOrder& parent,
-    const RouteDecision& reference,
-    const PlanResult& fast) {
-    const auto mismatch = [&](const char* const detail) {
-        fail_equivalence(
-            fixture.variant, case_number, parent, detail, reference, fast);
-    };
-    const PlanStatus expected_status = reference.reject_reason == RouteRejectReason::None
-        ? PlanStatus::Planned
-        : PlanStatus::RouteRejected;
-    if (fast.status != expected_status || fast.hard_error != CommandError::None) {
-        mismatch("plan disposition");
-    }
-    if (reference.accepted() != fast.accepted() ||
-        reference.reject_reason != fast.plan.reject_reason ||
-        reference.allocated != fast.plan.allocated ||
-        reference.remainder != fast.plan.remainder ||
-        reference.remainder_reason != fast.plan.remainder_reason ||
-        reference.observed_truncated_depth !=
-            fast.plan.observed_truncated_depth) {
-        mismatch("decision summary");
-    }
-    if (reference.candidate_table_generation !=
-            fast.plan.candidate_table_generation ||
-        reference.allocations.size() != fast.plan.allocation_count ||
-        reference.exclusions.size() != fast.plan.exclusion_count ||
-        reference.candidate_pins.size() != fast.plan.candidate_pin_count) {
-        mismatch("decision cardinality or generation");
-    }
-    for (std::size_t index = 0U; index < reference.allocations.size(); ++index) {
-        if (reference.allocations[index] != fast.plan.allocations[index]) {
-            mismatch("allocation ordering or values");
+    for (const auto& e : p.candidate_exclusions())
+        out << " E:" << e.venue.value() << ',' << static_cast<unsigned>(e.reason);
+    for (const auto& pin : p.pins()) {
+        out << " P:" << pin.market.venue.value() << ',' << pin.market.adjacency_generation;
+        if (pin.market.book_version) {
+            out << ',';
+            book_version(out, *pin.market.book_version);
         }
     }
-    for (std::size_t index = 0U; index < reference.exclusions.size(); ++index) {
-        if (reference.exclusions[index] != fast.plan.exclusions[index]) {
-            mismatch("exclusion ordering or reason");
-        }
-    }
-    for (std::size_t index = 0U; index < reference.candidate_pins.size(); ++index) {
-        if (reference.candidate_pins[index] !=
-            fast.plan.candidate_pins[index].market) {
-            mismatch("market generation pin");
-        }
+    return out.str();
+}
+
+
+void check_golden(std::istream& expected, const PlanResult& result) {
+    std::string line;
+    const auto actual = corpus_result(result);
+    if (!std::getline(expected, line) || actual != line) {
+        std::fprintf(stderr, "golden decision mismatch\nexpected: %s\nobserved: %s\n", line.c_str(), actual.c_str());
+        std::abort();
     }
 }
 
@@ -584,7 +439,7 @@ struct Coverage final {
     std::array<bool, 16U> remainder_reasons{};
 };
 
-void observe(Coverage& coverage, const RouteDecision& decision) {
+void observe(Coverage& coverage, const RoutePlan& decision) {
     ++coverage.cases;
     if (decision.accepted()) {
         ++coverage.accepted;
@@ -599,13 +454,13 @@ void observe(Coverage& coverage, const RouteDecision& decision) {
     if (remainder_index < coverage.remainder_reasons.size()) {
         coverage.remainder_reasons[remainder_index] = true;
     }
-    for (const CandidateExclusion& exclusion : decision.exclusions) {
+    for (const CandidateExclusion& exclusion : decision.candidate_exclusions()) {
         const auto index = static_cast<std::size_t>(exclusion.reason);
         if (index < coverage.exclusion_reasons.size()) {
             coverage.exclusion_reasons[index] = true;
         }
     }
-    for (const ChildAllocation& allocation : decision.allocations) {
+    for (const ChildAllocation& allocation : decision.child_allocations()) {
         if (allocation.quantity != allocation.venue_quantity ||
             allocation.limit_price != allocation.venue_limit_price) {
             ++coverage.converted_allocations;
@@ -613,7 +468,7 @@ void observe(Coverage& coverage, const RouteDecision& decision) {
     }
 }
 
-void deterministic_corpus_tests(std::vector<Fixture>& fixtures) {
+void deterministic_corpus_tests(std::vector<Fixture>& fixtures, std::istream& golden) {
     FixedPrng random{kCorpusSeed};
     Coverage coverage;
     constexpr std::size_t kCasesPerFixture = 160U;
@@ -643,24 +498,15 @@ void deterministic_corpus_tests(std::vector<Fixture>& fixtures) {
                 ++coverage.passive;
             }
 
-            const RouteDecision reference = reference_decision(
-                parent, fixture, views.reference);
-            const PlanResult first = fixture.kernel->plan(parent, views.fast, now);
-            compare_shared_semantics(
-                fixture, case_number, parent, reference, first);
-            const PlanResult replay = fixture.kernel->plan(parent, views.fast, now);
+            const PlanResult first = fixture.kernel->plan(parent, views, now);
+            check_golden(golden, first);
+            const PlanResult replay = fixture.kernel->plan(parent, views, now);
             if (first.status != replay.status ||
                 first.hard_error != replay.hard_error ||
                 !equivalent_fast_plans(first.plan, replay.plan)) {
-                fail_equivalence(
-                    fixture.variant,
-                    case_number,
-                    parent,
-                    "deterministic plan replay",
-                    reference,
-                    replay);
+                fail_setup("deterministic plan replay");
             }
-            observe(coverage, reference);
+            observe(coverage, first.plan);
         }
     }
 
@@ -711,20 +557,9 @@ void deterministic_corpus_tests(std::vector<Fixture>& fixtures) {
         slot.normal_tx_credits = normal_credits;
         slot.throttle_credits = normal_credits;
         require(slot.valid(), "all-live slot invalid");
-        result.reference.push_back(reference_view(slot, now));
-        result.fast.push_back(slot);
+        result.push_back(slot);
     }
     return result;
-}
-
-[[nodiscard]] bool has_exclusion(
-    const RouteDecision& decision,
-    const VenueId venue,
-    const CandidateExclusionReason reason) noexcept {
-    return std::find(
-               decision.exclusions.begin(),
-               decision.exclusions.end(),
-               CandidateExclusion{venue, reason}) != decision.exclusions.end();
 }
 
 [[nodiscard]] bool has_exclusion(
@@ -739,7 +574,7 @@ void deterministic_corpus_tests(std::vector<Fixture>& fixtures) {
     return false;
 }
 
-void explicit_contract_difference_tests(const Fixture& fixture) {
+void readiness_contract_tests(const Fixture& fixture) {
     constexpr std::uint64_t now = 9'000'000U;
     const ParentOrder parent{
         ParentOrderId{90'001U},
@@ -751,11 +586,8 @@ void explicit_contract_difference_tests(const Fixture& fixture) {
     };
 
     GeneratedViews no_credits = all_live_views(fixture, 90'001U, now, 0U);
-    const RouteDecision credit_reference =
-        reference_decision(parent, fixture, no_credits.reference);
     const PlanResult credit_fast =
-        fixture.kernel->plan(parent, no_credits.fast, now);
-    require(credit_reference.accepted(), "reference credit scenario not accepted");
+        fixture.kernel->plan(parent, no_credits, now);
     require(credit_fast.status == PlanStatus::RouteRejected,
             "fast kernel did not fail closed on zero credits");
     require(has_exclusion(
@@ -765,27 +597,20 @@ void explicit_contract_difference_tests(const Fixture& fixture) {
             "zero credit was not an explicit egress exclusion");
 
     GeneratedViews stale = all_live_views(fixture, 90'002U, now);
-    for (std::size_t index = 0U; index < stale.fast.size(); ++index) {
-        stale.fast[index].monotonic_receive_time_ns = now - 1'000U;
-        stale.fast[index].monotonic_publication_time_ns = now - 990U;
-        stale.fast[index].maximum_quote_age_ns = 10U;
-        stale.fast[index].book.local_receive_time_ns =
-            stale.fast[index].monotonic_receive_time_ns;
-        stale.fast[index].book.local_publication_time_ns =
-            stale.fast[index].monotonic_publication_time_ns;
-        require(stale.fast[index].valid(), "stale slot invalid");
-        stale.reference[index] = reference_view(stale.fast[index], now);
-        // This deliberately models the old caller claiming freshness despite
-        // objective monotonic evidence to the contrary.
-        stale.reference[index].feed_sufficiently_fresh = true;
+    for (std::size_t index = 0U; index < stale.size(); ++index) {
+        stale[index].monotonic_receive_time_ns = now - 1'000U;
+        stale[index].monotonic_publication_time_ns = now - 990U;
+        stale[index].maximum_quote_age_ns = 10U;
+        stale[index].book.local_receive_time_ns =
+            stale[index].monotonic_receive_time_ns;
+        stale[index].book.local_publication_time_ns =
+            stale[index].monotonic_publication_time_ns;
+        require(stale[index].valid(), "stale slot invalid");
     }
     ParentOrder stale_parent = parent;
     stale_parent.id = ParentOrderId{90'002U};
-    const RouteDecision stale_reference =
-        reference_decision(stale_parent, fixture, stale.reference);
     const PlanResult stale_fast =
-        fixture.kernel->plan(stale_parent, stale.fast, now);
-    require(stale_reference.accepted(), "reference age scenario not accepted");
+        fixture.kernel->plan(stale_parent, stale, now);
     require(stale_fast.status == PlanStatus::RouteRejected,
             "fast kernel trusted stale caller health");
     require(has_exclusion(
@@ -795,21 +620,12 @@ void explicit_contract_difference_tests(const Fixture& fixture) {
             "objective age was not an explicit stale exclusion");
 
     GeneratedViews invalid_book = all_live_views(fixture, 90'003U, now);
-    invalid_book.fast.resize(1U);
-    invalid_book.reference.resize(1U);
-    invalid_book.fast[0U].book.asks[0U].quantity = Quantity{};
-    invalid_book.reference[0U].book = invalid_book.fast[0U].book;
+    invalid_book.resize(1U);
+    invalid_book[0U].book.asks[0U].quantity = Quantity{};
     ParentOrder invalid_book_parent = parent;
     invalid_book_parent.id = ParentOrderId{90'003U};
-    const RouteDecision invalid_reference = reference_decision(
-        invalid_book_parent, fixture, invalid_book.reference);
     const PlanResult invalid_fast = fixture.kernel->plan(
-        invalid_book_parent, invalid_book.fast, now);
-    require(has_exclusion(
-                invalid_reference,
-                VenueId{1U},
-                CandidateExclusionReason::InvalidBook),
-            "reference did not classify invalid book");
+        invalid_book_parent, invalid_book, now);
     require(invalid_fast.status == PlanStatus::InvalidInput,
             "fast publication boundary accepted invalid book");
 }
@@ -826,57 +642,49 @@ void invalid_parent_tests(const Fixture& fixture) {
         RoutingIntent::AggressiveIOC,
     };
     const auto check = [&](const ParentOrder& parent,
-                           const CommandError expected_error,
-                           const std::optional<RouteRejectReason> reference_reject) {
-        const PlanResult fast = fixture.kernel->plan(parent, views.fast, now);
+                           const CommandError expected_error) {
+        const PlanResult fast = fixture.kernel->plan(parent, views, now);
         require(fast.status == PlanStatus::HardRejected,
                 "invalid parent was not hard rejected");
         require(fast.hard_error == expected_error,
                 "invalid parent hard error mismatch");
-        if (reference_reject.has_value()) {
-            const RouteDecision reference =
-                reference_decision(parent, fixture, views.reference);
-            require(reference.reject_reason == *reference_reject,
-                    "reference invalid-parent classification mismatch");
-        }
     };
 
     ParentOrder changed = valid;
     changed.id = ParentOrderId{};
-    check(changed, CommandError::InvalidCommand, RouteRejectReason::InvalidParent);
+    check(changed, CommandError::InvalidCommand);
     changed = valid;
     changed.instrument = InstrumentId{};
-    check(changed, CommandError::InvalidCommand, RouteRejectReason::InvalidParent);
+    check(changed, CommandError::InvalidCommand);
     changed = valid;
     changed.quantity = Quantity{};
-    check(changed, CommandError::InvalidCommand, RouteRejectReason::InvalidParent);
+    check(changed, CommandError::InvalidCommand);
     changed = valid;
     changed.side = static_cast<Side>(99U);
-    check(changed, CommandError::InvalidCommand, RouteRejectReason::InvalidParent);
+    check(changed, CommandError::InvalidCommand);
 
     changed = valid;
     changed.id = ParentOrderId{100'002U};
     changed.limit_price = Price{};
-    check(changed, CommandError::InvalidCommand, std::nullopt);
+    check(changed, CommandError::InvalidCommand);
     changed = valid;
     changed.id = ParentOrderId{100'003U};
     changed.instrument = InstrumentId{999U};
     check(
         changed,
-        CommandError::InstrumentProhibited,
-        RouteRejectReason::InstrumentNotConfigured);
+        CommandError::InstrumentProhibited);
     changed = valid;
     changed.id = ParentOrderId{100'004U};
     changed.quantity = Quantity{1'001U};
-    check(changed, CommandError::ParentQuantityLimit, std::nullopt);
+    check(changed, CommandError::ParentQuantityLimit);
     changed = valid;
     changed.id = ParentOrderId{100'005U};
     changed.limit_price = Price{5'001};
-    check(changed, CommandError::PriceCollar, std::nullopt);
+    check(changed, CommandError::PriceCollar);
     changed = valid;
     changed.id = ParentOrderId{100'006U};
     changed.intent = static_cast<RoutingIntent>(99U);
-    check(changed, CommandError::InvalidCommand, std::nullopt);
+    check(changed, CommandError::InvalidCommand);
 }
 
 struct CommittedParent final {
@@ -921,11 +729,10 @@ void verify_counters(
     }
 }
 
-void commit_conservation_and_replay_tests(const Fixture& source_fixture) {
+void commit_conservation_and_replay_tests(const Fixture& source_fixture, std::istream& golden) {
     RouteKernel kernel{
         source_fixture.configuration,
         *source_fixture.candidates,
-        AdaptivePolicyMode::Optional,
         WireIdentityMode::ReferenceGeneric};
     constexpr std::uint64_t base_now = 20'000'000U;
     GeneratedViews views =
@@ -960,27 +767,20 @@ void commit_conservation_and_replay_tests(const Fixture& source_fixture) {
             index % 2U == 0U ? Price{2'000} : Price{1},
             RoutingIntent::AggressiveIOC,
         };
-        const RouteDecision reference =
-            reference_decision(parent, source_fixture, views.reference);
-        const PlanResult first = kernel.plan(parent, views.fast, now);
-        compare_shared_semantics(
-            source_fixture,
-            200'001U + static_cast<std::uint64_t>(index),
-            parent,
-            reference,
-            first);
+        const PlanResult first = kernel.plan(parent, views, now);
+        check_golden(golden, first);
         require(first.accepted(), "commit corpus unexpectedly rejected");
-        const PlanResult identical = kernel.plan(parent, views.fast, now);
+        const PlanResult identical = kernel.plan(parent, views, now);
         require(identical.accepted() &&
                     equivalent_fast_plans(first.plan, identical.plan),
                 "pre-commit deterministic replay diverged");
 
-        const CommitResult commit = kernel.commit(first.plan, views.fast, now + 1U);
+        const CommitResult commit = kernel.commit(first.plan, views, now + 1U);
         require(commit.committed(), "valid equivalent plan did not commit");
         const InstrumentRiskCounters after_first_commit =
             kernel.instrument_counters(kInstrument);
         const CommitResult replay_commit =
-            kernel.commit(first.plan, views.fast, now + 1U);
+            kernel.commit(first.plan, views, now + 1U);
         require(replay_commit.status == CommitStatus::StalePlan,
                 "duplicate commit replay was not rejected");
         require(kernel.instrument_counters(kInstrument).gross_outstanding ==
@@ -1071,15 +871,13 @@ void commit_conservation_and_replay_tests(const Fixture& source_fixture) {
         }
         const std::uint64_t now =
             base_now + 10'000U + static_cast<std::uint64_t>(index);
-        BookSlotView refreshed = views.fast[index];
+        BookSlotView refreshed = views[index];
         refreshed.tx_credit_generation += 100U;
         refreshed.throttle_generation += 100U;
         refreshed.normal_tx_credits = 32U;
         refreshed.throttle_credits = 32U;
         require(refreshed.valid(), "refreshed generation slot invalid");
         std::array<BookSlotView, 1U> fast_view{refreshed};
-        std::array<CandidateRuntimeView, 1U> golden_view{
-            reference_view(refreshed, now)};
         ParentOrder parent{
             ParentOrderId{300'001U + static_cast<std::uint64_t>(index)},
             kInstrument,
@@ -1088,15 +886,8 @@ void commit_conservation_and_replay_tests(const Fixture& source_fixture) {
             Price{2'000},
             RoutingIntent::AggressiveIOC,
         };
-        const RouteDecision reference = reference_decision(
-            parent, source_fixture, golden_view);
         const PlanResult plan = kernel.plan(parent, fast_view, now);
-        compare_shared_semantics(
-            source_fixture,
-            parent.id.value(),
-            parent,
-            reference,
-            plan);
+        check_golden(golden, plan);
         require(plan.accepted() && plan.plan.allocation_count == 1U &&
                     plan.plan.allocations[0U].venue ==
                         VenueId{static_cast<std::uint32_t>(index + 1U)},
@@ -1160,9 +951,12 @@ int main() {
     for (std::size_t variant = 0U; variant < 4U; ++variant) {
         fixtures.push_back(make_fixture(variant));
     }
-    deterministic_corpus_tests(fixtures);
-    explicit_contract_difference_tests(fixtures[0U]);
+    std::ifstream golden{SORX_ROUTE_CORPUS};
+    require(golden.good(), "could not open verified route corpus");
+    deterministic_corpus_tests(fixtures, golden);
+    readiness_contract_tests(fixtures[0U]);
     invalid_parent_tests(fixtures[0U]);
-    commit_conservation_and_replay_tests(fixtures[0U]);
+    commit_conservation_and_replay_tests(fixtures[0U], golden);
+    require(golden.peek() == std::char_traits<char>::eof(), "unconsumed golden decisions");
     return 0;
 }

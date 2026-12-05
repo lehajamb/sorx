@@ -5,11 +5,14 @@
 #endif
 
 #include "sorx/runtime.hpp"
+#include "sorx/recorder/flight_recorder.hpp"
+#include "sorx/transcript.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <cstdio>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -143,6 +146,7 @@ private:
     };
     const VenueRiskLimit venue_limit{
         venue, true, Quantity{10'000U}};
+    validated.core.algorithms.push_back({instrument_limit.instrument, RoutingAlgorithm::PricePriority});
     validated.core.risk.instruments.push_back(instrument_limit);
     validated.core.risk.venues.push_back(venue_limit);
     validated.instruments.push_back(config::InstrumentConfiguration{
@@ -472,10 +476,17 @@ void crash_post_commit_pre_fix(const std::filesystem::path& path) {
 
 void crash_post_fix_pre_ack(const std::filesystem::path& path) {
     ChildSnapshot dispatched;
+    auto cfg = configuration(path);
+    cfg.checkpoint_path = path.string() + ".checkpoint";
+    cfg.checkpoint_interval_batches = 1U;
+    const auto header = journal_header(cfg);
+    std::optional<persistence::Checkpoint> prepared_checkpoint;
     {
-        SorRuntime seeded{configuration(path), runtime_test_wire_factory()};
+        SorRuntime seeded{cfg, runtime_test_wire_factory()};
         enable_empty_runtime(seeded);
         assert(seeded.submit(order(20U)).accepted());
+        prepared_checkpoint = persistence::CheckpointStore::read(cfg.checkpoint_path, header);
+        assert(prepared_checkpoint && !prepared_checkpoint->payload.empty());
         const NewOrderIntent wire = poll_new(seeded);
         dispatched = child_for(seeded.inspect(), ParentOrderId{20U});
         assert(dispatched.state == ChildState::DispatchStarted);
@@ -484,12 +495,22 @@ void crash_post_fix_pre_ack(const std::filesystem::path& path) {
                wire.dispatch_attempt_id);
     }
 
+    // Both images came from the live commit path. Restore the earlier durable
+    // checkpoint so restart has to learn the ambiguous attempt from the tail.
+    const auto started_checkpoint = persistence::CheckpointStore::read(cfg.checkpoint_path, header);
+    assert(started_checkpoint && started_checkpoint->last_batch_id > prepared_checkpoint->last_batch_id);
+    assert(started_checkpoint->payload != prepared_checkpoint->payload);
+    persistence::CheckpointStore::write_atomic(cfg.checkpoint_path, header, *prepared_checkpoint);
     {
-        SorRuntime recovered{configuration(path), runtime_test_wire_factory()};
+        SorRuntime recovered{cfg, runtime_test_wire_factory()};
         SorSnapshot state = recovered.inspect();
         const ChildSnapshot& ambiguous =
             child_for(state, ParentOrderId{20U});
         assert(ambiguous.state == ChildState::Ambiguous);
+        assert(ambiguous.id == dispatched.id && ambiguous.parent == dispatched.parent);
+        assert(ambiguous.venue == dispatched.venue && ambiguous.session_epoch == dispatched.session_epoch);
+        assert(ambiguous.wire_order_id == dispatched.wire_order_id);
+        assert(ambiguous.ordered == dispatched.ordered && ambiguous.filled == dispatched.filled);
         assert(ambiguous.risk_reservation == ambiguous.ordered);
         assert(parent_for(state, ParentOrderId{20U}).state ==
                ParentState::Suspended);
@@ -505,7 +526,7 @@ void crash_post_fix_pre_ack(const std::filesystem::path& path) {
 
     // A second replay must retain ownership and must not create another child.
     {
-        SorRuntime replayed{configuration(path), runtime_test_wire_factory()};
+        SorRuntime replayed{cfg, runtime_test_wire_factory()};
         const SorSnapshot state = replayed.inspect();
         assert(state.children.size() == 1U);
         const ChildSnapshot& ambiguous = state.children.front();
@@ -536,9 +557,8 @@ void crash_after_partial_fill(const std::filesystem::path& path) {
             Quantity{2U})}));
         partial = child_for(seeded.inspect(), ParentOrderId{30U});
         assert(partial.filled == Quantity{3U});
-        // The architecture releases risk only at terminal accounting;
-        // a partial fill retains the durable full-child reservation.
-        assert(partial.risk_reservation == partial.ordered);
+        assert(partial.risk_reservation == Quantity{2U});
+        assert(checked_add(partial.filled, partial.risk_reservation) == partial.ordered);
     }
 
     {
@@ -546,7 +566,8 @@ void crash_after_partial_fill(const std::filesystem::path& path) {
         const ChildSnapshot before = child_for(
             recovered.inspect(), ParentOrderId{30U});
         assert(before.filled == Quantity{3U});
-        assert(before.risk_reservation == before.ordered);
+        assert(before.risk_reservation == partial.risk_reservation);
+        assert(checked_add(before.filled, before.risk_reservation) == before.ordered);
         publish_live(recovered);
         assert(recovered.publish(ReconciliationEvent{
             before.id,
@@ -754,9 +775,175 @@ void crash_during_replace_and_replay_ids(
     }
 }
 
+template<class OpenStore>
+void reopen_transition_store(const OpenStore& open) {
+    const auto cfg = configuration({});
+    const auto wire_factory = runtime_test_wire_factory();
+    ChildSnapshot partial;
+    ChildSnapshot uncertain;
+    {
+        SorRuntime runtime{cfg, wire_factory, open(false)};
+        enable_empty_runtime(runtime);
+        assert(runtime.submit(order(71)).accepted());
+        const auto first = poll_new(runtime);
+        dispatch_result(runtime, first);
+        partial = child_for(runtime.inspect(), ParentOrderId{71});
+        assert(runtime.publish(ExecutionReportEvent{report(partial, "PARTIAL", ExecutionKind::Trade,
+            NormalizedOrderStatus::PartiallyFilled, Quantity{3}, Quantity{3}, Quantity{2})}));
+        partial = child_for(runtime.inspect(), ParentOrderId{71});
+        assert(runtime.submit(order(72)).accepted());
+        (void)poll_new(runtime);  // Committed DispatchStarted; no definitive exchange result.
+        uncertain = child_for(runtime.inspect(), ParentOrderId{72});
+    }
+    {
+        SorRuntime runtime{cfg, wire_factory, open(true)};
+        const auto recovered = runtime.inspect();
+        assert(runtime.recovery_pending() && recovered.children.size() == 2);
+        for (const auto& saved : {partial, uncertain}) {
+            const auto& child = child_for(recovered, saved.parent);
+            assert(child.id == saved.id && child.venue == saved.venue &&
+                   child.session_epoch == saved.session_epoch && child.wire_order_id == saved.wire_order_id);
+            assert(child.filled == saved.filled && child.risk_reservation == saved.risk_reservation);
+        }
+        assert(partial.filled == Quantity{3} && partial.risk_reservation == Quantity{2});
+        assert(uncertain.risk_reservation == Quantity{5});
+        assert(child_for(recovered, uncertain.parent).state == ChildState::Ambiguous);
+        assert(!runtime.poll_egress(venue));
+        publish_live(runtime);
+        assert(!runtime.complete_recovery());
+        assert(runtime.publish(ReconciliationEvent{partial.id, ReconciliationDisposition::Working, Quantity{3}}));
+        assert(runtime.publish(ReconciliationEvent{uncertain.id, ReconciliationDisposition::Unresolved, Quantity{}}));
+        assert(!runtime.complete_recovery());
+        assert(!runtime.poll_egress(venue));
+    }
+}
+
+void fram_cancel_under_load(bool maximum_audit) {
+    // Verdin production slot counts. Keep one acknowledged GTC child resting
+    // while the same owner accumulates real completed parents and unique ExecIDs.
+    constexpr recorder::CommitLogConfiguration profile{2048, 128, 64, false};
+    std::vector<std::byte> medium(profile.capacity * recorder::kRingFramSlotBytes);
+    auto storage = std::make_unique<recorder::RingFramCommitLog>(
+        medium, profile.cancel_reserved_capacity, profile.reconciliation_reserved_capacity);
+    const auto& ring = *storage;
+    auto config = configuration({});
+    const auto audit_limit = config.validated.core.capacities.audit_payload_bytes;
+    SorRuntime runtime{std::move(config), runtime_test_wire_factory(), std::move(storage)};
+    enable_empty_runtime(runtime);
+    const auto resting = order(1, RoutingIntent::PassiveGTC, 5, 99);
+    assert(runtime.submit(resting).accepted());
+    dispatch_result(runtime, poll_new(runtime));
+    const auto original = child_for(runtime.inspect(), resting.id);
+    assert(runtime.publish(ExecutionReportEvent{report(original, "ack", ExecutionKind::Acknowledged,
+        NormalizedOrderStatus::Working, Quantity{}, std::nullopt, Quantity{5})}));
+
+    // The full-image store lost a send at 206 completions. A delta-only
+    // admission check later accepted a send whose terminal fill could not fit
+    // after 248 completions. Continue to pressure with either representation.
+    std::optional<ChildSnapshot> queued;
+    unsigned completed{};
+    bool trade_recorded = true;
+    bool admission_saturated = false;
+    constexpr unsigned last_parent = 514;
+    for (unsigned id = 2; id <= last_parent; ++id) {
+        const auto parent = order(id);
+        const auto receipt = runtime.submit(parent);
+        if (!receipt.accepted()) {
+            assert(receipt.error == CommandError::IngressSaturated);
+            admission_saturated = true;
+            break;
+        }
+        queued = child_for(runtime.inspect(), parent.id);
+        if (id == last_parent) break;  // Leave one normal child in the queue.
+        auto effect = runtime.poll_egress(venue);
+        if (!effect) break;    // Durable dispatch temporarily lacks normal space.
+        const auto& wire = std::get<DispatchNewEffect>(*effect).intent;
+        assert(wire.child == queued->id && wire.wire_order_id == queued->wire_order_id);
+        dispatch_result(runtime, wire);
+        trade_recorded = runtime.publish(ExecutionReportEvent{report(*queued, "fill-" + std::to_string(id),
+            ExecutionKind::Trade, NormalizedOrderStatus::Filled, Quantity{5}, Quantity{5}, Quantity{})});
+        queued.reset();
+        if (!trade_recorded) break;  // Still verify independent progress of the resting cancel.
+        ++completed;
+    }
+    assert(completed >= 200);
+    if (maximum_audit) assert(admission_saturated && !queued);
+    const auto publish_resting_report = [&](NormalizedExecutionReport value) {
+        if (maximum_audit) {
+            const auto payload_size = [&] {
+                return CoreEventTranscriptCodec::encode_payload(CoreEvent{1, ExecutionReportEvent{value}}).size();
+            };
+            const auto prefix = payload_size();
+            assert(prefix < audit_limit);
+            value.reject_reason.assign(audit_limit - prefix, 'x');
+            assert(payload_size() == audit_limit);
+        }
+        return runtime.publish(ExecutionReportEvent{std::move(value)});
+    };
+    const unsigned partials = maximum_audit ? 4U : 0U;
+    for (unsigned unit = 1; unit <= partials; ++unit) {
+        const auto remaining = Quantity{resting.quantity.units - unit};
+        assert(publish_resting_report(report(original, "resting-fill-" + std::to_string(unit),
+            ExecutionKind::Trade, NormalizedOrderStatus::PartiallyFilled, Quantity{unit}, Quantity{1}, remaining)));
+        const auto snapshot = runtime.inspect();
+        const auto& child = child_for(snapshot, resting.id);
+        assert(child.filled == Quantity{unit} && child.risk_reservation == remaining);
+        assert(parent_for(snapshot, resting.id).cumulative_filled == child.filled);
+    }
+    const auto cancel = runtime.cancel(resting.id);
+    if (!cancel.accepted()) {
+        const auto usage = ring.metadata();
+        std::fprintf(stderr, "cancel after %u completions failed (error %u, normal slots %zu, fail-stop %d)\n",
+            completed, static_cast<unsigned>(cancel.error), usage.protected_normal_records, runtime.failed());
+    }
+    assert(cancel.accepted() && !runtime.failed());
+    const auto cancel_wire = poll_cancel(runtime);
+    assert(cancel_wire.child == original.id && cancel_wire.session_epoch == original.session_epoch &&
+           cancel_wire.original_wire_order_id == original.wire_order_id);
+    dispatch_result(runtime, cancel_wire);
+    const bool terminal = publish_resting_report(report(original, "cancel-complete",
+        ExecutionKind::Canceled, NormalizedOrderStatus::Canceled, Quantity{partials}, std::nullopt, Quantity{}));
+    if (!terminal || !trade_recorded) {
+        const auto usage = ring.metadata();
+        std::fprintf(stderr, "%u completions: trade recorded %d, cancel terminal %d, slots normal/cancel/reconciliation %zu/%zu/%zu\n",
+            completed, trade_recorded, terminal, usage.protected_normal_records,
+            usage.protected_cancel_records, usage.protected_reconciliation_records);
+    }
+    assert(terminal && trade_recorded);
+    const auto reconciled = runtime.inspect();
+    const auto canceled = child_for(reconciled, resting.id);
+    assert(canceled.state == ChildState::Canceled && canceled.risk_reservation == Quantity{});
+    assert(canceled.filled == Quantity{partials} && parent_for(reconciled, resting.id).cumulative_filled == canceled.filled);
+    unsigned filled_children{};
+    std::uint64_t held_units{};
+    for (const auto& child : reconciled.children) {
+        held_units += child.risk_reservation.units;
+        if (child.id == original.id || (queued && child.id == queued->id)) continue;
+        assert(child.state == ChildState::Filled && child.filled == child.ordered && !child.risk_reservation);
+        ++filled_children;
+    }
+    assert(filled_children == completed && held_units == (queued ? queued->risk_reservation.units : 0));
+    std::printf("Verdin FRAM: %u completed IOC children, resting child canceled after %u partials%s, %llu units held\n",
+        completed, partials, maximum_audit ? " with maximum audit payloads" : "",
+        static_cast<unsigned long long>(held_units));
+    if (queued) {
+        const auto resumed = poll_new(runtime);
+        assert(resumed.parent == queued->parent && resumed.child == queued->id &&
+               resumed.venue == queued->venue && resumed.session_epoch == queued->session_epoch &&
+               resumed.wire_order_id == queued->wire_order_id);
+    }
+    assert(!runtime.poll_egress(venue) && !runtime.failed());
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view{argv[1]} == "--fram-cancel-pressure") {
+        fram_cancel_under_load(false);
+        fram_cancel_under_load(true);
+        return 0;
+    }
+    assert(argc == 1);
     const TempDirectory temporary;
     crash_before_commit_torn_tail(temporary.journal("before-commit"));
     crash_post_commit_pre_fix(temporary.journal("post-commit-pre-fix"));
@@ -765,6 +952,16 @@ int main() {
     crash_during_cancel(temporary.journal("during-cancel"));
     crash_during_replace_and_replay_ids(
         temporary.journal("during-replace"));
+    const auto wal_path = temporary.journal("transition-store");
+    const recorder::CommitLogConfiguration capacity{2048, 128, 128, false};
+    reopen_transition_store([&](bool) {
+        return std::make_unique<recorder::FileCommitLog>(wal_path, capacity, true);
+    });
+    std::vector<std::byte> fram(capacity.capacity * recorder::kRingFramSlotBytes);
+    reopen_transition_store([&](bool recover) {
+        return std::make_unique<recorder::RingFramCommitLog>(
+            fram, capacity.cancel_reserved_capacity, capacity.reconciliation_reserved_capacity, recover);
+    });
     return 0;
 }
 

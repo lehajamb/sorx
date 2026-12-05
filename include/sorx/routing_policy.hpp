@@ -22,6 +22,7 @@ struct CandidateRuntimeView final {
     bool feed_sufficiently_fresh{};
     bool conversion_compatible{true};
     bool risk_allowed{true};
+    std::uint64_t maximum_quote_age_ns{std::numeric_limits<std::uint64_t>::max()};
 };
 
 enum class CandidateExclusionReason : std::uint8_t {
@@ -61,6 +62,7 @@ enum class RouteRejectReason : std::uint8_t {
     NoExecutableLiquidity,
     PassiveMarketable,
     PassiveFullQuantityUnavailable,
+    AlgorithmUnassigned,
 };
 
 enum class RemainderReason : std::uint8_t {
@@ -115,20 +117,6 @@ struct RouteDecision final {
     [[nodiscard]] bool fully_allocated() const noexcept {
         return remainder.units == 0;
     }
-};
-
-class RoutingPolicy final {
-public:
-    [[nodiscard]] static RouteDecision aggressive_ioc(
-        const ParentOrder& parent,
-        const CandidateTable& candidates,
-        std::span<const CandidateRuntimeView> runtime_views,
-        std::size_t maximum_venues);
-
-    [[nodiscard]] static RouteDecision passive_gtc(
-        const ParentOrder& parent,
-        const CandidateTable& candidates,
-        std::span<const CandidateRuntimeView> runtime_views);
 };
 
 }  // namespace sorx

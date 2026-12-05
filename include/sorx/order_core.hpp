@@ -55,6 +55,7 @@ enum class CommandError : std::uint8_t {
     JournalFailure,
     IngressSaturated,
     RecoveryInProgress,
+    AlgorithmUnassigned,
 };
 
 struct InstrumentRiskLimit final {
@@ -105,9 +106,28 @@ struct RiskConfiguration final {
     std::vector<VenueRiskLimit> venues;
 };
 
+enum class RoutingAlgorithm : std::uint8_t { Unassigned, PricePriority, Adaptive };
+
+struct InstrumentAlgorithm final {
+    InstrumentId instrument{};
+    RoutingAlgorithm algorithm{RoutingAlgorithm::Unassigned};
+};
+
+struct KernelCapacities final {
+    static constexpr std::size_t maximum_parents = 4096;
+    static constexpr std::size_t maximum_audit_payload_bytes = 64U * 1024U * 1024U;
+    std::size_t parents{128};
+    std::size_t executions{8192};
+    std::size_t archived_children{8192};
+    std::size_t completed_parents{4096};
+    std::size_t audit_payload_bytes{64U * 1024U};
+};
+
 struct CoreConfiguration final {
     RiskConfiguration risk;
     std::size_t maximum_aggressive_venues{1U};
+    std::vector<InstrumentAlgorithm> algorithms{};
+    KernelCapacities capacities{};
 };
 
 struct ParentSubmitEvent final {
@@ -271,6 +291,7 @@ struct ApplyResult final {
     std::vector<DeterministicRecord> records;
     std::vector<CoreEffect> effects;
     std::vector<ParentReport> reports;
+    std::uint64_t dispatch_attempt_id{};
 };
 
 struct DispatchAttemptSnapshot final {
@@ -334,46 +355,6 @@ struct RouteTrace final {
     CommandError hard_rejection{CommandError::None};
     std::uint64_t risk_generation{};
     RouteDecision decision;
-};
-
-class SorCore final {
-public:
-    // Direct-core test compatibility only. Production construction must
-    // inject the session/profile-resolved immutable factory below.
-    SorCore(
-        CoreConfiguration configuration,
-        std::shared_ptr<const CandidateTable> candidates);
-    SorCore(
-        CoreConfiguration configuration,
-        std::shared_ptr<const CandidateTable> candidates,
-        std::shared_ptr<const adapters::WireIdentityFactory>
-            wire_identity_factory);
-    ~SorCore();
-
-    SorCore(const SorCore&) = delete;
-    SorCore& operator=(const SorCore&) = delete;
-    SorCore(SorCore&&) noexcept;
-    SorCore& operator=(SorCore&&) noexcept;
-
-    [[nodiscard]] ApplyResult apply(const CoreEvent& event);
-    [[nodiscard]] RouteTrace trace(const ParentOrder& order) const;
-    [[nodiscard]] SorSnapshot snapshot() const;
-
-    // Canonical deterministic state image used as the final record in every
-    // committed runtime batch. It contains all coordinator ownership state,
-    // dedupe keys, pinned runtime views, sessions, reservations, and ID counters.
-    [[nodiscard]] std::vector<std::byte> save_state() const;
-    void restore_state(std::span<const std::byte> state);
-    void begin_recovery();
-
-    // Recovery may enable new routing only when every uncertain dispatch has
-    // been reconciled and every administratively active route has fresh LIVE
-    // market data with consistent accounting.
-    [[nodiscard]] bool recovery_consistent() const;
-
-private:
-    struct Impl;
-    std::unique_ptr<Impl> impl_;
 };
 
 }  // namespace sorx

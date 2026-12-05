@@ -1,0 +1,834 @@
+#include "embedded_forwarder.hpp"
+#include "sorx/dataplane/route_kernel.hpp"
+#include "sorx/transcript.hpp"
+#include "sorx/support/endian_io.hpp"
+
+#include <algorithm>
+#include <charconv>
+#include <chrono>
+#include <cstring>
+#include <limits>
+#include <map>
+#include <set>
+#include <stdexcept>
+#include <type_traits>
+
+namespace sorx::detail {
+namespace {
+using namespace dataplane;
+using adapters::DispatchAttemptKind;
+using adapters::WireIdentityFactory;
+using adapters::WireProfileIdentity;
+
+class DirectCoreTestWireIdentityFactory final
+    : public adapters::WireIdentityFactory {
+public:
+    explicit DirectCoreTestWireIdentityFactory(
+        const std::shared_ptr<const CandidateTable>& candidates) {
+        std::set<VenueId> venues;
+        if (candidates) {
+            for (const auto& set : candidates->entries()) {
+                for (const auto& candidate : set.candidates) {
+                    venues.insert(candidate.venue);
+                }
+            }
+        }
+        profiles_.reserve(venues.size());
+        for (const VenueId venue : venues) {
+            profiles_.push_back(adapters::WireProfileIdentity{
+                venue,
+                ProfileId{venue.value()},
+                "DIRECT_CORE_TEST_PROFILE",
+                "DIRECT_CORE_TEST_SESSION_" +
+                    std::to_string(venue.value()),
+                "DIRECT_CORE_TEST_DICTIONARY",
+                "DIRECT_CORE_TEST_SENDER",
+                "DIRECT_CORE_TEST_TARGET_" +
+                    std::to_string(venue.value()),
+            });
+        }
+    }
+
+    std::span<const adapters::WireProfileIdentity> profiles()
+        const noexcept override {
+        return profiles_;
+    }
+
+    adapters::WireIdentityResult make(
+        const adapters::WireIdentityRequest& request) const override {
+        adapters::WireIdentityResult result;
+        result.profile = request.profile;
+        std::array<char, adapters::kMaximumWireOrderIdLength> bytes;
+        const auto n = write(request.profile, request.kind, request.child, request.parent,
+                             request.parent_revision, request.session_epoch, bytes);
+        result.ok = n != 0;
+        result.wire_order_id.assign(bytes.data(), n);
+        return result;
+    }
+
+    std::size_t write(const WireProfileIdentity& profile, DispatchAttemptKind kind, ChildOrderId child,
+                      ParentOrderId parent, std::uint64_t revision, std::uint64_t epoch,
+                      std::span<char> output) const override {
+        if (std::find(profiles_.begin(), profiles_.end(), profile) == profiles_.end() ||
+            !child || !parent || !revision || !epoch || output.empty() ||
+            (kind != DispatchAttemptKind::New && kind != DispatchAttemptKind::Cancel)) return 0;
+        char* next = output.data();
+        char* const end = next + output.size();
+        *next++ = kind == DispatchAttemptKind::New ? 'N' : 'C';
+        for (auto number : {epoch, revision, child.value()}) {
+            if (next != output.data() + 1U) {
+                if (next == end) return 0;
+                *next++ = '-';
+            }
+            const auto digits = std::to_chars(next, end, number);
+            if (digits.ec != std::errc{}) return 0;
+            next = digits.ptr;
+        }
+        return static_cast<std::size_t>(next - output.data());
+    }
+
+private:
+    std::vector<adapters::WireProfileIdentity> profiles_;
+};
+
+struct VenueConnection {
+    const WireProfileIdentity* profile{};
+    const WireIdentityFactory* factory{};
+    std::uint64_t epoch{1};
+    OrderEntryState state{OrderEntryState::Disconnected};
+    bool published{};
+    std::map<InstrumentId, std::string> symbols;
+    std::uint64_t credit_generation{1};
+    std::uint32_t normal_credits{std::numeric_limits<std::uint32_t>::max()};
+    std::uint32_t cancel_credits{std::numeric_limits<std::uint32_t>::max()};
+};
+
+std::string_view wire_string(const InlineWireIdentity& id) {
+    return {reinterpret_cast<const char*>(id.bytes.data()), id.size};
+}
+
+WireIdentityPlanStatus wire_id(const WireIdentityPlanRequest& request,
+                               InlineWireIdentity& id, DispatchAttemptKind kind) noexcept {
+    const auto& venue = *static_cast<const VenueConnection*>(request.context);
+    try {
+        const auto size = venue.factory->write(*venue.profile, kind, request.child_order_id,
+            request.parent, request.parent_revision, request.venue_session_epoch,
+            {reinterpret_cast<char*>(id.bytes.data()), id.bytes.size()});
+        if (size == 0 || size > id.bytes.size()) return WireIdentityPlanStatus::InvalidOutput;
+        id.size = static_cast<std::uint8_t>(size);
+        return WireIdentityPlanStatus::Planned;
+    } catch (const std::exception&) {
+        return WireIdentityPlanStatus::InvalidOutput;
+    }
+}
+
+WireIdentityPlanStatus plan_new(const WireIdentityPlanRequest& request, InlineWireIdentity& id) noexcept {
+    return wire_id(request, id, DispatchAttemptKind::New);
+}
+
+WireIdentityPlanStatus plan_cancel(const WireIdentityPlanRequest& request, InlineWireIdentity& id) noexcept {
+    return wire_id(request, id, DispatchAttemptKind::Cancel);
+}
+
+AppliedTransaction rejected(CommandError error = CommandError::InvalidCommand, bool before_mutation = false) {
+    AppliedTransaction result;
+    result.command_accepted = false;
+    result.command_error = error;
+    result.rejected_before_mutation = before_mutation;
+    return result;
+}
+
+DeterministicRecordKind input_kind(const CoreEventPayload& event) {
+    constexpr DeterministicRecordKind kinds[]{
+        DeterministicRecordKind::ParentSubmit, DeterministicRecordKind::ParentCancel,
+        DeterministicRecordKind::ParentReplace, DeterministicRecordKind::CandidateTablePublished,
+        DeterministicRecordKind::RuntimeViewPublished, DeterministicRecordKind::OrderEntrySessionChanged,
+        DeterministicRecordKind::DispatchStarted, DeterministicRecordKind::DispatchResult,
+        DeterministicRecordKind::ExecutionReportObserved, DeterministicRecordKind::ExecutionOutcome,
+        DeterministicRecordKind::KillSwitchChanged, DeterministicRecordKind::RoutingGateChanged,
+        DeterministicRecordKind::ReconciliationOutcome};
+    static_assert(std::size(kinds) == std::variant_size_v<CoreEventPayload>);
+    return kinds[event.index()];
+}
+
+ParentReportKind report_kind(const LiveParent& p) {
+    switch (p.state) {
+    case ParentState::Filled: return ParentReportKind::Filled;
+    case ParentState::Canceled: return ParentReportKind::Canceled;
+    case ParentState::Rejected: return ParentReportKind::Rejected;
+    case ParentState::Suspended: return ParentReportKind::Suspended;
+    case ParentState::CancelPending: return ParentReportKind::CancelPending;
+    case ParentState::ReplacePending: return ParentReportKind::ReplacePending;
+    default: return p.filled ? ParentReportKind::PartiallyFilled : ParentReportKind::RoutePlanned;
+    }
+}
+
+struct InstrumentControl {
+    std::vector<CandidateRuntimeView> publications;
+    std::vector<BookSlotView> views;
+};
+
+using Bytes = std::vector<std::byte>;
+
+void append_u64(Bytes& bytes, std::uint64_t value) {
+    const auto offset = bytes.size();
+    bytes.resize(offset + sizeof(value));
+    support::put_be64(bytes.data() + offset, value);
+}
+
+std::uint64_t take_u64(std::span<const std::byte>& input) {
+    if (input.size() < sizeof(std::uint64_t)) throw std::invalid_argument("truncated forwarding state");
+    const auto value = support::get_be64(input.data());
+    input = input.subspan(sizeof(value));
+    return value;
+}
+
+} // namespace
+
+struct EmbeddedForwarder::Impl {
+    std::shared_ptr<const CandidateTable> candidates;
+    std::shared_ptr<const WireIdentityFactory> factory;
+    std::map<VenueId, VenueConnection> connections;
+    std::map<InstrumentId, InstrumentControl> control;
+    std::unique_ptr<RouteKernel> kernel;
+    std::uint64_t sequence{};
+    std::uint64_t last_dispatch{};
+    mutable std::vector<std::byte> control_image;
+    mutable bool control_changed{true};
+
+    // The input, a route decision, two records per child, and the optional
+    // release/canonicalization pair cover even a trade which triggers replacement.
+    static constexpr std::size_t effect_capacity = kMaximumCandidatesPerInstrument + 1U;
+    std::array<DeterministicRecord, 2U * kMaximumCandidatesPerInstrument + 4U> audit;
+    std::array<CoreEffect, effect_capacity> outbound;
+    std::array<CoreEffect, effect_capacity> other_kind;
+    ParentReport parent_report;
+    std::size_t audit_count{};
+    std::size_t outbound_count{};
+    bool has_report{};
+    std::size_t maximum_input_bytes{};
+
+    Bytes& record(DeterministicRecordKind kind) {
+        auto& next = audit.at(audit_count++);
+        next.kind = kind;
+        next.payload.clear();
+        return next.payload;
+    }
+
+    template<typename Effect>
+    auto& next_intent() {
+        const auto i = outbound_count++;
+        auto& next = outbound.at(i);
+        if (!std::holds_alternative<Effect>(next)) next.swap(other_kind[i]);
+        return std::get<Effect>(next).intent;
+    }
+
+    void report(const LiveParent& p) {
+        parent_report = {p.original.id, report_kind(p), p.state, p.filled, p.remainder, {}};
+        has_report = true;
+    }
+
+    Impl(const CoreConfiguration& config, std::shared_ptr<const CandidateTable> fib,
+         std::shared_ptr<const WireIdentityFactory> identities)
+        : candidates(std::move(fib)), factory(std::move(identities)) {
+        if (!candidates || !factory) throw std::invalid_argument("missing forwarding configuration");
+        std::vector<WireIdentityPlannerBinding> bindings;
+        for (const auto& profile : factory->profiles()) {
+            VenueConnection connector;
+            connector.profile = &profile;
+            connector.factory = factory.get();
+            if (!profile.venue || !profile.profile ||
+                !connections.emplace(profile.venue, std::move(connector)).second)
+                throw std::invalid_argument("invalid forwarding profile binding");
+            bindings.push_back({profile.venue, profile.venue.value(), 1, plan_new, &connections.at(profile.venue), plan_cancel});
+        }
+        for (const auto& entry : candidates->entries()) {
+            auto& instrument = control[entry.instrument];
+            instrument.views.reserve(entry.candidates.size());
+            instrument.publications.reserve(entry.candidates.size());
+            for (const auto& route : entry.candidates) {
+                if (!connections.contains(route.venue))
+                    throw std::invalid_argument("route has no order-entry binding");
+                connections.at(route.venue).symbols.emplace(entry.instrument, route.wire_symbol);
+            }
+        }
+        maximum_input_bytes = config.capacities.audit_payload_bytes;
+        if (!maximum_input_bytes || maximum_input_bytes > KernelCapacities::maximum_audit_payload_bytes)
+            throw std::invalid_argument("invalid forwarding audit payload capacity");
+        audit.front().payload.reserve(maximum_input_bytes);
+        for (std::size_t i = 1; i < audit.size(); ++i)
+            audit[i].payload.reserve(40U + adapters::kMaximumWireOrderIdLength);
+        std::size_t longest_symbol{};
+        for (const auto& entry : candidates->entries())
+            for (const auto& route : entry.candidates)
+                longest_symbol = std::max(longest_symbol, route.wire_symbol.size());
+        for (std::size_t i = 0; i < outbound.size(); ++i) {
+            auto& send = std::get<DispatchNewEffect>(outbound[i]).intent;
+            auto& cancel = other_kind[i].emplace<DispatchCancelEffect>().intent;
+            send.wire_order_id.reserve(adapters::kMaximumWireOrderIdLength);
+            send.wire_symbol.reserve(longest_symbol);
+            cancel.original_wire_order_id.reserve(adapters::kMaximumWireOrderIdLength);
+            cancel.cancel_wire_order_id.reserve(adapters::kMaximumWireOrderIdLength);
+            cancel.wire_symbol.reserve(longest_symbol);
+        }
+        kernel = std::make_unique<RouteKernel>(config, *candidates, WireIdentityMode::RequireRegistered, bindings);
+    }
+
+    const CandidateHandle* configured(InstrumentId instrument, VenueId venue) const {
+        const auto* set = candidates->find(instrument);
+        if (!set) return nullptr;
+        for (const auto& item : set->candidates) if (item.venue == venue) return &item;
+        return nullptr;
+    }
+
+    std::span<const BookSlotView> views(InstrumentId instrument) const {
+        const auto found = control.find(instrument);
+        if (found == control.end()) return {};
+        return found->second.views;
+    }
+
+    static std::uint64_t now(std::span<const BookSlotView> books) {
+        std::uint64_t t{1};
+        for (const auto& view : books) {
+            if (view.maximum_quote_age_ns != std::numeric_limits<std::uint64_t>::max()) {
+                return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count());
+            }
+            t = std::max(t, view.monotonic_publication_time_ns);
+        }
+        return t;
+    }
+
+    AppliedTransaction publish(const RuntimeViewPublishedEvent& event) {
+        control_changed = true;
+        auto view = event.view;
+        const auto session = connections.find(view.venue);
+        const auto inst = control.find(event.instrument);
+        if (session == connections.end() || inst == control.end() ||
+            !configured(event.instrument, view.venue) || !view.adjacency_generation) return rejected();
+        view.order_entry_state = session->second.state;
+        const auto cap = std::numeric_limits<std::uint32_t>::max();
+        auto slot = make_book_slot_view(event.instrument, view, view.maximum_quote_age_ns,
+            view.adjacency_generation, view.feed_sufficiently_fresh && view.book.has_value(),
+            session->second.credit_generation, session->second.normal_credits, session->second.cancel_credits,
+            view.adjacency_generation, cap);
+        if (!slot.valid()) return rejected();
+        auto& current = inst->second;
+        for (std::size_t i = 0; i < current.views.size(); ++i) {
+            const auto& prev = current.publications[i];
+            if (prev.venue != view.venue) continue;
+            if (view.adjacency_generation < prev.adjacency_generation ||
+                (view.book && prev.book && view.book->version() < prev.book->version())) return rejected();
+            current.views[i] = slot;
+            current.publications[i] = std::move(view);
+            return {};
+        }
+        current.publications.push_back(std::move(view));
+        current.views.push_back(slot);
+        return {};
+    }
+
+    AppliedTransaction session(const OrderEntrySessionEvent& event) {
+        control_changed = true;
+        auto found = connections.find(event.venue);
+        if (found == connections.end() || !event.session_epoch || event.state > OrderEntryState::Degraded ||
+            (found->second.published && event.session_epoch < found->second.epoch)) return rejected();
+        for (const auto& [_, books] : control)
+            for (const auto& view : books.views)
+                if (view.venue == event.venue &&
+                    view.adjacency_generation == std::numeric_limits<std::uint64_t>::max()) return rejected();
+        if (!kernel->bind_session(event.venue, event.venue.value(), event.session_epoch)) return rejected();
+        found->second.published = true;
+        found->second.epoch = event.session_epoch;
+        found->second.state = event.state;
+        for (auto& [instrument, books] : control) {
+            static_cast<void>(instrument);
+            for (std::size_t i = 0; i < books.views.size(); ++i) {
+                if (books.views[i].venue == event.venue) {
+                    ++books.views[i].adjacency_generation;
+                    ++books.publications[i].adjacency_generation;
+                    books.views[i].order_entry_state = event.state;
+                    books.publications[i].order_entry_state = event.state;
+                }
+            }
+        }
+        return {};
+    }
+
+    void new_effect(const LiveChild& c, const ParentOrder& order) {
+        auto& intent = next_intent<DispatchNewEffect>();
+        intent.venue = c.venue;
+        intent.parent = c.parent;
+        intent.child = c.child;
+        intent.instrument = order.instrument;
+        intent.side = order.side;
+        intent.quantity = intent.canonical_quantity = c.ordered;
+        intent.limit_price = intent.canonical_limit_price = c.limit_price;
+        intent.venue_quantity = c.venue_ordered;
+        intent.venue_limit_price = c.venue_limit_price;
+        intent.time_in_force = order.intent == RoutingIntent::AggressiveIOC ?
+            adapters::TimeInForce::ImmediateOrCancel : adapters::TimeInForce::GoodTillCancel;
+        intent.parent_revision = c.parent_revision;
+        intent.session_epoch = c.venue_session_epoch;
+        intent.wire_order_id = wire_string(c.wire_identity);
+        intent.wire_symbol = connections.at(c.venue).symbols.at(order.instrument);
+    }
+
+    AppliedTransaction submit(const ParentOrder& order, bool replacement = false) {
+        if (!replacement) {
+            const auto existing = kernel->request_status(order);
+            if (existing == RequestStatus::Conflict) return rejected(CommandError::ConflictingParentId, true);
+            if (existing == RequestStatus::Replay) {
+                AppliedTransaction result;
+                result.idempotent_replay = true;
+                return result;
+            }
+        }
+        const auto books = views(order.instrument);
+        const auto timestamp = now(books);
+        const auto planned = kernel->plan(order, books, timestamp);
+        if (!planned.accepted()) {
+            if (replacement) kernel->replacement_rejected(order.id);
+            if (planned.status == PlanStatus::RouteRejected && planned.hard_error == CommandError::None) {
+                if (!replacement) return transition(kernel->reject_parent(order, planned.plan.remainder_reason));
+                AppliedTransaction result;
+                report(*kernel->parent(order.id));
+                return result;
+            }
+            auto error = planned.hard_error;
+            if (error == CommandError::None)
+                error = planned.status == PlanStatus::CapacityExceeded ? CommandError::IngressSaturated
+                                                                      : CommandError::InvalidCommand;
+            return rejected(error, !replacement);
+        }
+        const auto& plan = planned.plan;
+        if (!kernel->commit(plan, books, timestamp).committed()) return rejected(CommandError::IngressSaturated);
+        AppliedTransaction result;
+        auto& decision = record(DeterministicRecordKind::RouteDecision);
+        append_u64(decision, order.id.value());
+        append_u64(decision, plan.candidate_table_generation);
+        append_u64(decision, plan.allocated.units);
+        append_u64(decision, plan.remainder.units);
+        for (std::size_t i = 0; i < plan.allocation_count; ++i) {
+            const auto& a = plan.allocations[i];
+            const auto& child = plan.planned_children[i];
+            const auto live = kernel->child(child.child_order_id);
+            if (!live) throw std::logic_error("committed child absent from forwarding owner");
+            auto& reservation = record(DeterministicRecordKind::RiskReservationCreated);
+            append_u64(reservation, order.id.value());
+            append_u64(reservation, live->child.value());
+            append_u64(reservation, a.venue.value());
+            append_u64(reservation, a.quantity.units);
+            auto& prepared = record(DeterministicRecordKind::ChildPrepared);
+            prepared.assign(reservation.begin(), reservation.end());
+            append_u64(prepared, live->venue_session_epoch);
+            prepared.insert(prepared.end(), live->wire_identity.value().begin(), live->wire_identity.value().end());
+            new_effect(*live, order);
+        }
+        report(*kernel->parent(order.id));
+        return result;
+    }
+
+    AppliedTransaction execution(const adapters::NormalizedExecutionReport& event) {
+        const auto applied = kernel->execution(event);
+        if (applied.status == LiveStatus::CapacityExceeded) {
+            // The execution-id table is full. The kernel suspended the child with
+            // all exposure reserved. Commit this observation and suspension together.
+            report(*kernel->parent(applied.parent));
+            return {};
+        }
+        auto result = transition(applied, event.venue);
+        if (applied.canonicalized) {
+            auto& delta = record(DeterministicRecordKind::ExecutionCanonicalized);
+            append_u64(delta, applied.parent.value());
+            append_u64(delta, event.venue.value());
+            append_u64(delta, applied.fill_delta.units);
+        }
+        return result;
+    }
+
+    AppliedTransaction transition(const LiveResult& next, VenueId venue = VenueId{}) {
+        auto result = effects(next);
+        if (result.command_accepted && next.risk_released) {
+            auto& release = record(DeterministicRecordKind::RiskReservationReleased);
+            append_u64(release, next.parent.value());
+            append_u64(release, venue.value());
+            append_u64(release, next.risk_released.units);
+        }
+        return result;
+    }
+
+    AppliedTransaction effects(const LiveResult& next) {
+        if (next.status == LiveStatus::Rejected) return rejected(next.error);
+        if (next.status == LiveStatus::CapacityExceeded) return rejected(CommandError::IngressSaturated);
+        AppliedTransaction result;
+        if (next.status == LiveStatus::Ignored || next.status == LiveStatus::Duplicate) return result;
+        if (next.replacement) {
+            if (kernel->recovery_only() && recovery_consistent() && kernel->complete_recovery())
+                static_cast<void>(kernel->set_routing_enabled(true));
+            result = submit(*next.replacement, true);
+            if (result.command_accepted) return result;
+            // Terminal ownership of the old children is already established,
+            // even if the new revision fails its admission check.
+            kernel->replacement_rejected(next.parent);
+            result = {};
+            report(*kernel->parent(next.parent));
+            return result;
+        }
+        const auto parent = kernel->parent(next.parent);
+        if (!parent) return result;
+        if (next.retry_new)
+            new_effect(*kernel->child(*next.retry_new), parent->original);
+        for (std::size_t i = 0; i < next.cancel_count; ++i) {
+            const auto c = kernel->child(next.cancel_children[i]);
+            if (!c) throw std::logic_error("cancel target missing from forwarding owner");
+            const auto& venue = connections.at(c->venue);
+            InlineWireIdentity cancel = c->cancel_wire;
+            if (!cancel.size) {
+                const WireIdentityPlanRequest request{c->venue, c->child, 0, c->venue_session_id,
+                    c->venue_session_epoch, c->parent, c->parent_revision, &venue};
+                if (wire_id(request, cancel, DispatchAttemptKind::Cancel) != WireIdentityPlanStatus::Planned ||
+                    !kernel->set_cancel_wire(c->child, cancel)) return rejected();
+            }
+            auto& intent = next_intent<DispatchCancelEffect>();
+            intent.venue = c->venue;
+            intent.parent = c->parent;
+            intent.child = c->child;
+            intent.side = parent->original.side;
+            intent.original_quantity = intent.canonical_original_quantity = c->ordered;
+            intent.venue_original_quantity = c->venue_ordered;
+            intent.session_epoch = c->venue_session_epoch;
+            intent.original_wire_order_id = wire_string(c->wire_identity);
+            intent.cancel_wire_order_id = wire_string(cancel);
+            intent.wire_symbol = venue.symbols.at(parent->original.instrument);
+        }
+        report(*parent);
+        return result;
+    }
+
+    AppliedTransaction start_dispatch(const DispatchStartedEvent& event) {
+        const auto c = kernel->child(event.child);
+        if (!c || c->venue != event.venue || c->venue_session_epoch != event.session_epoch ||
+            (event.kind != DispatchAttemptKind::New && event.kind != DispatchAttemptKind::Cancel))
+            return rejected();
+        const auto& identity = event.kind == DispatchAttemptKind::New ? c->wire_identity : c->cancel_wire;
+        if (!identity.size || event.wire_order_id != wire_string(identity)) return rejected();
+        const auto attempt = kernel->begin_dispatch(c->child, event.kind, c->cancel_wire, event.attempt_id);
+        if (!attempt) return rejected();
+        AppliedTransaction result;
+        result.dispatch_attempt_id = attempt;
+        last_dispatch = std::max(last_dispatch, attempt);
+        return result;
+    }
+
+    AppliedTransaction apply(const CoreEvent& event, bool observe_rejections) {
+        if (!event.ingress_sequence || event.ingress_sequence <= sequence) return rejected();
+        audit_count = 1;
+        outbound_count = 0;
+        has_report = false;
+        const bool management_image = std::holds_alternative<RuntimeViewPublishedEvent>(event.payload) ||
+            std::holds_alternative<CandidateTablePublishedEvent>(event.payload);
+        // Management images can exceed the normal order/acknowledgement scratch.
+        const auto limit = management_image ? std::numeric_limits<std::size_t>::max() : maximum_input_bytes;
+        try {
+            if (!CoreEventTranscriptCodec::encode_payload_into(event, audit.front().payload, limit))
+                return rejected(CommandError::IngressSaturated);
+        } catch (const std::invalid_argument&) {
+            return rejected();
+        }
+        auto result = std::visit([&](const auto& p) -> AppliedTransaction {
+            using T = std::decay_t<decltype(p)>;
+            if constexpr (std::is_same_v<T, ParentSubmitEvent>) return submit(p.order);
+            else if constexpr (std::is_same_v<T, ParentReplaceEvent>) return transition(kernel->replace(p.replacement));
+            else if constexpr (std::is_same_v<T, ParentCancelEvent>) return transition(kernel->cancel(p.parent));
+            else if constexpr (std::is_same_v<T, ExecutionReportEvent>) return execution(p.report);
+            else if constexpr (std::is_same_v<T, LocalDispatchEvent>) return transition(kernel->dispatch_result(p.result), p.result.venue);
+            else if constexpr (std::is_same_v<T, DispatchStartedEvent>) return start_dispatch(p);
+            else if constexpr (std::is_same_v<T, DispatchTimeoutEvent>) return transition(kernel->dispatch_timeout(p.child));
+            else if constexpr (std::is_same_v<T, ReconciliationEvent>) {
+                const auto child = kernel->child(p.child);
+                return transition(kernel->reconcile(p), child ? child->venue : VenueId{});
+            }
+            else if constexpr (std::is_same_v<T, RuntimeViewPublishedEvent>) return publish(p);
+            else if constexpr (std::is_same_v<T, OrderEntrySessionEvent>) return session(p);
+            else if constexpr (std::is_same_v<T, CandidateTablePublishedEvent>) {
+                if (!p.table || !kernel->publish_candidates(*p.table)) return rejected();
+                candidates = p.table;
+                return {};
+            } else if constexpr (std::is_same_v<T, KillSwitchEvent>) {
+                static_cast<void>(kernel->set_kill_switch(p.active));
+                return {};
+            } else {
+                static_assert(std::is_same_v<T, RoutingGateEvent>);
+                if (p.enabled && kernel->recovery_only() && !kernel->complete_recovery())
+                    return rejected(CommandError::RecoveryInProgress);
+                static_cast<void>(kernel->set_routing_enabled(p.enabled));
+                return {};
+            }
+        }, event.payload);
+        if (observe_rejections || !result.rejected_before_mutation) sequence = event.ingress_sequence;
+        if (result.command_accepted) {
+            audit.front().kind = input_kind(event.payload);
+            for (std::size_t i = 0; i < audit_count; ++i) audit[i].ingress_sequence = sequence;
+            result.records = std::span{audit}.first(audit_count);
+            result.effects = std::span{outbound}.first(outbound_count);
+            if (has_report) result.reports = {&parent_report, 1};
+
+        }
+        return result;
+    }
+
+    RouteTrace trace(const ParentOrder& order) const {
+        const auto books = views(order.instrument);
+        const auto result = kernel->plan(order, books, now(books));
+        const auto& plan = result.plan;
+        RouteTrace trace;
+        trace.hard_rejection = result.hard_error;
+        trace.hard_risk_accepted = result.hard_error == CommandError::None;
+        trace.risk_generation = kernel->risk_generation();
+        auto& d = trace.decision;
+        d.risk_generation = trace.risk_generation;
+        d.candidate_table_generation = plan.candidate_table_generation;
+        d.allocated = plan.allocated;
+        d.remainder = plan.remainder;
+        d.remainder_reason = plan.remainder_reason;
+        d.reject_reason = plan.reject_reason;
+        d.observed_truncated_depth = plan.observed_truncated_depth;
+        if (!result.accepted() && d.reject_reason == RouteRejectReason::None)
+            d.reject_reason = RouteRejectReason::InvalidParent;
+        for (const auto& p : plan.pins()) d.candidate_pins.push_back(p.market);
+        d.allocations.assign(plan.child_allocations().begin(), plan.child_allocations().end());
+        d.exclusions.assign(plan.candidate_exclusions().begin(), plan.candidate_exclusions().end());
+        return trace;
+    }
+
+    SorSnapshot snapshot() const {
+        auto out = kernel->inspect();
+        out.last_ingress_sequence = sequence;
+        out.last_dispatch_attempt_id = last_dispatch;
+        for (auto& child : out.children) child.wire_profile = *connections.at(child.venue).profile;
+        return out;
+    }
+
+    void refresh_control_image() const {
+        if (!control_changed) return;
+        std::vector<CoreEvent> events;
+        for (const auto& [id, c] : connections)
+            if (c.published) events.push_back({events.size() + 1U, OrderEntrySessionEvent{id, c.epoch, c.state}});
+        for (const auto& [id, books] : control)
+            for (const auto& view : books.publications)
+                events.push_back({events.size() + 1U, RuntimeViewPublishedEvent{id, view}});
+        control_image = CoreEventTranscriptCodec::encode(events);
+        control_changed = false;
+    }
+
+    std::size_t maximum_saved_state_size() const {
+        std::size_t control_bound = 1024 + connections.size() * 256;
+        for (const auto& entry : candidates->entries())
+            control_bound += entry.candidates.size() * (sizeof(BookSlotView) + 512);
+        return control_bound + kernel->maximum_saved_state_size();
+    }
+
+    void save_state_into(Bytes& image) const {
+        refresh_control_image();
+        append_u64(image, 0x315244574653ULL);
+        append_u64(image, sequence);
+        append_u64(image, last_dispatch);
+        append_u64(image, connections.size());
+        for (const auto& [id, c] : connections) {
+            append_u64(image, id.value());
+            append_u64(image, c.credit_generation);
+            append_u64(image, c.normal_credits);
+            append_u64(image, c.cancel_credits);
+        }
+        append_u64(image, control_image.size());
+        image.insert(image.end(), control_image.begin(), control_image.end());
+        kernel->save_state_into(image);
+    }
+
+    void restore_state(std::span<const std::byte> bytes, bool forwarding_only = false) {
+        if (!forwarding_only) control_changed = true;
+        if (take_u64(bytes) != 0x315244574653ULL) throw std::invalid_argument("invalid forwarding checkpoint");
+        auto saved_sequence = take_u64(bytes);
+        auto saved_dispatch = take_u64(bytes);
+        if (take_u64(bytes) != connections.size()) throw std::invalid_argument("changed venue bindings");
+        for (auto& [id, c] : connections) {
+            if (take_u64(bytes) != id.value()) throw std::invalid_argument("changed venue binding");
+            auto generation = take_u64(bytes);
+            auto normal = take_u64(bytes);
+            auto cancel = take_u64(bytes);
+            if (!generation || std::max(normal, cancel) > std::numeric_limits<std::uint32_t>::max())
+                throw std::invalid_argument("invalid restored egress credits");
+            c.credit_generation = generation;
+            c.normal_credits = static_cast<std::uint32_t>(normal);
+            c.cancel_credits = static_cast<std::uint32_t>(cancel);
+            if (forwarding_only) {
+                for (auto& [_, instrument] : control) {
+                    for (auto& view : instrument.views) {
+                        if (view.venue != id) continue;
+                        view.tx_credit_generation = generation;
+                        view.normal_tx_credits = c.normal_credits;
+                        view.cancel_reserved_tx_credits = c.cancel_credits;
+                    }
+                }
+            }
+        }
+        auto length = take_u64(bytes);
+        if (length > bytes.size()) throw std::invalid_argument("invalid forwarding control image");
+        if (forwarding_only) {
+            kernel->restore_committed_state(bytes.subspan(static_cast<std::size_t>(length)));
+            sequence = saved_sequence;
+            last_dispatch = saved_dispatch;
+            return;
+        }
+        auto events = CoreEventTranscriptCodec::decode(bytes.first(static_cast<std::size_t>(length)));
+        for (auto& [_, instrument] : control) {
+            instrument.views.clear();
+            instrument.publications.clear();
+        }
+        for (auto& [_, c] : connections) { c.published = false; c.epoch = 1; c.state = OrderEntryState::Disconnected; }
+        for (const auto& e : events) {
+            AppliedTransaction restored;
+            if (auto* s = std::get_if<OrderEntrySessionEvent>(&e.payload)) restored = session(*s);
+            else if (auto* v = std::get_if<RuntimeViewPublishedEvent>(&e.payload)) restored = publish(*v);
+            else throw std::invalid_argument("unexpected forwarding control record");
+            if (!restored.command_accepted) throw std::invalid_argument("invalid forwarding control record");
+        }
+        kernel->restore_state(bytes.subspan(static_cast<std::size_t>(length)));
+        sequence = saved_sequence;
+        last_dispatch = saved_dispatch;
+    }
+
+    void begin_recovery() {
+        control_changed = true;
+        kernel->resume_recovery();
+        for (auto& [_, c] : connections) c.state = OrderEntryState::Disconnected;
+        for (auto& [_, instrument] : control) {
+            instrument.views.clear();
+            instrument.publications.clear();
+        }
+    }
+
+    bool recovery_consistent() const {
+        if (!kernel->execution_consistent()) return false;
+        bool has_active_route = false;
+        for (const auto& entry : candidates->entries()) {
+            const auto books = views(entry.instrument);
+            for (const auto& c : entry.candidates) {
+                if (c.admin_state == AdminState::Down) continue;
+                has_active_route = true;
+                const auto found = std::find_if(books.begin(), books.end(), [&](const BookSlotView& v) {
+                    return v.venue == c.venue && v.order_entry_state == OrderEntryState::Ready &&
+                           v.market_data_state == MarketDataState::Live && v.instrument_state == InstrumentState::Trading &&
+                           v.fresh_at(now(books));
+                });
+                if (found != books.end()) return true;
+            }
+        }
+        return !has_active_route;
+    }
+};
+
+EmbeddedForwarder::EmbeddedForwarder(
+    CoreConfiguration configuration,
+    std::shared_ptr<const CandidateTable> candidates)
+    : impl_(std::make_unique<Impl>(
+          std::move(configuration),
+          candidates,
+          std::make_shared<DirectCoreTestWireIdentityFactory>(
+              candidates))) {}
+
+EmbeddedForwarder::EmbeddedForwarder(
+    CoreConfiguration configuration,
+    std::shared_ptr<const CandidateTable> candidates,
+    std::shared_ptr<const adapters::WireIdentityFactory>
+        input_wire_identity_factory)
+    : impl_(std::make_unique<Impl>(
+          std::move(configuration),
+          std::move(candidates),
+          std::move(input_wire_identity_factory))) {}
+
+EmbeddedForwarder::~EmbeddedForwarder() = default;
+EmbeddedForwarder::EmbeddedForwarder(EmbeddedForwarder&&) noexcept = default;
+EmbeddedForwarder& EmbeddedForwarder::operator=(EmbeddedForwarder&&) noexcept = default;
+
+AppliedTransaction EmbeddedForwarder::apply_borrowed(const CoreEvent& event) {
+    return impl_->apply(event, false);
+}
+
+ApplyResult EmbeddedForwarder::apply(const CoreEvent& event) {
+    const auto view = impl_->apply(event, true);
+    return {view.command_accepted, view.idempotent_replay, view.command_error,
+        {view.records.begin(), view.records.end()}, {view.effects.begin(), view.effects.end()},
+        {view.reports.begin(), view.reports.end()}, view.dispatch_attempt_id};
+}
+
+RouteTrace EmbeddedForwarder::trace(const ParentOrder& order) const {
+    return impl_->trace(order);
+}
+
+SorSnapshot EmbeddedForwarder::snapshot() const {
+    return impl_->snapshot();
+}
+
+std::vector<std::byte> EmbeddedForwarder::save_state() const {
+    Bytes result;
+    result.reserve(maximum_saved_state_size());
+    save_state_into(result);
+    return result;
+}
+
+void EmbeddedForwarder::save_state_into(Bytes& destination) const {
+    impl_->save_state_into(destination);
+}
+
+std::size_t EmbeddedForwarder::maximum_saved_state_size() const {
+    return impl_->maximum_saved_state_size();
+}
+
+std::size_t EmbeddedForwarder::completion_image_growth_bound() const noexcept {
+    return impl_->kernel->completion_image_growth_bound();
+}
+
+void EmbeddedForwarder::restore_state(const std::span<const std::byte> state) {
+    impl_->restore_state(state);
+}
+
+void EmbeddedForwarder::restore_committed_forwarding(std::span<const std::byte> state) {
+    impl_->restore_state(state, true);
+}
+
+void EmbeddedForwarder::begin_recovery() {
+    impl_->begin_recovery();
+}
+
+bool EmbeddedForwarder::recovery_consistent() const {
+    return impl_->recovery_consistent();
+}
+
+bool EmbeddedForwarder::child_terminal(ChildOrderId id) const noexcept {
+    const auto child = impl_->kernel->child(id);
+    return child && (child->state == ChildState::Filled || child->state == ChildState::Canceled ||
+                     child->state == ChildState::Rejected);
+}
+
+void EmbeddedForwarder::set_egress_credits(VenueId venue, std::uint32_t normal, std::uint32_t cancel) {
+    auto& c = impl_->connections.at(venue);
+    if (c.normal_credits == normal && c.cancel_credits == cancel) return;
+    if (c.credit_generation == std::numeric_limits<std::uint64_t>::max())
+        throw std::overflow_error("egress credit generation exhausted");
+    ++c.credit_generation;
+    c.normal_credits = normal;
+    c.cancel_credits = cancel;
+    for (auto& [instrument, books] : impl_->control) {
+        static_cast<void>(instrument);
+        for (auto& slot : books.views) {
+            if (slot.venue != venue) continue;
+            slot.tx_credit_generation = c.credit_generation;
+            slot.normal_tx_credits = normal;
+            slot.cancel_reserved_tx_credits = cancel;
+        }
+    }
+}
+
+}  // namespace sorx::detail

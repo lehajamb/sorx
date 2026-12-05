@@ -2,11 +2,11 @@
 
 The embedded `SorRuntime` makes order ownership durable before external effects escape. Recovery restores that ownership and asks what can be proved about every nonterminal child. A process restart, FIX reconnect, or fresh market snapshot does not make an uncertain order safe to resend elsewhere.
 
-This page describes the embedded filesystem journal and runtime. The appliance recorder, exact-frame permits, and bounded recovery ledgers are separate contracts described in [Appliance Execution Foundation](https://github.com/lehajamb/sorx/wiki/Appliance-Execution-Foundation).
+The embedded runtime commits each transition through one journal interface. The normal filesystem journal flushes a checksummed batch. An injected commit log can use a synchronously flushed file or caller-backed FRAM storage. The bounded log retains fragments until a commit marker establishes a complete recovery base. Native exact-frame authorization has its own [dispatch and recorder contract](https://github.com/lehajamb/sorx/wiki/Appliance-Execution-Foundation).
 
 ## What is durable
 
-Each accepted coordinator transition appends its deterministic records and a complete runtime state image as one logical batch. The runtime releases resulting effects and reports only after the journal commit. A successful `CommandReceipt` means validation, ingress sequencing, and durable acceptance; it does not mean the venue has acknowledged or filled an order.
+Each accepted coordinator transition commits its deterministic records with either a complete recovery image or a delta against the preceding image. A delta identifies both images by size and checksum. The runtime releases effects and reports after the commit. A successful `CommandReceipt` confirms durable acceptance. Venue acknowledgements and fills arrive separately.
 
 Before `poll_egress()` returns a dispatch, the runtime records `DispatchStarted`. Thus a crash after the caller obtains that effect is potentially after transmission even if the caller never reports its local outcome. Recovery must preserve that uncertainty.
 
@@ -25,9 +25,9 @@ This is a software durability contract using the filesystem and OS. It is not ev
 
 `RuntimeConfiguration` supplies `journal_path`, optional `checkpoint_path`, and a positive `checkpoint_interval_batches` (default 64). If no checkpoint path is provided, the runtime uses the journal path followed by `.checkpoint`. Use an application-owned durable directory and retain the matching validated configuration and profile identity.
 
-A missing checkpoint is normal. A present checkpoint must validate against the expected header and cannot be ahead of the journal's last record or batch. After loading it, the runtime applies later complete state-image records. A journal containing records but no usable complete runtime image is incompatible.
+A checkpoint must match the journal header and fall within its committed history. Startup replays later bases and deltas in commit order. An absent checkpoint starts replay at the journal's retained base. A missing base, mismatched delta, or incomplete final state prevents startup.
 
-Checkpoints accelerate replay. Failure to write a checkpoint after a committed batch does not invalidate that durable batch; the runtime retries checkpointing after a later batch. In contrast, journal append failure rolls the in-memory transition back, marks the runtime failed, and returns `JournalFailure` before releasing its effects.
+Checkpoints accelerate replay. A failed checkpoint write is retried after a later batch. A journal I/O failure rolls back the transition and stops forwarding. Normal capacity exhaustion returns `IngressSaturated`. The bounded recorder retains each base and its deltas until a replacement base commits. A queued new order holds space for its dispatch authorization. Cancels and execution accounting have reserved capacity.
 
 ## Replay rules
 
@@ -71,6 +71,8 @@ Adapters publish protocol-neutral `ReconciliationEvent` values containing a chil
 | Dispatch may have escaped, no definitive outcome | Child becomes `Ambiguous`, parent is suspended, and outstanding quantity/risk remain owned |
 | Definite working state | Retain the working child and account its known fills; do not allocate its remaining quantity to another venue |
 | Definite terminal result | Apply final cumulative fills and release only the remaining reservation allowed by that result |
+
+For a working child, each accounted fill moves its quantity from open exposure to cumulative fills. A five-lot child with three confirmed lots filled has two lots reserved. Restart restores both quantities. An ambiguous dispatch retains every unconfirmed lot until the venue outcome is reconciled.
 
 The MockX adapter has no order-status query. Its conservative helper classifies only `Prepared` as definitely unsent; all other nonterminal children remain unresolved. A `Working` or `CancelPending` state recovered from local disk is not, by itself, current venue evidence. See [MockX and QuickFIX Integration](https://github.com/lehajamb/sorx/wiki/MockX-and-QuickFIX-Integration).
 

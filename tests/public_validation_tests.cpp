@@ -7,7 +7,7 @@
 #include "sorx/config.hpp"
 #include "sorx/order_core.hpp"
 #include "sorx/route_rib.hpp"
-#include "sorx/routing_policy.hpp"
+#include "route_test_fixture.hpp"
 #include "sorx/runtime.hpp"
 #include "sorx/runtime_queues.hpp"
 #include "sorx/transcript.hpp"
@@ -176,7 +176,8 @@ static_assert(contiguous_from(
     sorx::CommandError::OpenParentLimit,
     sorx::CommandError::JournalFailure,
     sorx::CommandError::IngressSaturated,
-    sorx::CommandError::RecoveryInProgress));
+    sorx::CommandError::RecoveryInProgress,
+    sorx::CommandError::AlgorithmUnassigned));
 static_assert(contiguous_from(
     0U,
     sorx::ReconciliationDisposition::DefinitelyUnsent,
@@ -264,7 +265,8 @@ static_assert(contiguous_from(
     sorx::RouteRejectReason::NoEligibleCandidate,
     sorx::RouteRejectReason::NoExecutableLiquidity,
     sorx::RouteRejectReason::PassiveMarketable,
-    sorx::RouteRejectReason::PassiveFullQuantityUnavailable));
+    sorx::RouteRejectReason::PassiveFullQuantityUnavailable,
+    sorx::RouteRejectReason::AlgorithmUnassigned));
 static_assert(contiguous_from(
     0U,
     sorx::RemainderReason::None,
@@ -403,9 +405,10 @@ void route_and_policy_reject_invalid_enums() {
     parent.quantity = sorx::Quantity{1U};
     parent.limit_price = sorx::Price{100};
     parent.intent = sorx::RoutingIntent::AggressiveIOC;
-    const auto decision = sorx::RoutingPolicy::aggressive_ioc(
+    const auto decision = sorx::test::plan(
         parent, *candidates, {}, 1U);
-    assert(decision.reject_reason == sorx::RouteRejectReason::InvalidParent);
+    assert(decision.status == sorx::dataplane::PlanStatus::HardRejected);
+    assert(decision.hard_error == sorx::CommandError::InvalidCommand);
     assert(!decision.accepted());
 }
 

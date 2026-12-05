@@ -5,7 +5,7 @@
 
 #include "sorx/book_view.hpp"
 #include "sorx/route_rib.hpp"
-#include "sorx/routing_policy.hpp"
+#include "route_test_fixture.hpp"
 #include "sorx/types.hpp"
 
 #include <cstdint>
@@ -21,7 +21,6 @@ namespace {
 
 using sorx::AdminState;
 using sorx::CandidateExclusionReason;
-using sorx::CandidateRuntimeView;
 using sorx::EgressState;
 using sorx::InstrumentId;
 using sorx::InstrumentState;
@@ -32,10 +31,9 @@ using sorx::ParentOrderId;
 using sorx::Price;
 using sorx::Quantity;
 using sorx::RouteConfig;
-using sorx::RouteDecision;
+using sorx::dataplane::RoutePlan;
 using sorx::RouteRib;
 using sorx::RoutingIntent;
-using sorx::RoutingPolicy;
 using sorx::Side;
 using sorx::VenueCapabilities;
 using sorx::VenueId;
@@ -100,19 +98,9 @@ using sorx::VenueId;
     return value;
 }
 
-[[nodiscard]] CandidateRuntimeView runtime(sorx::md::BookView value) {
-    return CandidateRuntimeView{
-        value.venue,
-        500 + value.venue.value(),
-        std::move(value),
-        MarketDataState::Live,
-        OrderEntryState::Ready,
-        EgressState::Ready,
-        InstrumentState::Trading,
-        true,
-        true,
-        true,
-    };
+[[nodiscard]] sorx::dataplane::BookSlotView runtime(sorx::md::BookView value) {
+    const auto generation = 500 + value.venue.value();
+    return sorx::test::live_slot(std::move(value), generation);
 }
 
 [[nodiscard]] std::shared_ptr<const sorx::CandidateTable> table(
@@ -141,10 +129,10 @@ using sorx::VenueId;
 }
 
 [[nodiscard]] bool excluded_for(
-    const RouteDecision& decision,
+    const sorx::dataplane::RoutePlan& decision,
     const VenueId venue,
     const CandidateExclusionReason reason) {
-    for (const auto& exclusion : decision.exclusions) {
+    for (const auto& exclusion : decision.candidate_exclusions()) {
         if (exclusion.venue == venue && exclusion.reason == reason) {
             return true;
         }
@@ -264,47 +252,47 @@ void aggressive_sweep_and_tie_tests() {
         runtime(book(3, {}, {{101, 2}})),
     };
 
-    const auto decision = RoutingPolicy::aggressive_ioc(
+    const auto decision = sorx::test::plan(
         parent(Side::Buy, 12, 102),
         *candidates,
         views,
-        3);
+        3).plan;
     assert(decision.accepted());
     assert(decision.fully_allocated());
-    assert(decision.allocations.size() == 3);
-    assert(decision.allocations[0].venue == VenueId{2});
-    assert(decision.allocations[0].quantity == Quantity{5});
-    assert(decision.allocations[0].limit_price == Price{100});
-    assert(decision.allocations[1].venue == VenueId{1});
-    assert(decision.allocations[1].quantity == Quantity{5});
-    assert(decision.allocations[1].limit_price == Price{102});
-    assert(decision.allocations[2].venue == VenueId{3});
-    assert(decision.allocations[2].quantity == Quantity{2});
-    assert(decision.allocations[0].book_version.view_generation == 102);
-    assert(decision.risk_generation == 0U);
-    assert(decision.candidate_pins.size() == 3U);
-    assert(decision.candidate_pins[0].venue == VenueId{1});
-    assert(decision.candidate_pins[0].adjacency_generation == 501U);
-    assert(decision.candidate_pins[0].book_version.has_value());
-    assert(decision.candidate_pins[0].book_version->view_generation == 101U);
-    assert(decision.candidate_pins[1].venue == VenueId{2});
-    assert(decision.candidate_pins[1].book_version->view_generation == 102U);
-    assert(decision.candidate_pins[2].venue == VenueId{3});
-    assert(decision.candidate_pins[2].book_version->view_generation == 103U);
+    assert(decision.child_allocations().size() == 3);
+    assert(decision.child_allocations()[0].venue == VenueId{2});
+    assert(decision.child_allocations()[0].quantity == Quantity{5});
+    assert(decision.child_allocations()[0].limit_price == Price{100});
+    assert(decision.child_allocations()[1].venue == VenueId{1});
+    assert(decision.child_allocations()[1].quantity == Quantity{5});
+    assert(decision.child_allocations()[1].limit_price == Price{102});
+    assert(decision.child_allocations()[2].venue == VenueId{3});
+    assert(decision.child_allocations()[2].quantity == Quantity{2});
+    assert(decision.child_allocations()[0].book_version.view_generation == 102);
+    assert(decision.risk_generation == sorx::RiskConfiguration{}.generation);
+    assert(decision.pins().size() == 3U);
+    assert(decision.pins()[0].market.venue == VenueId{1});
+    assert(decision.pins()[0].market.adjacency_generation == 501U);
+    assert(decision.pins()[0].market.book_version.has_value());
+    assert(decision.pins()[0].market.book_version->view_generation == 101U);
+    assert(decision.pins()[1].market.venue == VenueId{2});
+    assert(decision.pins()[1].market.book_version->view_generation == 102U);
+    assert(decision.pins()[2].market.venue == VenueId{3});
+    assert(decision.pins()[2].market.book_version->view_generation == 103U);
 
     const auto sell_candidates = table({route(1), route(2)});
     const std::vector sell_views{
         runtime(book(1, {{101, 1}}, {})),
         runtime(book(2, {{102, 1}}, {})),
     };
-    const auto sell = RoutingPolicy::aggressive_ioc(
+    const auto sell = sorx::test::plan(
         parent(Side::Sell, 2, 100),
         *sell_candidates,
         sell_views,
-        2);
+        2).plan;
     assert(sell.fully_allocated());
-    assert(sell.allocations[0].venue == VenueId{2});
-    assert(sell.allocations[1].venue == VenueId{1});
+    assert(sell.child_allocations()[0].venue == VenueId{2});
+    assert(sell.child_allocations()[1].venue == VenueId{1});
 }
 
 void aggressive_constraints_tests() {
@@ -313,16 +301,16 @@ void aggressive_constraints_tests() {
         runtime(book(1, {}, {{100, 1}, {103, 4}})),
         runtime(book(2, {}, {{101, 10}})),
     };
-    const auto maximum = RoutingPolicy::aggressive_ioc(
+    const auto maximum = sorx::test::plan(
         parent(Side::Buy, 5, 103),
         *max_candidates,
         max_views,
-        1);
+        1).plan;
     assert(maximum.fully_allocated());
-    assert(maximum.allocations.size() == 1);
-    assert(maximum.allocations[0].venue == VenueId{1});
-    assert(maximum.allocations[0].quantity == Quantity{5});
-    assert(maximum.allocations[0].limit_price == Price{103});
+    assert(maximum.child_allocations().size() == 1);
+    assert(maximum.child_allocations()[0].venue == VenueId{1});
+    assert(maximum.child_allocations()[0].quantity == Quantity{5});
+    assert(maximum.child_allocations()[0].limit_price == Price{103});
     assert(excluded_for(
         maximum,
         VenueId{2},
@@ -332,11 +320,11 @@ void aggressive_constraints_tests() {
     capped_route.allocation_cap = Quantity{2};
     const auto capped_candidates = table({capped_route});
     const std::vector capped_views{runtime(book(1, {}, {{100, 5}}))};
-    const auto capped = RoutingPolicy::aggressive_ioc(
+    const auto capped = sorx::test::plan(
         parent(Side::Buy, 5, 100),
         *capped_candidates,
         capped_views,
-        1);
+        1).plan;
     assert(capped.allocated == Quantity{2});
     assert(capped.remainder == Quantity{3});
     assert(capped.remainder_reason == sorx::RemainderReason::VenueAllocationCaps);
@@ -345,24 +333,24 @@ void aggressive_constraints_tests() {
     const std::vector truncated_views{
         runtime(book(1, {}, {{100, 2}}, true)),
     };
-    const auto truncated = RoutingPolicy::aggressive_ioc(
+    const auto truncated = sorx::test::plan(
         parent(Side::Buy, 5, 100),
         *truncated_candidates,
         truncated_views,
-        1);
+        1).plan;
     assert(truncated.allocated == Quantity{2});
     assert(truncated.remainder == Quantity{3});
     assert(truncated.observed_truncated_depth);
     assert(truncated.remainder_reason == sorx::RemainderReason::TruncatedDepthUnknown);
 
     auto unavailable_view = runtime(book(1, {}, {{100, 5}}));
-    unavailable_view.feed_sufficiently_fresh = false;
+    unavailable_view.maximum_quote_age_ns = 1;
     const std::vector unavailable_views{unavailable_view};
-    const auto unavailable = RoutingPolicy::aggressive_ioc(
+    const auto unavailable = sorx::test::plan(
         parent(Side::Buy, 5, 100),
         *truncated_candidates,
         unavailable_views,
-        1);
+        1).plan;
     assert(!unavailable.accepted());
     assert(unavailable.reject_reason == sorx::RouteRejectReason::NoEligibleCandidate);
     assert(excluded_for(
@@ -376,15 +364,15 @@ void aggressive_exact_conversion_test() {
     converted.quantity_conversion = *sorx::RationalConversion::create(2, 3);
     const auto candidates = table({converted});
     const std::vector views{runtime(book(1, {}, {{100, 5}}))};
-    const auto decision = RoutingPolicy::aggressive_ioc(
+    const auto decision = sorx::test::plan(
         parent(Side::Buy, 5, 100),
         *candidates,
         views,
-        1);
+        1).plan;
     assert(decision.accepted());
     assert(decision.allocated == Quantity{3});
     assert(decision.remainder == Quantity{2});
-    assert(decision.allocations[0].venue_quantity == Quantity{2});
+    assert(decision.child_allocations()[0].venue_quantity == Quantity{2});
     assert(decision.remainder_reason == sorx::RemainderReason::InexactConversion);
 }
 
@@ -399,16 +387,16 @@ void passive_tests() {
         runtime(book(2, {{99, 1}}, {{101, 1}})),
         runtime(book(3, {{99, 1}}, {{101, 1}})),
     };
-    const auto decision = RoutingPolicy::passive_gtc(
+    const auto decision = sorx::test::plan(
         parent(Side::Buy, 20, 100, RoutingIntent::PassiveGTC),
         *candidates,
-        views);
+        views).plan;
     assert(decision.accepted());
     assert(decision.fully_allocated());
-    assert(decision.allocations.size() == 1);
-    assert(decision.allocations[0].venue == VenueId{3});
-    assert(decision.allocations[0].quantity == Quantity{20});
-    assert(decision.allocations[0].limit_price == Price{100});
+    assert(decision.child_allocations().size() == 1);
+    assert(decision.child_allocations()[0].venue == VenueId{3});
+    assert(decision.child_allocations()[0].quantity == Quantity{20});
+    assert(decision.child_allocations()[0].limit_price == Price{100});
 
     auto non_passive = route(1);
     non_passive.capabilities.passive_gtc = false;
@@ -417,13 +405,13 @@ void passive_tests() {
         runtime(book(1, {}, {{99, 1}})),
         runtime(book(2, {}, {{101, 1}})),
     };
-    const auto marketable = RoutingPolicy::passive_gtc(
+    const auto marketable = sorx::test::plan(
         parent(Side::Buy, 5, 100, RoutingIntent::PassiveGTC),
         *market_candidates,
-        market_views);
+        market_views).plan;
     assert(!marketable.accepted());
     assert(marketable.reject_reason == sorx::RouteRejectReason::PassiveMarketable);
-    assert(marketable.allocations.empty());
+    assert(marketable.child_allocations().empty());
 
     auto small_one = route(1);
     auto small_two = route(2);
@@ -434,14 +422,14 @@ void passive_tests() {
         runtime(book(1, {}, {{101, 1}})),
         runtime(book(2, {}, {{101, 1}})),
     };
-    const auto too_large = RoutingPolicy::passive_gtc(
+    const auto too_large = sorx::test::plan(
         parent(Side::Buy, 5, 100, RoutingIntent::PassiveGTC),
         *small_candidates,
-        small_views);
+        small_views).plan;
     assert(!too_large.accepted());
     assert(too_large.reject_reason ==
            sorx::RouteRejectReason::PassiveFullQuantityUnavailable);
-    assert(too_large.allocations.empty());
+    assert(too_large.child_allocations().empty());
 }
 
 }  // namespace

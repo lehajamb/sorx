@@ -94,6 +94,7 @@ std::uint64_t unstable_identity_calls{};
     instrument.maximum_open_parents = 100U;
     instrument.maximum_open_children = 100U;
     instrument.maximum_gross_outstanding = Quantity{10'000U};
+    output.algorithms.push_back({instrument.instrument, RoutingAlgorithm::PricePriority});
     output.risk.instruments.push_back(instrument);
     output.risk.venues.push_back(VenueRiskLimit{
         kVenueOne, true, Quantity{10'000U}});
@@ -234,12 +235,41 @@ void test_book_publisher() {
     assert(publisher.generation() == kPublications);
 }
 
+void test_configured_fib_publication() {
+    RouteRib rib;
+    std::vector<RouteValidationError> errors;
+    assert(rib.replace_all({route(kVenueOne, 1U), route(kVenueTwo, 2U)}, errors));
+    FibCompiler compiler;
+    const auto initial = compiler.compile(rib);
+    RouteKernel kernel(configuration(), *initial, WireIdentityMode::ReferenceGeneric);
+    const std::array views{live_view(kVenueOne, Price{100}, Quantity{4U}),
+                           live_view(kVenueTwo, Price{101}, Quantity{6U})};
+    const ParentOrder order{ParentOrderId{1}, kInstrument, Side::Buy, Quantity{3},
+                            Price{101}, RoutingIntent::AggressiveIOC};
+    const auto before = kernel.plan(order, views, 1'050);
+    assert(before.accepted() && before.plan.allocations[0].venue == kVenueOne);
+    assert(kernel.publish_candidates(*initial));
+    assert(rib.set_admin(kVenueOne, AdminState::Down));
+    const auto changed = compiler.compile(rib);
+    assert(kernel.publish_candidates(*changed));
+    assert(kernel.commit(before.plan, views, 1'050).status ==
+           CommitStatus::CandidateGenerationMismatch);
+    assert(!kernel.plan(order, {}, 1'050).accepted());
+    assert(kernel.candidate_table_generation() == changed->generation());
+    const auto after = kernel.plan(order, views, 1'050);
+    assert(after.accepted() && after.plan.allocations[0].venue == kVenueTwo);
+    assert(!kernel.publish_candidates(*initial));
+    assert(rib.replace_all({route(kVenueOne, 1U)}, errors));
+    assert(!kernel.publish_candidates(*compiler.compile(rib)));
+    assert(kernel.candidate_table_generation() == changed->generation());
+    assert(kernel.commit(after.plan, views, 1'050).committed());
+}
+
 void test_route_kernel() {
     const auto candidates = candidate_table();
     RouteKernel kernel(
         configuration(),
         *candidates,
-        AdaptivePolicyMode::Optional,
         WireIdentityMode::ReferenceGeneric);
     std::array<BookSlotView, 2U> views{
         live_view(kVenueOne, Price{100}, Quantity{4U}),
@@ -370,7 +400,6 @@ void test_required_wire_identity_and_collision_gate() {
         RouteKernel incomplete(
             configuration(),
             *candidates,
-            AdaptivePolicyMode::Optional,
             WireIdentityMode::RequireRegistered,
             incomplete_bindings);
         static_cast<void>(incomplete);
@@ -395,7 +424,6 @@ void test_required_wire_identity_and_collision_gate() {
     RouteKernel kernel(
         configuration(),
         *candidates,
-        AdaptivePolicyMode::Optional,
         WireIdentityMode::RequireRegistered,
         bindings);
     const PlanResult planned = kernel.plan(first, views, 1'050U);
@@ -410,7 +438,8 @@ void test_required_wire_identity_and_collision_gate() {
     assert(collision.wire_identity_status ==
            WireIdentityPlanStatus::InvalidOutput);
     assert(kernel.release_child(first.id, kVenueOne) == ReleaseStatus::Released);
-    assert(kernel.plan(second, views, 1'053U).accepted());
+    // Late reports for the terminal child still carry this session's original identity.
+    assert(kernel.plan(second, views, 1'053U).status == PlanStatus::WireIdentityRejected);
 
     unstable_identity_calls = 0U;
     const std::array unstable_bindings{
@@ -422,7 +451,6 @@ void test_required_wire_identity_and_collision_gate() {
     RouteKernel unstable(
         configuration(),
         *candidates,
-        AdaptivePolicyMode::Optional,
         WireIdentityMode::RequireRegistered,
         unstable_bindings);
     const PlanResult unstable_plan = unstable.plan(first, views, 1'060U);
@@ -431,12 +459,59 @@ void test_required_wire_identity_and_collision_gate() {
            CommitStatus::WireIdentityMismatch);
 }
 
+void test_committed_checkpoint_keeps_uncertain_child() {
+    const auto candidates = candidate_table();
+    const auto instance = [&] {
+        return RouteKernel(configuration(), *candidates,
+                           WireIdentityMode::ReferenceGeneric);
+    };
+    auto active = instance();
+    const ParentOrder request{ParentOrderId{27}, kInstrument, Side::Buy,
+                              Quantity{12}, Price{101}, RoutingIntent::AggressiveIOC};
+    std::array views{live_view(kVenueOne, Price{100}, Quantity{4}),
+                     live_view(kVenueTwo, Price{101}, Quantity{6})};
+    const auto plan = active.plan(request, views, 1050);
+    assert(plan.accepted() && plan.plan.allocated == Quantity{10});
+    assert(active.commit(plan.plan, views, 1060).committed());
+    const auto id = plan.plan.planned_children[0].child_order_id;
+    const auto attempt = active.begin_dispatch(id, adapters::DispatchAttemptKind::New);
+    assert(attempt != 0);
+    const auto committed = active.save_state();
+    auto restarted = instance();
+    restarted.restore_state(committed);
+    assert(restarted.save_state() == committed);
+    const auto started = restarted.child(id);
+    assert(started && started->wire_identity == plan.plan.planned_children[0].wire_identity);
+    assert(started->venue == plan.plan.allocations[0].venue && started->dispatch_pending);
+    assert(started->venue_session_epoch == plan.plan.planned_children[0].venue_session_epoch);
+    const auto restored_parent = restarted.parent(request.id);
+    assert(restored_parent && restored_parent->remainder == Quantity{2});
+    assert(restarted.instrument_counters(kInstrument).gross_outstanding == Quantity{10});
+    bool rejected = false;
+    try { restarted.restore_state(std::span(committed).first(committed.size() - 1)); }
+    catch (const std::runtime_error&) { rejected = true; }
+    assert(rejected && restarted.save_state() == committed);
+    restarted.resume_recovery();
+    assert(restarted.child(id)->state == ChildState::Ambiguous);
+    assert(restarted.parent(request.id)->state == ParentState::Suspended);
+    assert(restarted.unreconciled_child_count() == 2);
+    assert(!restarted.complete_recovery());
+    assert(restarted.venue_counters(started->venue).outstanding == started->quantity);
+    const auto second_crash = restarted.save_state();
+    auto again = instance();
+    again.restore_state(second_crash);
+    again.resume_recovery();
+    assert(again.save_state() == second_crash);
+}
+
 }  // namespace
 
 int main() {
+    test_configured_fib_publication();
     test_spsc_ring();
     test_book_publisher();
     test_route_kernel();
     test_required_wire_identity_and_collision_gate();
+    test_committed_checkpoint_keeps_uncertain_child();
     return 0;
 }

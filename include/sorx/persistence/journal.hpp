@@ -108,6 +108,13 @@ struct RecordInput {
     ByteBuffer payload;
 };
 
+struct RecordView {
+    RecordType type{};
+    std::uint16_t version{1U};
+    std::uint64_t core_ingress_sequence{};
+    std::span<const std::byte> payload;
+};
+
 struct JournalRecord {
     RecordType type{};
     std::uint16_t version{};
@@ -149,6 +156,7 @@ public:
     Journal& operator=(Journal&&) noexcept;
 
     [[nodiscard]] BatchCommit append_batch(std::span<const RecordInput> records);
+    [[nodiscard]] BatchCommit append_views(std::span<const RecordView> records);
     [[nodiscard]] ReplayResult replay() const;
 
     [[nodiscard]] const std::filesystem::path& path() const noexcept;
@@ -166,6 +174,19 @@ struct Checkpoint {
     std::uint64_t last_record_id{};
     std::uint64_t last_batch_id{};
     ByteBuffer payload;
+};
+
+// A single writer retains the paths and immutable prefix between checkpoints.
+class CheckpointWriter final {
+public:
+    CheckpointWriter(std::filesystem::path path, const JournalHeader& header);
+    void write(std::uint64_t last_record_id, std::uint64_t last_batch_id, std::span<const std::byte> payload);
+
+private:
+    std::filesystem::path path_;
+    std::filesystem::path temporary_;
+    std::filesystem::path parent_;
+    ByteBuffer prefix_;
 };
 
 class CheckpointStore {

@@ -558,7 +558,14 @@ void cross_venue_ioc_and_feed_isolation(
         mockx_wire_factory(validated)};
     ReportSink sink;
     runtime.set_report_sink(sink);
-    prime_runtime(runtime, first_live, second_live);
+    assert(runtime.publish(OrderEntrySessionEvent{venue_one, 1, OrderEntryState::Ready}));
+    publish_book(runtime, first_live);
+    assert(runtime.complete_recovery());
+    const auto only_first = runtime.trace(aggressive_order(90'000U, 1U, 101));
+    assert(only_first.decision.allocations.size() == 1U);
+    assert(only_first.decision.allocations.front().venue == venue_one);
+    assert(runtime.publish(OrderEntrySessionEvent{venue_two, 1, OrderEntryState::Ready}));
+    publish_book(runtime, second_live);
 
     constexpr ParentOrderId parent_id{1U};
     const auto receipt = runtime.submit(aggressive_order(1U, 10U, 101));

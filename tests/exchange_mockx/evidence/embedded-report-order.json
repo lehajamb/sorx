@@ -1,0 +1,82 @@
+{
+  "source_commit": "83ab38bfe3db5b067f1119dfcab93213adbb7850",
+  "mockx_commit": "50436ddb2bbe1c7de187dc88f6431ce463158d53",
+  "runner_sha256": "851d4569e19b1ab53b386c1532a0c87690a6e76f3105b041b0411f2154708e8b",
+  "command": "python tests/exchange_mockx/report_order.py --runner <baseline-runner> --output <new-evidence-directory>",
+  "terminal_reports_in_committed_ingress_order": {
+    "A_first": [
+      {
+        "venue": "A",
+        "session": 1,
+        "ClOrdID": "SXN1-1-2",
+        "ExecID": "G00000001-E00000004",
+        "ingress": 42
+      },
+      {
+        "venue": "B",
+        "session": 2,
+        "ClOrdID": "SXN2-1-1",
+        "ExecID": "G00000001-E00000006",
+        "ingress": 46
+      }
+    ],
+    "B_first": [
+      {
+        "venue": "B",
+        "session": 2,
+        "ClOrdID": "SXN2-1-1",
+        "ExecID": "G00000001-E00000006",
+        "ingress": 43
+      },
+      {
+        "venue": "A",
+        "session": 1,
+        "ClOrdID": "SXN1-1-2",
+        "ExecID": "G00000001-E00000004",
+        "ingress": 46
+      }
+    ]
+  },
+  "common_result": {
+    "parents": [
+      {
+        "id": "1",
+        "requested": "7",
+        "filled": "6",
+        "remainder": "1",
+        "open_risk": "0",
+        "state": "Canceled"
+      }
+    ],
+    "children": [
+      {
+        "venue": "B",
+        "id": "1",
+        "parent": "1",
+        "wire": "SXN2-1-1",
+        "ordered": "4",
+        "filled": "4",
+        "risk": "0",
+        "state": "Filled"
+      },
+      {
+        "venue": "A",
+        "id": "2",
+        "parent": "1",
+        "wire": "SXN1-1-2",
+        "ordered": "2",
+        "filled": "2",
+        "risk": "0",
+        "state": "Filled"
+      }
+    ],
+    "economics": [
+      {
+        "parent": "1",
+        "quantity": "0.006",
+        "notional": "0.59700",
+        "vwap": "99.50"
+      }
+    ]
+  }
+}

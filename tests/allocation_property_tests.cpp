@@ -3,7 +3,7 @@
 #endif
 #include <cassert>
 
-#include "sorx/routing_policy.hpp"
+#include "route_test_fixture.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -98,35 +98,25 @@ md::BookView book(
     return value;
 }
 
-CandidateRuntimeView runtime(md::BookView value) {
-    return CandidateRuntimeView{
-        value.venue,
-        value.view_generation,
-        std::move(value),
-        MarketDataState::Live,
-        OrderEntryState::Ready,
-        EgressState::Ready,
-        InstrumentState::Trading,
-        true,
-        true,
-        true,
-    };
+sorx::dataplane::BookSlotView runtime(sorx::md::BookView value) {
+    const auto generation = value.view_generation;
+    return sorx::test::live_slot(std::move(value), generation);
 }
 
 void assert_same_allocations(
-    const RouteDecision& lhs,
-    const RouteDecision& rhs) {
+    const sorx::dataplane::RoutePlan& lhs,
+    const sorx::dataplane::RoutePlan& rhs) {
     assert(lhs.candidate_table_generation ==
            rhs.candidate_table_generation);
     assert(lhs.allocated == rhs.allocated);
     assert(lhs.remainder == rhs.remainder);
     assert(lhs.remainder_reason == rhs.remainder_reason);
     assert(lhs.reject_reason == rhs.reject_reason);
-    assert(lhs.allocations.size() == rhs.allocations.size());
+    assert(lhs.child_allocations().size() == rhs.child_allocations().size());
     for (std::size_t index = 0U;
-         index < lhs.allocations.size();
+         index < lhs.child_allocations().size();
          ++index) {
-        assert(lhs.allocations[index] == rhs.allocations[index]);
+        assert(lhs.child_allocations()[index] == rhs.child_allocations()[index]);
     }
 }
 
@@ -136,7 +126,7 @@ int main() {
     DeterministicGenerator random;
     for (std::size_t scenario = 0U; scenario < 500U; ++scenario) {
         std::vector<RouteConfig> routes;
-        std::vector<CandidateRuntimeView> views;
+        std::vector<sorx::dataplane::BookSlotView> views;
         std::vector<std::uint64_t> caps;
         for (std::uint32_t venue = 1U; venue <= 4U; ++venue) {
             const std::uint64_t cap = random.between(1U, 60U);
@@ -169,18 +159,18 @@ int main() {
         };
         const std::size_t maximum_venues =
             static_cast<std::size_t>(random.between(1U, 4U));
-        const RouteDecision decision =
-            RoutingPolicy::aggressive_ioc(
-                parent, *candidates, views, maximum_venues);
-        const RouteDecision repeated =
-            RoutingPolicy::aggressive_ioc(
-                parent, *candidates, views, maximum_venues);
+        const sorx::dataplane::RoutePlan decision =
+            sorx::test::plan(
+                parent, *candidates, views, maximum_venues).plan;
+        const sorx::dataplane::RoutePlan repeated =
+            sorx::test::plan(
+                parent, *candidates, views, maximum_venues).plan;
         assert_same_allocations(decision, repeated);
         assert(decision.accepted());
 
         std::uint64_t sum = 0U;
         std::set<VenueId> selected;
-        for (const auto& allocation : decision.allocations) {
+        for (const auto& allocation : decision.child_allocations()) {
             assert(selected.insert(allocation.venue).second);
             assert(allocation.quantity.units != 0U);
             assert(allocation.quantity.units <=

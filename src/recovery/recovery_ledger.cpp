@@ -16,7 +16,7 @@ namespace {
 
 inline constexpr std::uint32_t kCheckpointMagic = 0x53525243U;  // SRRC
 inline constexpr std::size_t kCheckpointFooterBytes = 36U;
-static_assert(fastpath::kDispatchRecordVersion == 1U);
+static_assert(fastpath::kDispatchRecordVersion == 2U);
 
 template <typename T>
 [[nodiscard]] std::unique_ptr<T[]> alloc_array(const std::size_t count) {
@@ -793,7 +793,8 @@ struct DecodedDispatch final {
         md::BookVersion book_version{};
         std::uint64_t child_id{};
         std::uint8_t wire_size{};
-        std::span<const std::byte> wire;
+        std::span<const std::byte> wire, cancel_wire;
+        auto& cancel = child.reservation.cancel_wire;
         if (!reader.u32(venue) || !reader.u64(quantity) ||
             !reader.i64(limit) || !reader.u64(venue_quantity) ||
             !reader.i64(venue_limit) || !reader.u32(allocation_order) ||
@@ -806,6 +807,7 @@ struct DecodedDispatch final {
             !reader.u64(child.reservation.dispatch_attempt_id) ||
             !reader.u8(wire_size) || wire_size == 0U ||
             wire_size > child.wire_identity.bytes.size() || !reader.bytes(wire_size, wire) ||
+            !reader.u8(cancel.size) || cancel.size > cancel.bytes.size() || !reader.bytes(cancel.size, cancel_wire) ||
             !reader.u64(child.reservation.tx_credit_generation) ||
             !reader.u64(child.reservation.throttle_generation) ||
             !reader.u16(child.reservation.normal_tx_credit_delta) ||
@@ -816,6 +818,11 @@ struct DecodedDispatch final {
         child.reservation.child_order_id = ChildOrderId{child_id};
         child.reservation.venue = VenueId{venue};
         child.reservation.remaining_quantity = Quantity{quantity};
+        child.reservation.ordered = Quantity{quantity};
+        std::copy(cancel_wire.begin(), cancel_wire.end(), cancel.bytes.begin());
+        child.reservation.venue_ordered = Quantity{venue_quantity};
+        child.reservation.limit_price = Price{limit};
+        child.reservation.venue_limit_price = Price{venue_limit};
         child.wire_identity.size = wire_size;
         std::copy(wire.begin(), wire.end(), child.wire_identity.bytes.begin());
         const PinState* const pin = find_pin(decoded, child.reservation.venue);
@@ -863,6 +870,7 @@ struct DecodedDispatch final {
     const auto instrument_after = checked_add(
         decoded.route.instrument_outstanding_before, Quantity{allocated});
     const auto parent_total = checked_add(Quantity{allocated}, Quantity{remainder});
+    decoded.route.remainder = Quantity{remainder};
     return decoded.immediate_remainder_release == Quantity{remainder} &&
            reader.done() && summed == Quantity{allocated} && instrument_after &&
            *instrument_after == decoded.route.instrument_outstanding_after &&
@@ -980,7 +988,7 @@ struct DecodedDispatch final {
         intent.children[index] = fastpath::DispatchCommitIntentChild{
             child.reservation.venue.value(),
             child.reservation.remaining_quantity.units,
-            recorder::crc32c({child.frame.data(), child.frame_size}),
+            fastpath::dispatch_child_binding_crc({child.frame.data(), child.frame_size}, child.reservation.cancel_wire.value()),
         };
     }
     std::array<std::byte, recorder::kMaximumCommitIntentBytes> storage{};
@@ -1072,9 +1080,9 @@ struct RecoveryLedger::Impl final {
     bool checkpoint_restored{};
     bool recovery_completed{};
 
-    Impl(risk::RiskKernel& account_risk, dataplane::RouteKernel& routing,
+    Impl(dataplane::RouteKernel& routing,
         const RecoveryConfiguration& supplied)
-        : risk_kernel(&account_risk), route_kernel(&routing), configuration(supplied),
+        : risk_kernel(routing.account_risk()), route_kernel(&routing), configuration(supplied),
           parents(alloc_array<ParentEntry>(supplied.active_parent_capacity)),
           restore_parents(alloc_array<ParentEntry>(supplied.active_parent_capacity)),
           replay(alloc_array<ReplayEntry>(supplied.replay_dedupe_capacity)),
@@ -1092,7 +1100,8 @@ struct RecoveryLedger::Impl final {
         const bool nonempty_anchor = supplied.replay_anchor.through_commit_seq != 0U &&
             supplied.replay_anchor.producer_sequence_high_water != 0U &&
             !all_zero(supplied.replay_anchor.chain_hash);
-        const risk::RiskKernelMetadata risk_metadata = account_risk.metadata();
+        if (!risk_kernel) return;
+        const risk::RiskKernelMetadata risk_metadata = risk_kernel->metadata();
         if (supplied.active_parent_capacity == 0U || supplied.active_parent_capacity >
                 dataplane::kMaximumActiveParents || supplied.replay_dedupe_capacity == 0U ||
             supplied.risk_account_capacity == 0U || supplied.risk_client_capacity == 0U ||
@@ -1107,7 +1116,7 @@ struct RecoveryLedger::Impl final {
             risk_metadata.configuration_generation != supplied.configuration_generation) {
             return;
         }
-        const bool risk_started = account_risk.begin_recovery();
+        const bool risk_started = risk_kernel->begin_recovery();
         const bool route_started = routing.begin_recovery();
         ready = risk_started && route_started;
         fail_stopped = !ready && (risk_started || route_started);
@@ -1218,9 +1227,8 @@ struct RecoveryLedger::Impl final {
     }
 };
 
-RecoveryLedger::RecoveryLedger(risk::RiskKernel& account_risk,
-    dataplane::RouteKernel& route_kernel, const RecoveryConfiguration configuration)
-    : impl_(std::make_unique<Impl>(account_risk, route_kernel, configuration)) {}
+RecoveryLedger::RecoveryLedger(dataplane::RouteKernel& route_kernel, const RecoveryConfiguration configuration)
+    : impl_(std::make_unique<Impl>(route_kernel, configuration)) {}
 
 RecoveryLedger::~RecoveryLedger() = default;
 RecoveryLedger::RecoveryLedger(RecoveryLedger&&) noexcept = default;
@@ -1469,6 +1477,7 @@ RecoveryLedger::apply_recovered_fill(const ParentOrderId parent, const ChildOrde
         return result;
     }
     recovered.remaining_quantity.units -= filled_quantity.units;
+    impl_->parents[parent_slot].route.filled.units += filled_quantity.units;
     const auto remaining_notional = checked_notional(
         impl_->parents[parent_slot].route.parent.limit_price, recovered.remaining_quantity);
     if (!remaining_notional) {
@@ -1624,8 +1633,8 @@ std::size_t RecoveryLedger::checkpoint_size_required()
         return 0U;
     }
     constexpr std::size_t header_bytes = 173U;
-    constexpr std::size_t parent_bytes = 32U;
-    constexpr std::size_t child_bytes_without_wire = 129U;
+    constexpr std::size_t parent_bytes = 48U;
+    constexpr std::size_t child_bytes_without_wire = 162U;
     constexpr std::size_t venue_bytes = 44U;
     constexpr std::size_t account_bytes = 28U;
     constexpr std::size_t client_bytes = 60U;
@@ -1668,7 +1677,8 @@ std::size_t RecoveryLedger::checkpoint_size_required()
             }
             if (child.wire_identity.size == 0U ||
                 child.wire_identity.size > child.wire_identity.bytes.size() ||
-                !add(1U, child.wire_identity.size)) {
+                child.cancel_wire.size > child.cancel_wire.bytes.size() ||
+                !add(1U, child.wire_identity.size + child.cancel_wire.size)) {
                 return 0U;
             }
             ++measured_children;
@@ -1780,7 +1790,8 @@ RecoveryLedger::encode_checkpoint(const std::span<std::byte> destination) const 
             !writer.u8(static_cast<std::uint8_t>(route.parent.side)) ||
             !writer.u8(static_cast<std::uint8_t>(route.parent.intent)) ||
             !writer.u16(active_child_count) || !writer.u64(route.parent.quantity.units) ||
-            !writer.i64(route.parent.limit_price.units)) {
+            !writer.i64(route.parent.limit_price.units) || !writer.u64(route.filled.units) ||
+            !writer.u64(route.remainder.units)) {
             return invalid();
         }
         for (std::size_t index{}; index < route.child_count; ++index) {
@@ -1804,7 +1815,10 @@ RecoveryLedger::encode_checkpoint(const std::span<std::byte> destination) const 
                 !writer.u64(child.ownership_generation) ||
                 !writer.u8(child.wire_identity.size) || !writer.bytes({
                     child.wire_identity.bytes.data(), child.wire_identity.size}) ||
+                !writer.u8(child.cancel_wire.size) || !writer.bytes(child.cancel_wire.value()) ||
                 !writer.u64(child.remaining_quantity.units) ||
+                !writer.u64(child.ordered.units) || !writer.u64(child.venue_ordered.units) ||
+                !writer.i64(child.limit_price.units) || !writer.i64(child.venue_limit_price.units) ||
                 !writer.u64(child.tx_credit_generation) ||
                 !writer.u64(child.throttle_generation) ||
                 !writer.u32(child.reported_normal_tx_credits) ||
@@ -2050,7 +2064,10 @@ CheckpointRestoreResult RecoveryLedger::restore_checkpoint(
         if (!reader.u64(parent) || !reader.u32(instrument) ||
             !reader.u8(side) || !reader.u8(intent) || !reader.u16(route.child_count) ||
             !reader.u64(route.parent.quantity.units) ||
-            !reader.i64(route.parent.limit_price.units) || parent == 0U ||
+            !reader.i64(route.parent.limit_price.units) ||
+            !reader.u64(route.filled.units) || !reader.u64(route.remainder.units) ||
+            route.filled > route.parent.quantity ||
+            route.remainder.units > route.parent.quantity.units - route.filled.units || parent == 0U ||
             parent <= previous_parent || instrument == 0U ||
             !valid_side_value(side) || !valid_intent_value(intent) || route.child_count == 0U ||
             route.child_count > route.children.size() ||
@@ -2070,14 +2087,20 @@ CheckpointRestoreResult RecoveryLedger::restore_checkpoint(
             std::uint64_t child_id{};
             std::uint32_t venue{};
             std::uint8_t wire_size{};
-            std::span<const std::byte> wire;
+            std::span<const std::byte> wire, cancel_wire;
             if (!reader.u64(child_id) || !reader.u64(child.dispatch_attempt_id) ||
                 !reader.u64(child.last_dispatch_attempt_id) || !reader.u32(venue) ||
                 !reader.u64(child.venue_session_id) || !reader.u64(child.venue_session_epoch) ||
                 !reader.u64(child.ownership_generation) ||
                 !reader.u8(wire_size) || wire_size == 0U ||
                 wire_size > child.wire_identity.bytes.size() ||
-                !reader.bytes(wire_size, wire) || !reader.u64(child.remaining_quantity.units) ||
+                !reader.bytes(wire_size, wire) || !reader.u8(child.cancel_wire.size) ||
+                child.cancel_wire.size > child.cancel_wire.bytes.size() ||
+                !reader.bytes(child.cancel_wire.size, cancel_wire) || !reader.u64(child.remaining_quantity.units) ||
+                !reader.u64(child.ordered.units) || !reader.u64(child.venue_ordered.units) ||
+                !reader.i64(child.limit_price.units) || !reader.i64(child.venue_limit_price.units) ||
+                child.remaining_quantity > child.ordered || !child.venue_ordered ||
+                child.limit_price.units <= 0 || child.venue_limit_price.units <= 0 ||
                 !reader.u64(child.tx_credit_generation) ||
                 !reader.u64(child.throttle_generation) ||
                 !reader.u32(child.reported_normal_tx_credits) ||
@@ -2097,6 +2120,7 @@ CheckpointRestoreResult RecoveryLedger::restore_checkpoint(
             child.venue = VenueId{venue};
             child.wire_identity.size = wire_size;
             std::copy(wire.begin(), wire.end(), child.wire_identity.bytes.begin());
+            std::copy(cancel_wire.begin(), cancel_wire.end(), child.cancel_wire.bytes.begin());
             if (!child.child_order_id || !child.venue) {
                 return fail(CheckpointRestoreStatus::InvalidEncoding);
             }

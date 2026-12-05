@@ -1,6 +1,6 @@
 # Order Lifecycle
 
-The embedded coordinator is the sole owner of parent, child, fill, cancellation, replacement, and reservation state. Protocol adapters report facts; they do not independently reassign parent quantity. This page describes `SorCore`/`SorRuntime`; appliance dispatch records and effect permits have their own [execution foundation](https://github.com/lehajamb/sorx/wiki/Appliance-Execution-Foundation).
+`SorRuntime` sequences commands and normalized venue reports. Its `RouteKernel` owns parent and child state, fills, cancellation, replacement and reservations. Native dispatch components use the same owner. [Appliance execution foundation](https://github.com/lehajamb/sorx/wiki/Appliance-Execution-Foundation)
 
 ## Three different acceptance boundaries
 
@@ -52,7 +52,7 @@ An unknown dispatch suspends the parent. It never authorizes a new child at anot
 
 Parents pass through `Routing` and typically `Active`. Cancellation and replacement introduce `CancelPending` and `ReplacePending`; ambiguous ownership produces `Suspended`. Terminal states are `Filled`, `Canceled`, and `Rejected`.
 
-Track cumulative fills, outstanding child ownership, and explicit remainder together. For the default IOC demo, 10 units become children of 4 and 6; after both fill, the parent is `Filled`, cumulative filled is 10, and held risk is zero. If IOC children become terminal with less than the requested quantity filled, the parent becomes `Canceled` with an explicit remainder. The system does not infer a new routing obligation from that remainder.
+Track cumulative fills, outstanding child ownership and the explicit remainder together. In the protected seven-lot exchange case, B fills four lots and A fills two. The parent finishes `Canceled` with six filled, one unrouted and zero open risk. [Exchange fixture](https://github.com/lehajamb/sorx/tree/main/tests/exchange_mockx)
 
 A route can reject a durably accepted parent because no executable/eligible allocation exists. Distinguish that parent report from a command rejected before ownership was established. `trace()` can explain current eligibility without changing state, but it cannot reserve the future inputs of a later command.
 
@@ -87,7 +87,7 @@ Recovery restores durable ownership and deduplication state. It classifies unres
 ## Source references
 
 - [State, event, effect, and report definitions](https://github.com/lehajamb/sorx/blob/3234de923d6497b9a119c80485a717ac24d4e6fe/include/sorx/order_core.hpp)
-- [Lifecycle and reconciliation implementation](https://github.com/lehajamb/sorx/blob/3234de923d6497b9a119c80485a717ac24d4e6fe/src/order_core.cpp)
+- [Forwarding lifecycle and reconciliation](https://github.com/lehajamb/sorx/blob/main/src/dataplane/route_kernel.cpp)
 - [Dispatch identity, retry, timeout, and cancel-race tests](https://github.com/lehajamb/sorx/blob/3234de923d6497b9a119c80485a717ac24d4e6fe/tests/dispatch_lifecycle_tests.cpp)
 - [Cancel/replace, report ordering, and ownership tests](https://github.com/lehajamb/sorx/blob/3234de923d6497b9a119c80485a717ac24d4e6fe/tests/order_core_tests.cpp)
 - [Reservation release and ambiguous-retention tests](https://github.com/lehajamb/sorx/blob/3234de923d6497b9a119c80485a717ac24d4e6fe/tests/risk_conservation_tests.cpp)

@@ -2,6 +2,7 @@
 
 #include "sorx/dataplane/book_slot.hpp"
 #include "sorx/order_core.hpp"
+#include "sorx/risk/risk_kernel.hpp"
 
 #include <array>
 #include <cstddef>
@@ -31,8 +32,8 @@ zero_quantities() noexcept {
 inline constexpr std::size_t kMaximumDataplaneVenues = 64U;
 inline constexpr std::size_t kMaximumDataplaneInstruments = 256U;
 inline constexpr std::size_t kMaximumCandidatesPerInstrument = 32U;
-inline constexpr std::size_t kMaximumActiveParents = 4096U;
-inline constexpr std::size_t kInlineWireIdentityBytes = 32U;
+inline constexpr std::size_t kMaximumActiveParents = KernelCapacities::maximum_parents;
+inline constexpr std::size_t kInlineWireIdentityBytes = adapters::kMaximumWireOrderIdLength;
 
 struct DataplaneCandidatePin final {
     CandidateVersionPin market{};
@@ -80,6 +81,9 @@ struct WireIdentityPlanRequest final {
     std::uint64_t dispatch_attempt_id{};
     std::uint64_t venue_session_id{};
     std::uint64_t venue_session_epoch{};
+    ParentOrderId parent{};
+    std::uint64_t parent_revision{1};
+    const void* context{};
 };
 
 using WireIdentityPlanner = WireIdentityPlanStatus (*)(
@@ -91,6 +95,8 @@ struct WireIdentityPlannerBinding final {
     std::uint64_t venue_session_id{};
     std::uint64_t venue_session_epoch{};
     WireIdentityPlanner planner{};
+    const void* context{};
+    WireIdentityPlanner cancel_planner{};
 };
 
 // Metadata parallel to RoutePlan::allocations. Connectors may map the opaque
@@ -100,6 +106,7 @@ struct PlannedChild final {
     ChildOrderId child_order_id{};
     std::uint64_t dispatch_attempt_id{};
     InlineWireIdentity wire_identity{};
+    InlineWireIdentity cancel_wire{};
     std::uint64_t venue_session_id{};
     std::uint64_t venue_session_epoch{};
     std::uint64_t ownership_generation{};
@@ -249,7 +256,12 @@ struct RecoveredChildReservation final {
     std::uint64_t venue_session_epoch{};
     std::uint64_t ownership_generation{};
     InlineWireIdentity wire_identity{};
+    InlineWireIdentity cancel_wire{};
     Quantity remaining_quantity{};
+    Quantity ordered{};
+    Quantity venue_ordered{};
+    Price limit_price{};
+    Price venue_limit_price{};
     std::uint64_t tx_credit_generation{};
     std::uint64_t throttle_generation{};
     std::uint32_t reported_normal_tx_credits{};
@@ -271,6 +283,8 @@ struct RecoveredChildReservation final {
 
 struct RecoveredParentReservation final {
     ParentOrder parent{};
+    Quantity filled{};
+    Quantity remainder{};
     std::uint64_t kernel_state_generation{};
     std::uint64_t candidate_table_generation{};
     std::uint64_t risk_generation{};
@@ -407,13 +421,59 @@ struct RecoveryVenueCreditState final {
     bool found{};
 };
 
-enum class AdaptivePolicyMode : std::uint8_t {
-    Optional = 0U,
-    Required = 1U,
+struct LiveParent final {
+    ParentOrder original{};
+    ParentOrder current{};
+    std::uint64_t revision{1};
+    Quantity requested_total{};
+    Quantity filled{};
+    Quantity remainder{};
+    ParentState state{ParentState::Routing};
+    std::optional<ParentReplace> pending_replace{};
+};
+
+struct LiveChild {
+    ChildOrderId child{};
+    ParentOrderId parent{};
+    std::uint64_t parent_revision{1};
+    VenueId venue{};
+    std::uint64_t venue_session_id{};
+    std::uint64_t venue_session_epoch{};
+    std::uint64_t dispatch_attempt_id{};
+    std::uint64_t last_dispatch_attempt_id{};
+    InlineWireIdentity wire_identity{};
+    InlineWireIdentity cancel_wire{};
+    Quantity ordered{};
+    Quantity venue_ordered{};
+    Quantity filled{};
+    Quantity quantity{}; // Remaining reserved quantity.
+    Price limit_price{};
+    Price venue_limit_price{};
+    RationalConversion price_conversion{};
+    RationalConversion quantity_conversion{};
+    ChildState state{ChildState::Prepared};
+    bool dispatch_pending{};
+    bool has_dispatched{};
+    adapters::DispatchAttemptKind dispatch_kind{adapters::DispatchAttemptKind::New};
+};
+
+enum class RequestStatus : std::uint8_t { New, Replay, Conflict };
+enum class LiveStatus : std::uint8_t { Applied, Duplicate, Ignored, Rejected, CapacityExceeded };
+struct LiveResult final {
+    LiveStatus status{LiveStatus::Rejected};
+    CommandError error{CommandError::None};
+    ParentOrderId parent{};
+    std::array<ChildOrderId, kMaximumCandidatesPerInstrument> cancel_children{};
+    std::size_t cancel_count{};
+    std::optional<ParentOrder> replacement{};
+    std::optional<ChildOrderId> retry_new{};
+    Quantity fill_delta{};
+    Quantity risk_released{};
+    bool canonicalized{};
 };
 
 // Deterministic, bounded routing and reservation kernel. Construct it on a
-// control thread; then one coordinator thread owns plan/commit/release and gate
+// control plane. One coordinator owns plan/commit/release and gate
 // changes. Market-data/session threads cross into the coordinator through
 // BookSlotPublisher or an SpscRing. Hot methods are noexcept and allocate no
 // memory.
@@ -422,8 +482,6 @@ public:
     RouteKernel(
         const CoreConfiguration& configuration,
         const CandidateTable& candidates,
-        AdaptivePolicyMode adaptive_policy_mode =
-            AdaptivePolicyMode::Required,
         WireIdentityMode wire_identity_mode =
             WireIdentityMode::RequireRegistered,
         std::span<const WireIdentityPlannerBinding> wire_identity_planners = {});
@@ -443,6 +501,24 @@ public:
         const RoutePlan& plan,
         std::span<const BookSlotView> current_views,
         std::uint64_t monotonic_commit_time_ns) noexcept;
+
+    [[nodiscard]] RequestStatus request_status(const ParentOrder&) const noexcept;
+    [[nodiscard]] LiveResult cancel(ParentOrderId) noexcept;
+    [[nodiscard]] LiveResult replace(const ParentReplace&) noexcept;
+    [[nodiscard]] LiveResult execution(const adapters::NormalizedExecutionReport&) noexcept;
+    [[nodiscard]] LiveResult dispatch_result(const adapters::LocalDispatchResult&) noexcept;
+    [[nodiscard]] LiveResult dispatch_timeout(ChildOrderId) noexcept;
+    [[nodiscard]] LiveResult reject_parent(const ParentOrder&, RemainderReason) noexcept;
+    [[nodiscard]] bool set_cancel_wire(ChildOrderId, InlineWireIdentity) noexcept;
+    [[nodiscard]] LiveResult reconcile(const ReconciliationEvent&) noexcept;
+    [[nodiscard]] std::uint64_t begin_dispatch(ChildOrderId, adapters::DispatchAttemptKind,
+                                               InlineWireIdentity cancel_wire = {},
+                                               std::uint64_t expected_attempt = 0) noexcept;
+    [[nodiscard]] std::optional<LiveParent> parent(ParentOrderId) const noexcept;
+    [[nodiscard]] std::optional<LiveChild> child(ChildOrderId) const noexcept;
+    [[nodiscard]] SorSnapshot inspect() const;
+    [[nodiscard]] bool bind_session(VenueId, std::uint64_t session_id, std::uint64_t epoch) noexcept;
+    void replacement_rejected(ParentOrderId) noexcept;
 
     [[nodiscard]] ReleaseStatus release_child(
         ParentOrderId parent,
@@ -492,22 +568,43 @@ public:
     [[nodiscard]] bool routing_enabled() const noexcept;
     [[nodiscard]] bool recovery_only() const noexcept;
     [[nodiscard]] std::size_t unreconciled_child_count() const noexcept;
+    [[nodiscard]] bool execution_consistent() const noexcept;
     [[nodiscard]] RecoveryIdentifierState recovery_identifiers() const noexcept;
     [[nodiscard]] RecoveryVenueCreditState recovery_venue_credit_state(
         VenueId venue) const noexcept;
     [[nodiscard]] std::uint64_t state_generation() const noexcept;
     [[nodiscard]] std::uint64_t candidate_table_generation() const noexcept;
+    [[nodiscard]] bool publish_candidates(const CandidateTable& table) noexcept;
     [[nodiscard]] std::uint64_t risk_generation() const noexcept;
     [[nodiscard]] std::size_t active_parent_count() const noexcept;
-    [[nodiscard]] AdaptivePolicyMode adaptive_policy_mode() const noexcept;
+    [[nodiscard]] std::size_t completion_image_growth_bound() const noexcept;
 
     [[nodiscard]] InstrumentRiskCounters instrument_counters(
         InstrumentId instrument) const noexcept;
     [[nodiscard]] VenueRiskCounters venue_counters(VenueId venue) const noexcept;
 
+    // Durable owner image used by the coordinator's journal and checkpoint.
+    [[nodiscard]] std::vector<std::byte> save_state() const;
+    // Appends into pre-reserved storage. Insufficient capacity leaves the input intact.
+    void save_state_into(std::vector<std::byte>& destination) const;
+    [[nodiscard]] std::size_t maximum_saved_state_size() const;
+    void restore_state(std::span<const std::byte> image);
+    // Rewind the same owner to bytes from its most recent durable commit.
+    // The caller guarantees matching configuration and a verified complete image.
+    void restore_committed_state(std::span<const std::byte> bytes);
+    void resume_recovery() noexcept;
+
+    // Install signed account/client limits once, before the first admission.
+    risk::RiskKernel& configure_account_risk(risk::RiskKernelConfig,
+        std::span<const risk::AccountRiskConfig>, std::span<const risk::ClientRiskConfig>,
+        std::span<const InstrumentId> restricted);
+    [[nodiscard]] risk::RiskKernel* account_risk() noexcept;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    struct AccountRisk;
+    std::unique_ptr<AccountRisk> account_risk_;
 };
 
 }  // namespace sorx::dataplane
