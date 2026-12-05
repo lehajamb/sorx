@@ -1,5 +1,8 @@
 #include "sorx/persistence/journal.hpp"
 
+#include "sorx/support/crc32c.hpp"
+#include "sorx/support/endian_io.hpp"
+
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
@@ -48,39 +51,37 @@ constexpr std::size_t checkpoint_fixed_bytes =
     8U + 4U + 2U + 2U + 4U + 2U + 4U + route_critical_hash_size
     + 8U + 8U + 4U + 4U + 4U;
 
+using support::to_byte;
+using support::to_u8;
+
 [[nodiscard]] std::byte as_byte(const std::uint8_t value) noexcept {
-    return static_cast<std::byte>(value);
+    return to_byte(value);
 }
 
 [[nodiscard]] std::uint8_t as_u8(const std::byte value) noexcept {
-    return std::to_integer<std::uint8_t>(value);
+    return to_u8(value);
 }
 
 void append_u8(ByteBuffer& output, const std::uint8_t value) {
-    output.push_back(as_byte(value));
+    output.push_back(to_byte(value));
 }
 
 void append_u16(ByteBuffer& output, const std::uint16_t value) {
-    append_u8(output, static_cast<std::uint8_t>(value >> 8U));
-    append_u8(output, static_cast<std::uint8_t>(value));
+    std::array<std::byte, 2U> buf{};
+    support::put_be16(buf.data(), value);
+    output.insert(output.end(), buf.begin(), buf.end());
 }
 
 void append_u32(ByteBuffer& output, const std::uint32_t value) {
-    append_u8(output, static_cast<std::uint8_t>(value >> 24U));
-    append_u8(output, static_cast<std::uint8_t>(value >> 16U));
-    append_u8(output, static_cast<std::uint8_t>(value >> 8U));
-    append_u8(output, static_cast<std::uint8_t>(value));
+    std::array<std::byte, 4U> buf{};
+    support::put_be32(buf.data(), value);
+    output.insert(output.end(), buf.begin(), buf.end());
 }
 
 void append_u64(ByteBuffer& output, const std::uint64_t value) {
-    append_u8(output, static_cast<std::uint8_t>(value >> 56U));
-    append_u8(output, static_cast<std::uint8_t>(value >> 48U));
-    append_u8(output, static_cast<std::uint8_t>(value >> 40U));
-    append_u8(output, static_cast<std::uint8_t>(value >> 32U));
-    append_u8(output, static_cast<std::uint8_t>(value >> 24U));
-    append_u8(output, static_cast<std::uint8_t>(value >> 16U));
-    append_u8(output, static_cast<std::uint8_t>(value >> 8U));
-    append_u8(output, static_cast<std::uint8_t>(value));
+    std::array<std::byte, 8U> buf{};
+    support::put_be64(buf.data(), value);
+    output.insert(output.end(), buf.begin(), buf.end());
 }
 
 void append_raw(ByteBuffer& output, const std::span<const std::byte> bytes) {
@@ -138,27 +139,15 @@ public:
     }
 
     [[nodiscard]] std::uint16_t read_u16() {
-        const auto bytes = read_raw(2U);
-        return static_cast<std::uint16_t>(
-            (static_cast<std::uint16_t>(as_u8(bytes[0])) << 8U)
-            | static_cast<std::uint16_t>(as_u8(bytes[1])));
+        return support::get_be16(read_raw(2U).data());
     }
 
     [[nodiscard]] std::uint32_t read_u32() {
-        const auto bytes = read_raw(4U);
-        return (static_cast<std::uint32_t>(as_u8(bytes[0])) << 24U)
-            | (static_cast<std::uint32_t>(as_u8(bytes[1])) << 16U)
-            | (static_cast<std::uint32_t>(as_u8(bytes[2])) << 8U)
-            | static_cast<std::uint32_t>(as_u8(bytes[3]));
+        return support::get_be32(read_raw(4U).data());
     }
 
     [[nodiscard]] std::uint64_t read_u64() {
-        const auto bytes = read_raw(8U);
-        std::uint64_t value = 0U;
-        for (const auto byte : bytes) {
-            value = (value << 8U) | as_u8(byte);
-        }
-        return value;
+        return support::get_be64(read_raw(8U).data());
     }
 
     [[nodiscard]] std::size_t remaining() const noexcept {
@@ -1041,27 +1030,15 @@ std::uint8_t CanonicalReader::read_u8() {
 }
 
 std::uint16_t CanonicalReader::read_u16() {
-    const auto value = read_raw(2U);
-    return static_cast<std::uint16_t>(
-        (static_cast<std::uint16_t>(as_u8(value[0])) << 8U)
-        | static_cast<std::uint16_t>(as_u8(value[1])));
+    return support::get_be16(read_raw(2U).data());
 }
 
 std::uint32_t CanonicalReader::read_u32() {
-    const auto value = read_raw(4U);
-    return (static_cast<std::uint32_t>(as_u8(value[0])) << 24U)
-        | (static_cast<std::uint32_t>(as_u8(value[1])) << 16U)
-        | (static_cast<std::uint32_t>(as_u8(value[2])) << 8U)
-        | static_cast<std::uint32_t>(as_u8(value[3]));
+    return support::get_be32(read_raw(4U).data());
 }
 
 std::uint64_t CanonicalReader::read_u64() {
-    const auto value = read_raw(8U);
-    std::uint64_t result = 0U;
-    for (const auto byte : value) {
-        result = (result << 8U) | as_u8(byte);
-    }
-    return result;
+    return support::get_be64(read_raw(8U).data());
 }
 
 bool CanonicalReader::read_bool() {
@@ -1100,15 +1077,7 @@ void CanonicalReader::require_end() const {
 }
 
 std::uint32_t crc32c(const std::span<const std::byte> bytes) noexcept {
-    std::uint32_t crc = 0xffff'ffffU;
-    for (const auto byte : bytes) {
-        crc ^= as_u8(byte);
-        for (unsigned int bit = 0U; bit < 8U; ++bit) {
-            const std::uint32_t mask = 0U - (crc & 1U);
-            crc = (crc >> 1U) ^ (0x82f6'3b78U & mask);
-        }
-    }
-    return ~crc;
+    return support::crc32c(bytes);
 }
 
 struct Journal::Impl {

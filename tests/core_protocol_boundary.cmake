@@ -10,6 +10,9 @@ get_filename_component(
 # Runtime, persistence, feed profiles, and venue adapters are intentionally
 # separate ownership boundaries.
 set(SORX_CORE_FILES
+    "include/sorx/support/endian_io.hpp"
+    "include/sorx/support/sha256.hpp"
+    "include/sorx/support/crc32c.hpp"
     "include/sorx/types.hpp"
     "include/sorx/book_view.hpp"
     "include/sorx/route_rib.hpp"

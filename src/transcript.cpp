@@ -1,5 +1,8 @@
 #include "sorx/transcript.hpp"
 
+#include "sorx/support/crc32c.hpp"
+#include "sorx/support/endian_io.hpp"
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -212,16 +215,7 @@ private:
 };
 
 [[nodiscard]] std::uint32_t crc32c(const std::span<const std::byte> bytes) {
-    std::uint32_t crc = 0xffffffffU;
-    for (const std::byte item : bytes) {
-        crc ^= std::to_integer<std::uint8_t>(item);
-        for (unsigned bit = 0U; bit < 8U; ++bit) {
-            const std::uint32_t mask = static_cast<std::uint32_t>(
-                -static_cast<std::int32_t>(crc & 1U));
-            crc = (crc >> 1U) ^ (0x82f63b78U & mask);
-        }
-    }
-    return ~crc;
+    return support::crc32c(bytes);
 }
 
 void require_strict_sequence(

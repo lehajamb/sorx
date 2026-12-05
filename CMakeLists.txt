@@ -405,6 +405,10 @@ if(BUILD_TESTING)
             "Python3 not found; DeviceConfigV2 schema drift test is disabled")
     endif()
 
+    sorx_add_test(
+        sorx_support_primitives_tests
+        tests/support_primitives_tests.cpp
+        sorx_core)
     sorx_add_test(sorx_routing_tests tests/routing_tests.cpp sorx_core)
     sorx_add_test(
         sorx_allocation_property_tests

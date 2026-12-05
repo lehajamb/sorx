@@ -1,5 +1,8 @@
 #include "sorx/config.hpp"
 
+#include "sorx/support/endian_io.hpp"
+#include "sorx/support/sha256.hpp"
+
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -584,190 +587,7 @@ void add_semantic_error(
         std::move(message));
 }
 
-struct CanonicalWriter final {
-    std::vector<std::uint8_t> bytes;
-
-    void put_u8(const std::uint8_t value) {
-        bytes.push_back(value);
-    }
-
-    void put_u32(const std::uint32_t value) {
-        for (int shift = 24; shift >= 0; shift -= 8) {
-            bytes.push_back(static_cast<std::uint8_t>(
-                (value >> static_cast<unsigned int>(shift)) & 0xffU));
-        }
-    }
-
-    void put_u64(const std::uint64_t value) {
-        for (int shift = 56; shift >= 0; shift -= 8) {
-            bytes.push_back(static_cast<std::uint8_t>(
-                (value >> static_cast<unsigned int>(shift)) & 0xffU));
-        }
-    }
-
-    void put_i64(const std::int64_t value) {
-        put_u64(static_cast<std::uint64_t>(value));
-    }
-
-    void put_bool(const bool value) {
-        put_u8(value ? 1U : 0U);
-    }
-
-    void put_string(const std::string_view value) {
-        put_u64(static_cast<std::uint64_t>(value.size()));
-        bytes.insert(bytes.end(), value.begin(), value.end());
-    }
-};
-
-[[nodiscard]] constexpr std::uint32_t rotate_right(
-    const std::uint32_t value,
-    const unsigned int count) noexcept {
-    return (value >> count) | (value << (32U - count));
-}
-
-class Sha256 final {
-public:
-    void update(const std::span<const std::uint8_t> input) {
-        for (const auto byte : input) {
-            buffer_[buffer_size_++] = byte;
-            if (buffer_size_ == buffer_.size()) {
-                transform(buffer_);
-                bit_length_ += 512U;
-                buffer_size_ = 0;
-            }
-        }
-    }
-
-    [[nodiscard]] Sha256Digest finish() {
-        const auto total_bits =
-            bit_length_ + static_cast<std::uint64_t>(buffer_size_) * 8U;
-        buffer_[buffer_size_++] = 0x80U;
-        if (buffer_size_ > 56U) {
-            while (buffer_size_ < buffer_.size()) {
-                buffer_[buffer_size_++] = 0;
-            }
-            transform(buffer_);
-            buffer_size_ = 0;
-        }
-        while (buffer_size_ < 56U) {
-            buffer_[buffer_size_++] = 0;
-        }
-        for (unsigned int index = 0; index < 8U; ++index) {
-            buffer_[63U - index] = static_cast<std::uint8_t>(
-                total_bits >> (index * 8U));
-        }
-        transform(buffer_);
-
-        Sha256Digest digest{};
-        for (std::size_t word = 0; word < state_.size(); ++word) {
-            digest[word * 4U] = static_cast<std::uint8_t>(state_[word] >> 24U);
-            digest[word * 4U + 1U] =
-                static_cast<std::uint8_t>(state_[word] >> 16U);
-            digest[word * 4U + 2U] =
-                static_cast<std::uint8_t>(state_[word] >> 8U);
-            digest[word * 4U + 3U] =
-                static_cast<std::uint8_t>(state_[word]);
-        }
-        return digest;
-    }
-
-private:
-    void transform(const std::array<std::uint8_t, 64>& block) {
-        static constexpr std::array<std::uint32_t, 64> constants{
-            0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U,
-            0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
-            0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U,
-            0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U, 0xc19bf174U,
-            0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU,
-            0x2de92c6fU, 0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU,
-            0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U,
-            0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U,
-            0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU, 0x53380d13U,
-            0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U,
-            0xa2bfe8a1U, 0xa81a664bU, 0xc24b8b70U, 0xc76c51a3U,
-            0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U,
-            0x19a4c116U, 0x1e376c08U, 0x2748774cU, 0x34b0bcb5U,
-            0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
-            0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U,
-            0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U,
-        };
-
-        std::array<std::uint32_t, 64> schedule{};
-        for (std::size_t index = 0; index < 16U; ++index) {
-            const auto offset = index * 4U;
-            schedule[index] =
-                (static_cast<std::uint32_t>(block[offset]) << 24U) |
-                (static_cast<std::uint32_t>(block[offset + 1U]) << 16U) |
-                (static_cast<std::uint32_t>(block[offset + 2U]) << 8U) |
-                static_cast<std::uint32_t>(block[offset + 3U]);
-        }
-        for (std::size_t index = 16U; index < schedule.size(); ++index) {
-            const auto before_two = schedule[index - 2U];
-            const auto before_fifteen = schedule[index - 15U];
-            const auto small_one =
-                rotate_right(before_two, 17U) ^
-                rotate_right(before_two, 19U) ^ (before_two >> 10U);
-            const auto small_zero =
-                rotate_right(before_fifteen, 7U) ^
-                rotate_right(before_fifteen, 18U) ^ (before_fifteen >> 3U);
-            schedule[index] =
-                schedule[index - 16U] + small_zero +
-                schedule[index - 7U] + small_one;
-        }
-
-        auto a = state_[0];
-        auto b = state_[1];
-        auto c = state_[2];
-        auto d = state_[3];
-        auto e = state_[4];
-        auto f = state_[5];
-        auto g = state_[6];
-        auto h = state_[7];
-        for (std::size_t index = 0; index < schedule.size(); ++index) {
-            const auto big_one =
-                rotate_right(e, 6U) ^ rotate_right(e, 11U) ^ rotate_right(e, 25U);
-            const auto choose = (e & f) ^ ((~e) & g);
-            const auto temporary_one =
-                h + big_one + choose + constants[index] + schedule[index];
-            const auto big_zero =
-                rotate_right(a, 2U) ^ rotate_right(a, 13U) ^ rotate_right(a, 22U);
-            const auto majority = (a & b) ^ (a & c) ^ (b & c);
-            const auto temporary_two = big_zero + majority;
-
-            h = g;
-            g = f;
-            f = e;
-            e = d + temporary_one;
-            d = c;
-            c = b;
-            b = a;
-            a = temporary_one + temporary_two;
-        }
-
-        state_[0] += a;
-        state_[1] += b;
-        state_[2] += c;
-        state_[3] += d;
-        state_[4] += e;
-        state_[5] += f;
-        state_[6] += g;
-        state_[7] += h;
-    }
-
-    std::array<std::uint32_t, 8> state_{
-        0x6a09e667U,
-        0xbb67ae85U,
-        0x3c6ef372U,
-        0xa54ff53aU,
-        0x510e527fU,
-        0x9b05688cU,
-        0x1f83d9abU,
-        0x5be0cd19U,
-    };
-    std::array<std::uint8_t, 64> buffer_{};
-    std::size_t buffer_size_{};
-    std::uint64_t bit_length_{};
-};
+using HashBufferWriter = support::BufferWriter;
 
 }  // namespace
 
@@ -1538,11 +1358,11 @@ ConfigurationResult ConfigurationLoader::load_ini_file(
 
 Sha256Digest compute_route_critical_hash(
     const ValidatedConfiguration& configuration) {
-    CanonicalWriter writer;
-    writer.put_string("SORX_ROUTE_CRITICAL_TYPED_MODEL");
+    HashBufferWriter writer;
+    writer.put_string_u64("SORX_ROUTE_CRITICAL_TYPED_MODEL");
     writer.put_u32(1U);
     writer.put_u32(configuration.schema_version);
-    writer.put_string(configuration.account_id);
+    writer.put_string_u64(configuration.account_id);
     writer.put_u64(static_cast<std::uint64_t>(configuration.ingress_capacity));
     writer.put_u64(static_cast<std::uint64_t>(
         configuration.core.maximum_aggressive_venues));
@@ -1560,7 +1380,7 @@ Sha256Digest compute_route_critical_hash(
     writer.put_u64(static_cast<std::uint64_t>(instruments.size()));
     for (const auto* instrument : instruments) {
         writer.put_u32(instrument->id.value());
-        writer.put_string(instrument->canonical_symbol);
+        writer.put_string_u64(instrument->canonical_symbol);
         writer.put_bool(instrument->risk.allowed);
         writer.put_u64(instrument->risk.maximum_parent_quantity.units);
         writer.put_u64(instrument->risk.maximum_child_quantity.units);
@@ -1585,7 +1405,7 @@ Sha256Digest compute_route_critical_hash(
     writer.put_u64(static_cast<std::uint64_t>(venues.size()));
     for (const auto* venue : venues) {
         writer.put_u32(venue->id.value());
-        writer.put_string(venue->name);
+        writer.put_string_u64(venue->name);
         writer.put_u8(static_cast<std::uint8_t>(venue->admin_state));
         writer.put_bool(venue->risk.allowed);
         writer.put_u64(venue->risk.maximum_outstanding.units);
@@ -1598,13 +1418,13 @@ Sha256Digest compute_route_critical_hash(
         writer.put_u32(venue->market_data_channel_id.value());
         writer.put_u32(venue->market_data_profile_id.value());
         writer.put_u32(venue->order_entry_profile_id.value());
-        writer.put_string(venue->market_data_profile);
-        writer.put_string(venue->market_data_session_identity);
-        writer.put_string(venue->order_entry_profile);
-        writer.put_string(venue->order_entry_session_identity);
-        writer.put_string(venue->dictionary_identity);
-        writer.put_string(venue->sender_comp_id);
-        writer.put_string(venue->target_comp_id);
+        writer.put_string_u64(venue->market_data_profile);
+        writer.put_string_u64(venue->market_data_session_identity);
+        writer.put_string_u64(venue->order_entry_profile);
+        writer.put_string_u64(venue->order_entry_session_identity);
+        writer.put_string_u64(venue->dictionary_identity);
+        writer.put_string_u64(venue->sender_comp_id);
+        writer.put_string_u64(venue->target_comp_id);
     }
 
     std::vector<const RouteConfig*> routes;
@@ -1623,9 +1443,9 @@ Sha256Digest compute_route_critical_hash(
     for (const auto* route : routes) {
         writer.put_u32(route->instrument.value());
         writer.put_u32(route->venue.value());
-        writer.put_string(route->canonical_symbol);
-        writer.put_string(route->venue_name);
-        writer.put_string(route->wire_symbol);
+        writer.put_string_u64(route->canonical_symbol);
+        writer.put_string_u64(route->venue_name);
+        writer.put_string_u64(route->wire_symbol);
         writer.put_u64(route->price_conversion.numerator());
         writer.put_u64(route->price_conversion.denominator());
         writer.put_u64(route->quantity_conversion.numerator());
@@ -1639,20 +1459,13 @@ Sha256Digest compute_route_critical_hash(
         writer.put_u8(static_cast<std::uint8_t>(route->admin_state));
     }
 
-    Sha256 hash;
-    hash.update(writer.bytes);
-    return hash.finish();
+    support::Sha256 hash;
+    hash.update(writer.bytes());
+    return hash.finish_u8();
 }
 
 std::string sha256_hex(const Sha256Digest& digest) {
-    static constexpr char digits[] = "0123456789abcdef";
-    std::string output;
-    output.reserve(digest.size() * 2U);
-    for (const auto byte : digest) {
-        output.push_back(digits[(byte >> 4U) & 0x0fU]);
-        output.push_back(digits[byte & 0x0fU]);
-    }
-    return output;
+    return support::to_hex_lower(digest);
 }
 
 }  // namespace sorx::config
