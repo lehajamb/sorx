@@ -5,24 +5,29 @@ uses the production `sorx::md::FeedEngine`, `sorx::SorRuntime`, durable journal,
 priority egress queues, and `sorx::adapters::mockx::MockXFix44Profile`. No
 external service, socket, credential, or wall-clock timing is required.
 
-From the repository root, configure and build:
+From the repository root on Windows, configure the default build and compile
+the demo and its acceptance tests:
 
 ```powershell
-cmake -S . -B build -G "Visual Studio 18 2026" -A x64 -DSORX_ENABLE_INTEGRATION=ON
-cmake --build build --config Release --target sorx_multi_mockx_demo sorx_multi_mockx_tests
+cmake -S . -B build -A x64
+cmake --build build --config Release --parallel
 ```
 
 Run the demo with the checked-in strict configuration:
 
 ```powershell
-build\Release\sorx_multi_mockx_demo.exe configs\multi_mockx\sorx.yaml
+.\build\Release\sorx_multi_mockx_demo.exe configs\multi_mockx\sorx.yaml
 ```
 
-Run the acceptance and core-boundary gates:
+Testing is enabled by default. Run the acceptance and core-boundary gates:
 
 ```powershell
 ctest --test-dir build -C Release -R "sorx_multi_mockx_tests|sorx_core_protocol_boundary" --output-on-failure
 ```
+
+For a demo-only check on Linux, run `./build/sorx_multi_mockx_demo configs/multi_mockx/sorx.yaml`
+after the [default build](../../README.md#default-build). The demo also builds
+with `-DBUILD_TESTING=OFF`.
 
 The demo publishes independent fresh snapshots, stitches both feeds to `LIVE`,
 routes one protected IOC across displayed depth on both venues, constructs the
@@ -42,10 +47,10 @@ no reroute or risk release for an ambiguous child.
 
 This executable is deterministic profile acceptance, not a live network
 certification. Its feed input is already normalized and its FIX output is a
-field-value transcript. The separate `sorx_mockx_md_session_tests`,
-`sorx_quickfix_store_recovery_tests`, and
-`sorx_mockx_venue_runtime_tests` cover raw transport framing, socket/session
-failure, persistent sequence-store reopen, and concrete per-venue ownership.
+field-value transcript. `sorx_mockx_md_session_tests` covers raw transport
+framing. With `SORX_ENABLE_QUICKFIX=ON`, `sorx_quickfix_store_recovery_tests`
+checks persistent sequence-store reopen and `sorx_mockx_venue_runtime_tests`
+exercises concrete per-venue ownership.
 Credentials, venue-operated environments, and real exchange certification
 remain external acceptance work.
 

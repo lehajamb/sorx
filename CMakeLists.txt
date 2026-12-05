@@ -8,9 +8,6 @@ include(CMakePackageConfigHelpers)
 find_package(Threads REQUIRED)
 
 option(SORX_ENABLE_QUICKFIX "Build the QuickFIX session adapter" OFF)
-option(SORX_ENABLE_INTEGRATION "Enable multi-MockX integration tests" OFF)
-option(SORX_BUILD_APPLIANCE "Build the SORX appliance process binaries" ON)
-set(SORX_MOCKX_ROOT "" CACHE PATH "Path to the sibling MockX repository")
 
 function(sorx_target_defaults target)
     target_compile_features(${target} PUBLIC cxx_std_20)
@@ -139,27 +136,15 @@ if(SORX_ENABLE_QUICKFIX)
     endif()
 endif()
 
-if(SORX_ENABLE_INTEGRATION)
-    add_executable(
-        sorx_multi_mockx_demo
-        examples/multi_mockx/main.cpp)
-    sorx_target_defaults(sorx_multi_mockx_demo)
-    target_link_libraries(
-        sorx_multi_mockx_demo
-        PRIVATE sorx_runtime sorx_adapters)
-endif()
+add_executable(sorx_multi_mockx_demo examples/multi_mockx/main.cpp)
+sorx_target_defaults(sorx_multi_mockx_demo)
+target_link_libraries(sorx_multi_mockx_demo PRIVATE sorx_runtime sorx_adapters)
 
-if(SORX_BUILD_APPLIANCE)
-    function(sorx_add_appliance_executable target source output_name)
-        add_executable(${target} ${source})
-        sorx_target_defaults(${target})
-        target_link_libraries(${target} PRIVATE sorx_runtime)
-        set_target_properties(${target} PROPERTIES OUTPUT_NAME ${output_name})
-    endfunction()
-
-    sorx_add_appliance_executable(sorxd apps/sorxd.cpp sorxd)
-    sorx_add_appliance_executable(sorxctl apps/sorxctl.cpp sorxctl)
-endif()
+foreach(app IN ITEMS sorxd sorxctl)
+    add_executable(${app} apps/${app}.cpp)
+    sorx_target_defaults(${app})
+    target_link_libraries(${app} PRIVATE sorx_runtime)
+endforeach()
 
 if(BUILD_TESTING)
     add_library(
@@ -353,12 +338,10 @@ if(BUILD_TESTING)
             sorx_mockx_venue_runtime_tests
             PROPERTIES TIMEOUT 120)
     endif()
-    if(SORX_ENABLE_INTEGRATION)
-        sorx_add_test(
-            sorx_multi_mockx_tests
-            tests/multi_mockx_tests.cpp
-            sorx_adapters)
-    endif()
+    sorx_add_test(
+        sorx_multi_mockx_tests
+        tests/multi_mockx_tests.cpp
+        sorx_adapters)
 
     set(
         SORX_CORE_LINK_GRAPH_FILE
@@ -388,15 +371,11 @@ endif()
 set(sorx_install_targets
     sorx_core
     sorx_runtime
-    sorx_adapters)
+    sorx_adapters
+    sorxd
+    sorxctl)
 if(TARGET sorx_quickfix)
     list(APPEND sorx_install_targets sorx_quickfix)
-endif()
-if(SORX_BUILD_APPLIANCE)
-    list(
-        APPEND sorx_install_targets
-        sorxd
-        sorxctl)
 endif()
 
 install(
@@ -463,6 +442,7 @@ if(BUILD_TESTING)
             "-DSORX_TEST_MT=${CMAKE_MT}"
             "-DSORX_TEST_MSVC_DEBUG_FORMAT=${CMAKE_MSVC_DEBUG_INFORMATION_FORMAT}"
             "-DSORX_TEST_MULTI_CONFIG=${SORX_TEST_MULTI_CONFIG}"
+            "-DSORX_TEST_EXPECT_QUICKFIX=${SORX_ENABLE_QUICKFIX}"
             "-DSORX_TEST_DEPENDENCY_PREFIX_PATH=${CMAKE_PREFIX_PATH}"
             "-DSORX_TEST_QUICKFIX_ROOT=${QUICKFIX_ROOT}"
             "-DSORX_TEST_QUICKFIX_DIR=${quickfix_DIR}"

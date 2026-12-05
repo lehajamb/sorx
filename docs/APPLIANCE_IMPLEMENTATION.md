@@ -24,11 +24,11 @@ remain release gates.
 | FIX compatibility | A separate, fixed-buffer FIX 4.4 translator accepts the bounded D/F/G/q subset, validates framing/checksums/identities, derives stable request/parent identities, emits the common SOBP descriptors and encodes bounded outbound acknowledgements/reports. Socket, logon, mTLS and certification services remain outside this library slice. |
 | Venue protocols | Allocation-free Nasdaq OUCH 5.0/Soup and Cboe EDGX BOE codec foundations use caller-owned buffers, exact integer fields, registered route-time identity planners and native new/cancel encoders. An end-to-end test covers native dispatch, cancel, replay, checkpoint, restart and retry with unchanged original identity. The codecs remain explicitly uncertified; session networking, recovery/drop-copy and exchange UAT are release gates. |
 | Adaptive policy | An effective-dated, fixed-capacity integer evaluator is integrated into RouteKernel planning. It applies protected-quote, permission, health, capability, risk, throttle and credit gates, then deterministically ranks aggressive/passive venues using pinned fee, metric, weight, policy and compliance generations. Schema v3 records the overlay order, rank, score inputs and exact exclusion evidence. No online ML or floating-point arithmetic enters the decision. |
-| Configuration | `DeviceConfigV2`, strict YAML import/export and `sorxctl --migrate-ini` are implemented. The store binds commits to the exact running revision, candidate revision and full candidate SHA-256; dual approvals also bind action, diff, expiry and approver request ID and are single-use. Production requires one routing context, physically distinct management/audit/data interfaces, audit mTLS, opaque TPM/TPM2/PKCS#11 references, a 900-second/500-MB/s recorder budget, at least 4 GiB of Tier 0 with nonzero normal/cancel/reconciliation lanes, and storage covering the checked retention budget plus Tier 0. The normative protobuf exactly mirrors the C++ graph (18 messages, four enums, 132 fields), and a negative-drift test checks fields, ordering, cardinality, scalar mappings and enums. |
+| Configuration | `sorxd` and `sorxctl` validate strict SORX v1 YAML offline. Successful validation prints the account, instrument/venue/route counts, and canonical SHA-256 route-critical digest. |
 | HA | The bounded gate enforces local- versus dual-durable authorization, monotonic leadership/witness tuples, lease expiry and fencing. Revocation clears authority but retains the authenticated anti-replay floor; takeover remains recovery-only until accounting and venue-session reconciliation complete. Witness/replication transports are absent. |
 | Platform | Pure fail-closed readiness evaluation covers signed profile identity, CPU/NUMA/isolation, firmware, NIC queues/kernel bypass, PTP, hugepages/memlock, recorder qualification, PLP NVMe, secure/measured boot, TPM/PCR, governor and C-state facts. Production ignores certification relaxation masks and always requires hardware-persistent recorder facts plus cancel/reconciliation reserves. |
 | Telemetry | Lock-free-copy snapshot publication for queue watermarks, feed state, risk use, recorder/NVMe lag, PTP, NIC drops, CPU/thermal state, and fixed latency histograms; management readers never synchronously inspect the coordinator. |
-| Packaging shell | Five separately buildable command shells, systemd/image inputs, a signed-profile hardware manifest, YAML example, SBE/protobuf schemas, and install/export targets. These are offline/safe shells, not network supervisors. |
+| Packaging | The default build produces `sorxd`, `sorxctl`, and the in-process multi-MockX demo. CMake installs the appliance executables alongside the libraries and appliance configuration example. |
 
 The critical new-order path is deliberately ordered as follows:
 
@@ -78,9 +78,6 @@ test backend and still blocks a saleable production image:
 - a production `IRiskDispatchCheckpointProvenanceVerifier` backed by a signed
   checkpoint manifest and qualified TPM/HSM trust policy (production recovery
   fails closed without it; CRC/SHA-only self-check is a reference-test mode);
-- generated protobuf classes, a `protoc`-backed `IDeviceConfigCodec`, and a
-  management RPC adapter (the schema/drift gate exists, but no protobuf runtime
-  is linked);
 - HA replication transport, witness service, venue-session fencing, and live
   takeover reconciliation;
 - the fixed Linux installer/image build, factory provisioning, thermal/power/
@@ -97,23 +94,20 @@ enable a production send.
 
 ## Build and verification
 
-The dependency-free appliance foundation is enabled by default:
+From the repository root on Linux, build the default targets, run their tests,
+and validate the example appliance configuration:
 
 ```bash
-cmake -S . -B build/appliance \
-  -DBUILD_TESTING=ON \
-  -DSORX_BUILD_APPLIANCE=ON \
-  -DSORX_ENABLE_QUICKFIX=OFF \
-  -DSORX_ENABLE_INTEGRATION=OFF
-cmake --build build/appliance
-ctest --test-dir build/appliance --output-on-failure
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
+./build/sorxd --check-config configs/appliance/sorx-verdin.yaml
 ```
 
-The five binaries currently provide identity/help and offline configuration
-validation only. In particular, `sorxd` is a fail-closed shell, not a composed
-binary-ingress/market-data/route/recorder/venue-session supervisor. All five
-intentionally refuse runtime activation until real supervisors, authenticated
-control services, and qualified hardware/connector backends are wired.
+`sorxd` and `sorxctl` provide help, version reporting, and offline YAML
+validation. Running `./build/sorx_multi_mockx_demo configs/multi_mockx/sorx.yaml`
+from the repository root exercises the router in process. To build just the
+libraries, applications, and demo, configure with `-DBUILD_TESTING=OFF`.
 
 See [HARDWARE_QUALIFICATION.md](HARDWARE_QUALIFICATION.md) for the exact
 measurement boundary and go/no-go criteria. The original runtime and journal

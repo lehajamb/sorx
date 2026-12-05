@@ -58,8 +58,8 @@ are completed only when the named evidence exists and has been rerun.
   mockx_feed include paths, namespace, and legacy APIs remain compatible.
 - SORX production code consumes only sorx::md market-data types.
 - MockX ITCH/GLIMPSE and MockX FIX 4.4 are the first protocol profiles. Wire
-  types remain in adapters. QuickFIX support is optional for the dependency-free
-  build and required by the full acceptance configuration.
+  types remain in adapters. The default build includes the in-process MockX
+  demo and tests. QuickFIX is optional for live FIX session integration.
 - Each configured venue has immutable versioned adjacency and two bounded
   egress classes. Cancel and risk-off capacity is independent from new and
   replacement traffic. Drops are always explicit.
@@ -82,7 +82,8 @@ are completed only when the named evidence exists and has been rerun.
 ### Primary SORX repository
 
 - CMakeLists.txt and CMakePresets.json:
-  dependency-free and full-acceptance build graphs.
+  one default build, with optional QuickFIX support and tests controlled by
+  `BUILD_TESTING`.
 - include/sorx:
   public API, strong IDs, exact values, reports, inspection, configuration,
   normalized events/effects, management state, market-data values, and adapter
@@ -284,23 +285,21 @@ are completed only when the named evidence exists and has been rerun.
 
 ## 7. Verification commands
 
-The final README will keep these commands current and executable.
+Run the default SORX build from the repository root on Windows:
 
-Configure and build the dependency-free SORX suite:
-
-    cmake -S . -B build -G "Visual Studio 18 2026" -A x64
+    cmake -S . -B build -A x64
     cmake --build build --config Release
     ctest --test-dir build -C Release --output-on-failure
 
-Configure SORX with the sibling MockX source and full profiles:
+Validate the appliance configuration and run the two-venue demo:
 
-    cmake -S . -B build-acceptance -G "Visual Studio 18 2026" -A x64 -DSORX_MOCKX_ROOT=C:/Users/lehaj/dev/mockx_rebirth_july_2026/mockx -DSORX_ENABLE_QUICKFIX=ON -DSORX_ENABLE_INTEGRATION=ON
-    cmake --build build-acceptance --config Release
-    ctest --test-dir build-acceptance -C Release --output-on-failure
+    .\build\Release\sorxd.exe --check-config configs\appliance\sorx-verdin.yaml
+    .\build\Release\sorx_multi_mockx_demo.exe configs\multi_mockx\sorx.yaml
 
-Run the multi-venue demonstration:
-
-    build-acceptance/Release/sorx_multi_mockx_demo.exe configs/multi_mockx/sorx.ini
+The default build includes the in-process acceptance suite. To also build the
+QuickFIX adapter, set `SORX_ENABLE_QUICKFIX=ON` and supply the QuickFIX install
+prefix as described in the [build instructions](README.md#optional-quickfix-adapter).
+The following commands run in the sibling MockX repository.
 
 Rebuild and test the MockX feed facade:
 

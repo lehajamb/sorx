@@ -9,13 +9,11 @@ For the embedded library's journal and reconciliation behavior, use
 [Persistence and recovery](https://github.com/lehajamb/sorx/wiki/Persistence-and-Recovery).
 The appliance foundation has different recorder, readiness and HA boundaries.
 
-## What can be operated today
+## Offline commands in this checkout
 
-The five process shells provide help, version and offline DeviceConfig
-validation; `sorxctl` also migrates legacy appliance INI. They refuse runtime
-activation. Follow
-[Device configuration and CLI](https://github.com/lehajamb/sorx/wiki/Device-Configuration-and-CLI)
-to exercise those supported commands.
+The build includes `sorxd` and `sorxctl`. Both provide help, version information and offline strict YAML v1 validation. [Device configuration and CLI](https://github.com/lehajamb/sorx/wiki/Device-Configuration-and-CLI)
+
+## Deployment baseline at the pinned revision
 
 `deploy/linux` and the systemd files are image-build inputs and supervision
 blueprints. Do not enable `sorx.target` as a deployment recipe for this

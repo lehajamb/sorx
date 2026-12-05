@@ -1,39 +1,23 @@
 # Getting Started
 
-This walkthrough builds the embedded reference model and runs one protected IOC order across two in-process MockX venue profiles. It needs no external exchange, socket service, credentials or QuickFIX installation. The appliance libraries and offline command shells also build, but are a separate execution tier.
-
-## Prerequisites
-
-Use Windows with Visual Studio or Build Tools containing the C++ x64 tools and Windows SDK, CMake 3.20 or newer, and Git. The selected CMake version must support your Visual Studio generator; the checked-in presets specifically name Visual Studio 18 2026. Python 3 enables the configuration-schema test. Node.js is needed only for the interactive guide's separate smoke test.
-
-The commands below are PowerShell commands from the repository root. The pinned revision's Linux build has a known compiler failure; see [Build and Installation](https://github.com/lehajamb/sorx/wiki/Build-and-Installation).
-
-## Get the documented source
-
-```powershell
-git clone https://github.com/lehajamb/sorx.git
-cd sorx
-git checkout 3234de923d6497b9a119c80485a717ac24d4e6fe
-```
-
-The checkout intentionally selects the revision documented here. Use a development branch when making your own changes.
+Run these PowerShell commands from the root of the checkout containing this guide. The walkthrough builds the router libraries, runs one protected IOC order across two in-process MockX venues, and validates an appliance configuration offline.
 
 ## Configure, build and test
 
+Install the Visual Studio C++ x64 tools, Windows SDK, and a CMake release supporting your generator. The project requires at least CMake 3.20.
+
 ```powershell
-cmake -S . -B build-wiki -A x64 -DBUILD_TESTING=ON -DSORX_ENABLE_QUICKFIX=OFF -DSORX_ENABLE_INTEGRATION=ON -DSORX_BUILD_APPLIANCE=ON
-cmake --build build-wiki --config Release --parallel 4
+cmake -S . -B build-wiki -A x64
+cmake --build build-wiki --config Release --parallel
 ctest --test-dir build-wiki -C Release --output-on-failure
 ```
 
-Use a fresh build directory if switching generators. `--parallel 4` bounds build concurrency on a development machine. Release tests retain their assertions; the project explicitly undefines `NDEBUG` for its test executables.
-
-`SORX_ENABLE_INTEGRATION=ON` adds the deterministic example and its test. It does not enable a networked deployment. With Python available, the Windows integration suite has 47 tests at this revision, including the installed-package consumer check.
+Testing is enabled by default. This build includes the demo, `sorxd`, and `sorxctl`. For Linux commands and the optional QuickFIX build, see [Build and Installation](https://github.com/lehajamb/sorx/wiki/Build-and-Installation).
 
 ## Run the two-venue example
 
 ```powershell
-.\build-wiki\Release\sorx_multi_mockx_demo.exe configs\multi_mockx\sorx.ini
+.\build-wiki\Release\sorx_multi_mockx_demo.exe configs\multi_mockx\sorx.yaml
 ```
 
 Expected transcript:
@@ -54,25 +38,15 @@ The parent requests ten units with protection 101. Venue A supplies four at 100;
 
 The demo verifies its expected transitions and returns nonzero on a mismatch. Its FIX lines are normalized field-value transcripts, not complete network messages. It feeds normalized events into the real feed engine and runtime, then supplies local acceptance, acknowledgement and fill events in deterministic order.
 
-## Check an appliance configuration offline
+## Validate a configuration offline
 
 ```powershell
-.\build-wiki\Release\sorxctl.exe --check-config configs\appliance\sorx-device-v2.yaml
-python tests\check_device_config_schema_contract.py --self-test
+.\build-wiki\Release\sorxd.exe --check-config configs\multi_mockx\sorx.yaml
+.\build-wiki\Release\sorxctl.exe --check-config configs\appliance\sorx-verdin.yaml
 ```
 
-The first command checks the appliance DeviceConfig v2 example; the second verifies the C++/protobuf schema contract and its negative checks. Passing them does not establish hardware readiness or start order routing. The embedded demo's INI and the appliance YAML are distinct configuration systems.
+Both programs use the same strict YAML v1 loader. Successful validation prints the account, instrument, venue and route counts, and the route-critical SHA-256 digest. The two fixtures describe the in-process demo and the Verdin appliance profile respectively. [Device configuration and CLI](https://github.com/lehajamb/sorx/wiki/Device-Configuration-and-CLI)
 
 ## Explore the behavior
 
-Open the [visual guide](https://lehajamb.github.io/sorx/) to step through routing, order ownership and recovery. For a local copy, open `doc/index.html`, or serve the repository:
-
-```powershell
-python -m http.server 8765 --bind 127.0.0.1 --directory .
-```
-
-Browse `http://127.0.0.1:8765/doc/index.html`; stop the local server with Ctrl+C. Its optional Google Fonts have system-font fallbacks.
-
-Continue with [Embedded Cpp API](https://github.com/lehajamb/sorx/wiki/Embedded-Cpp-API) to integrate a host application, [Embedded Configuration](https://github.com/lehajamb/sorx/wiki/Embedded-Configuration) to understand the fixture, and [MockX and QuickFIX Integration](https://github.com/lehajamb/sorx/wiki/MockX-and-QuickFIX-Integration) for the native-session boundary.
-
-Sources: [demo](https://github.com/lehajamb/sorx/blob/3234de923d6497b9a119c80485a717ac24d4e6fe/examples/multi_mockx/main.cpp), [example contract](https://github.com/lehajamb/sorx/blob/3234de923d6497b9a119c80485a717ac24d4e6fe/examples/multi_mockx/README.md), [fixture](https://github.com/lehajamb/sorx/blob/3234de923d6497b9a119c80485a717ac24d4e6fe/configs/multi_mockx/sorx.ini), and [build definitions](https://github.com/lehajamb/sorx/blob/3234de923d6497b9a119c80485a717ac24d4e6fe/CMakeLists.txt).
+The [interactive guide](https://lehajamb.github.io/sorx/) illustrates routing, order ownership and recovery. The [MockX and QuickFIX integration guide](https://github.com/lehajamb/sorx/wiki/MockX-and-QuickFIX-Integration) covers the optional network adapter.
