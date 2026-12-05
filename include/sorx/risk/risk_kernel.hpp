@@ -38,18 +38,40 @@ struct RiskLimits final {
     std::uint32_t maximum_open_orders{};
     Price minimum_price{};
     Price maximum_price{};
+
+    [[nodiscard]] static constexpr RiskLimits permissive() noexcept {
+        return RiskLimits{
+            Quantity{1'000'000'000ULL},
+            Notional{1'000'000'000'000'000ULL},
+            Quantity{1'000'000'000ULL},
+            Notional{1'000'000'000'000'000ULL},
+            1'000'000U,
+            Price{1},
+            Price{1'000'000'000'000LL},
+        };
+    }
 };
 
 struct TokenBucketConfig final {
     std::uint32_t capacity{};
     std::uint32_t refill_tokens{};
     std::uint64_t refill_interval_ns{};
+
+    [[nodiscard]] static constexpr TokenBucketConfig permissive() noexcept {
+        return TokenBucketConfig{1'000'000U, 1'000'000U, 1U};
+    }
 };
 
 struct AccountRiskConfig final {
     AccountId account_id{};
     RiskPermission permissions{RiskPermission::None};
     RiskLimits limits;
+
+    [[nodiscard]] static constexpr AccountRiskConfig permissive(
+        const AccountId id) noexcept {
+        return AccountRiskConfig{
+            id, RiskPermission::NewAndCancel, RiskLimits::permissive()};
+    }
 };
 
 struct ClientRiskConfig final {
@@ -59,6 +81,18 @@ struct ClientRiskConfig final {
     RiskLimits limits;
     TokenBucketConfig normal_rate;
     TokenBucketConfig cancel_rate;
+
+    [[nodiscard]] static constexpr ClientRiskConfig permissive(
+        const ClientId id,
+        const AccountId account) noexcept {
+        return ClientRiskConfig{
+            id,
+            account,
+            RiskPermission::NewAndCancel,
+            RiskLimits::permissive(),
+            TokenBucketConfig::permissive(),
+            TokenBucketConfig::permissive()};
+    }
 };
 
 struct RiskKernelConfig final {
@@ -70,6 +104,21 @@ struct RiskKernelConfig final {
     std::size_t active_parent_capacity{};
     std::size_t dedupe_capacity{};
     std::size_t restricted_instrument_capacity{};
+
+    [[nodiscard]] static constexpr RiskKernelConfig permissive(
+        const std::uint64_t risk_gen = 1U,
+        const std::uint64_t config_gen = 1U) noexcept {
+        return RiskKernelConfig{
+            risk_gen,
+            config_gen,
+            {0x534f52585f544553ULL, 0x545f5045524d4954ULL},
+            8U,
+            8U,
+            64U,
+            128U,
+            8U,
+        };
+    }
 };
 
 enum class RiskCommandKind : std::uint8_t {

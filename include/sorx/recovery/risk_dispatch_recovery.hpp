@@ -1,7 +1,7 @@
 #pragma once
 
 #include "sorx/dataplane/route_kernel.hpp"
-#include "sorx/fastpath/risk_dispatch_pipeline.hpp"
+#include "sorx/fastpath/dispatch_pipeline.hpp"
 #include "sorx/recorder/flight_recorder.hpp"
 #include "sorx/risk/risk_kernel.hpp"
 
@@ -187,7 +187,7 @@ struct RiskDispatchRecoveryMetadata final {
     risk::RiskKernelMetadata risk{};
 };
 
-// Recovery-only coordinator for canonical RiskDispatchPipeline batches. It
+// Recovery-only coordinator for canonical DispatchPipeline batches. It
 // deliberately has no encoder, venue registry, queue, transport or recorder
 // authorization interface; consequently replay can reconstruct state but can
 // never emit or authorize an external effect.

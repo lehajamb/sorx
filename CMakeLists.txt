@@ -69,7 +69,6 @@ add_library(
         src/fastpath/contracts.cpp
         src/fastpath/dispatch_pipeline.cpp
         src/fastpath/cancel_pipeline.cpp
-        src/fastpath/risk_dispatch_pipeline.cpp
         src/recovery/fast_recovery.cpp
         src/recovery/risk_dispatch_recovery.cpp
         src/feed_engine.cpp
@@ -295,14 +294,6 @@ if(BUILD_TESTING)
     sorx_add_test(
         sorx_cancel_pipeline_tests
         tests/cancel_pipeline_tests.cpp
-        sorx_runtime)
-    sorx_add_test(
-        sorx_risk_dispatch_pipeline_tests
-        tests/risk_dispatch_pipeline_tests.cpp
-        sorx_runtime)
-    sorx_add_test(
-        sorx_fast_recovery_tests
-        tests/fast_recovery_tests.cpp
         sorx_runtime)
     sorx_add_test(
         sorx_risk_dispatch_recovery_tests

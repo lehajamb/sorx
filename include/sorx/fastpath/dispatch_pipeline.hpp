@@ -3,11 +3,12 @@
 #include "sorx/dataplane/route_kernel.hpp"
 #include "sorx/dataplane/spsc_ring.hpp"
 #include "sorx/fastpath/contracts.hpp"
+#include "sorx/risk/risk_kernel.hpp"
 
 #include <array>
 #include <atomic>
-#include <cstddef>
 #include <compare>
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <type_traits>
@@ -21,15 +22,15 @@ inline constexpr std::size_t kCancelVenueQueueCapacity = 16U;
 inline constexpr std::size_t kMaximumRecordedDepthSlices = 64U;
 
 enum class DispatchRecordType : std::uint16_t {
-    ParentCommand = 0x1001U,
-    PinnedRoutingInputs = 0x1002U,
-    RouteAndRiskDecision = 0x1003U,
-    ChildDispatches = 0x1004U,
+    ClientAccountCommand = 0x1201U,
+    AccountClientRiskDelta = 0x1202U,
+    PinnedRouteInputs = 0x1203U,
+    RouteDecision = 0x1204U,
+    ExactChildFrames = 0x1205U,
 };
 
-// Version 2 adds adaptive-policy order binding, complete policy/fact pins,
-// rank, score evidence, and exact hard-exclusion reason to PinnedRoutingInputs.
 inline constexpr std::uint16_t kDispatchRecordVersion = 3U;
+inline constexpr std::uint32_t kDispatchSchemaMagic = 0x53524450U;  // SRDP
 
 struct AuthorizedFrame final {
     EncodedFrame frame{};
@@ -154,10 +155,14 @@ struct DispatchRequestMetadata final {
 
 enum class DispatchPipelineStatus : std::uint8_t {
     Dispatched,
-    FailStopped,
     InvalidRequest,
+    FailStopped,
     RegistryNotReady,
-    PlanRejected,
+    RiskDuplicateReplay,
+    RiskDuplicateConflict,
+    RiskRejected,
+    GenerationMismatch,
+    RouteRejected,
     VenueUnavailable,
     NormalQueueCapacityUnavailable,
     FrameEncodingFailed,
@@ -166,29 +171,49 @@ enum class DispatchPipelineStatus : std::uint8_t {
     RecorderAppendRejected,
     DurableTokenUnavailable,
     DurableTokenRejected,
-    DualDurabilityRejected,
-    FenceRejected,
-    KernelCommitRejected,
-    QueueOwnershipInvariantViolated,
+    RiskCommitRejectedFailStop,
+    RouteCommitRejectedFailStop,
+    QueueOwnershipInvariantFailStop,
+    RemainderReleaseRejectedFailStop,
+    RemainderAccountingPreflightRejected,
 };
 
-enum class DispatchRecoveryPhase : std::uint8_t {
-    None,
-    DurableOnly,
-    KernelCommitted,
+enum class RecoveryCommitPhase : std::uint8_t {
+    None = 0U,
+    DurableOnly = 1U,
+    RiskCommitted = 2U,
+    RiskAndRouteCommitted = 3U,
+    RiskAndRemainderReleased = 4U,
 };
 
-// Once a local durable authorization exists, any later failure is resolved by
-// replay/reconciliation, never by continuing to route in the same process.
-// A zero batch_id means append reported success but failed to publish a token,
-// which is itself a recorder invariant violation requiring operator recovery.
+enum class RemainderAccountingStatus : std::uint8_t {
+    NotRequired = 0U,
+    Pending = 1U,
+    Applied = 2U,
+    ParentNotFound = 3U,
+    InvalidQuantity = 4U,
+    QuantityExceedsReservation = 5U,
+    InvariantViolation = 6U,
+    GenerationExhausted = 7U,
+    RecoveryOnly = 8U,
+};
+
+// A non-empty value means the process must remain fenced and restart through
+// durable replay. The batch is the authority: software commits are deliberately
+// not described as transactional and no in-process rollback is attempted.
 struct DispatchRecoveryRequirement final {
     bool required{};
+    bool durable_locator_complete{};
     std::uint64_t durable_batch_id{};
     std::uint64_t producer_sequence{};
-    DispatchRecoveryPhase applied_phase{DispatchRecoveryPhase::None};
-    dataplane::CommitStatus commit_status{
+    RecoveryCommitPhase applied_phase{RecoveryCommitPhase::None};
+    risk::RiskCommitStatus risk_commit_status{
+        risk::RiskCommitStatus::NotCommittable};
+    dataplane::CommitStatus route_commit_status{
         dataplane::CommitStatus::InvalidPlan};
+    Quantity unrouted_remainder{};
+    RemainderAccountingStatus remainder_accounting_status{
+        RemainderAccountingStatus::NotRequired};
     recorder::HashChainDigest batch_hash{};
 
     constexpr auto operator<=>(
@@ -197,12 +222,22 @@ struct DispatchRecoveryRequirement final {
 
 struct DispatchPipelineResult final {
     DispatchPipelineStatus status{DispatchPipelineStatus::InvalidRequest};
-    dataplane::PlanStatus plan_status{dataplane::PlanStatus::InvalidInput};
+    risk::RiskPlanDisposition risk_disposition{
+        risk::RiskPlanDisposition::Invalid};
+    risk::RiskVerdict risk_verdict{risk::RiskVerdict::InvalidCommand};
+    risk::RiskCommitStatus risk_commit_status{
+        risk::RiskCommitStatus::NotCommittable};
+    dataplane::PlanStatus route_plan_status{
+        dataplane::PlanStatus::InvalidInput};
+    dataplane::CommitStatus route_commit_status{
+        dataplane::CommitStatus::InvalidPlan};
     FrameEncodeStatus encode_status{FrameEncodeStatus::Failed};
     recorder::AppendStatus append_status{recorder::AppendStatus::InvalidBatch};
-    dataplane::CommitStatus commit_status{dataplane::CommitStatus::InvalidPlan};
     recorder::DurableToken token{};
     std::uint16_t child_count{};
+    Quantity unrouted_remainder{};
+    RemainderAccountingStatus remainder_accounting_status{
+        RemainderAccountingStatus::NotRequired};
     DispatchRecoveryRequirement recovery{};
 
     [[nodiscard]] constexpr bool dispatched() const noexcept {
@@ -210,20 +245,21 @@ struct DispatchPipelineResult final {
     }
 };
 
-// Single-coordinator bounded route -> record -> commit -> enqueue pipeline.
-// Construct and register dependencies before READY. Pipeline-owned code in
-// try_dispatch() performs no general-heap allocation and never sleeps or polls
-// a timer; production recorder/connector backends must honor the same hot-path
-// contract.
+// Single-owner composition of account/client pre-trade risk, route/venue risk
+// reservation, one durable dispatch batch, and native TX queues. All
+// dependencies are fixed before READY. try_dispatch() is bounded, noexcept,
+// and allocation-free in pipeline-owned code.
 class DispatchPipeline final {
 public:
     DispatchPipeline(
-        dataplane::RouteKernel& kernel,
+        risk::RiskKernel& account_risk,
+        dataplane::RouteKernel& route_kernel,
         recorder::IFlightRecorder& recorder,
         const FixedVenueRegistry& venues,
         DispatchPipelinePolicy policy) noexcept;
 
     [[nodiscard]] DispatchPipelineResult try_dispatch(
+        const risk::RiskCommand& command,
         const ParentOrder& parent,
         std::span<const dataplane::BookSlotView> pinned_views,
         DispatchRequestMetadata metadata) noexcept;
@@ -234,19 +270,24 @@ public:
 
 private:
     [[nodiscard]] bool build_durable_batch(
-        const dataplane::RoutePlan& plan,
+        const risk::RiskDelta& risk_delta,
+        const dataplane::RoutePlan& route_plan,
         std::span<const dataplane::BookSlotView> pinned_views,
         std::span<const EncodedFrame> frames,
         DispatchRequestMetadata metadata,
         recorder::DurableBatch& batch) const noexcept;
 
     void require_recovery(
-        std::uint64_t producer_sequence,
-        const recorder::DurableToken* token,
-        DispatchRecoveryPhase applied_phase,
-        dataplane::CommitStatus commit_status) noexcept;
+        const recorder::DurableToken& token,
+        std::uint64_t fallback_producer_sequence,
+        RecoveryCommitPhase applied_phase,
+        risk::RiskCommitStatus risk_status,
+        dataplane::CommitStatus route_status,
+        Quantity unrouted_remainder,
+        RemainderAccountingStatus remainder_status) noexcept;
 
-    dataplane::RouteKernel* kernel_{};
+    risk::RiskKernel* account_risk_{};
+    dataplane::RouteKernel* route_kernel_{};
     recorder::IFlightRecorder* recorder_{};
     const FixedVenueRegistry* venues_{};
     DispatchPipelinePolicy policy_{};

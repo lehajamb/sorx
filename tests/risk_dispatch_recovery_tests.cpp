@@ -574,7 +574,7 @@ struct Producer final {
     Encoder encoder_one;
     Encoder encoder_two;
     FixedVenueRegistry registry;
-    RiskDispatchPipeline pipeline;
+    DispatchPipeline pipeline;
 };
 
 [[nodiscard]] RiskDispatchRecoveryConfiguration recovery_configuration()
@@ -750,7 +750,7 @@ void assert_recovered(const RecoveryFixture& fixture);
     if (conflicting_payload) {
         order.payload_digest[0U] ^= std::byte{0x5aU};
     }
-    const RiskDispatchResult dispatched = producer.pipeline.try_dispatch(
+    const DispatchPipelineResult dispatched = producer.pipeline.try_dispatch(
         order,
         parent(),
         market,

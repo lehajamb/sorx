@@ -538,6 +538,15 @@ void test_dispatch_record_contains_exact_policy_pin_rank_and_score() {
     RouteKernel kernel{
         config, *table, AdaptivePolicyMode::Required,
         WireIdentityMode::ReferenceGeneric};
+    const std::array accounts{risk::AccountRiskConfig::permissive(1U)};
+    const std::array clients{risk::ClientRiskConfig::permissive(1U, 1U)};
+    const std::array<InstrumentId, 0U> restricted{};
+    risk::RiskKernel risk_kernel{
+        risk::RiskKernelConfig::permissive(
+            config.risk.generation, kConfigurationGeneration),
+        accounts,
+        clients,
+        restricted};
     recorder::InMemoryMirroredTier0 tier0({32U, 4U, 4U, false});
     VenueTxQueues venue_one;
     VenueTxQueues venue_two;
@@ -550,6 +559,7 @@ void test_dispatch_record_contains_exact_policy_pin_rank_and_score() {
            VenueRegistrationStatus::Registered);
     assert(registry.seal());
     DispatchPipeline pipeline(
+        risk_kernel,
         kernel,
         tier0,
         registry,
@@ -557,7 +567,19 @@ void test_dispatch_record_contains_exact_policy_pin_rank_and_score() {
             kLeadershipEpoch,
             kConfigurationGeneration,
             recorder::DurabilityDomain::VolatileSoftwareReference});
+    risk::RiskCommand command{};
+    command.kind = risk::RiskCommandKind::NewOrder;
+    command.request_id = 1U;
+    command.payload_digest[0] = std::byte{0x41U};
+    command.client_id = 1U;
+    command.account_id = 1U;
+    command.parent_order_id = order.id;
+    command.instrument = order.instrument;
+    command.side = order.side;
+    command.quantity = order.quantity;
+    command.limit_price = order.limit_price;
     const DispatchPipelineResult dispatched = pipeline.try_dispatch(
+        command,
         order,
         ranked_views,
         DispatchRequestMetadata{91U, kDecisionTimeNs, 1'060U, 1'055U});
@@ -567,10 +589,10 @@ void test_dispatch_record_contains_exact_policy_pin_rank_and_score() {
     recorder::DurableToken token;
     assert(tier0.read(dispatched.token.batch_id, batch, token) ==
            recorder::ReadStatus::Ok);
-    const auto record = batch.record(1U);
+    const auto record = batch.record(2U);
     assert(record.has_value());
     assert(record->type ==
-           static_cast<std::uint16_t>(DispatchRecordType::PinnedRoutingInputs));
+           static_cast<std::uint16_t>(DispatchRecordType::PinnedRouteInputs));
     assert(record->version == kDispatchRecordVersion);
     const std::span<const std::byte> payload = record->payload;
     assert(payload.size() > 445U);

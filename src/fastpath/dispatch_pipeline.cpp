@@ -13,70 +13,80 @@ namespace {
 using BatchWriter =
     support::FixedBufferWriter<recorder::kMaximumDurableBatchBytes>;
 
+[[nodiscard]] bool append_record(
+    recorder::DurableBatch& batch,
+    const DispatchRecordType type,
+    const BatchWriter& writer) noexcept {
+    return writer.valid() && batch.try_append_record(
+        static_cast<std::uint16_t>(type),
+        kDispatchRecordVersion,
+        writer.bytes());
+}
+
 [[nodiscard]] bool write_book_version(
     BatchWriter& writer,
     const md::BookVersion& version) noexcept {
     return writer.put_u32(version.venue.value()) &&
-           writer.put_u32(version.instrument.value()) &&
-           writer.put_u64(version.feed_session_epoch) &&
-           writer.put_u64(version.recovery_generation) &&
-           writer.put_u64(version.view_generation) &&
-           writer.put_u64(version.last_applied_sequence) &&
-           writer.put_u64(version.next_sequence);
+        writer.put_u32(version.instrument.value()) &&
+        writer.put_u64(version.feed_session_epoch) &&
+        writer.put_u64(version.recovery_generation) &&
+        writer.put_u64(version.view_generation) &&
+        writer.put_u64(version.last_applied_sequence) &&
+        writer.put_u64(version.next_sequence);
 }
 
 [[nodiscard]] bool write_policy_versions(
     BatchWriter& writer,
     const policy::PolicyVersionPin& pin) noexcept {
     return writer.put_u64(pin.policy_generation) &&
-           writer.put_u64(pin.fee_generation) &&
-           writer.put_u64(pin.metric_generation) &&
-           writer.put_u64(pin.weight_generation) &&
-           writer.put_u64(pin.compliance_generation) &&
-           writer.put_u64(pin.compliance_rule_pack_id) &&
-           writer.put_u64(pin.compliance_rule_pack_version) &&
-           writer.put_u64(pin.compliance_effective_from_utc_ns) &&
-           writer.put_u64(pin.compliance_effective_until_utc_ns);
+        writer.put_u64(pin.fee_generation) &&
+        writer.put_u64(pin.metric_generation) &&
+        writer.put_u64(pin.weight_generation) &&
+        writer.put_u64(pin.compliance_generation) &&
+        writer.put_u64(pin.compliance_rule_pack_id) &&
+        writer.put_u64(pin.compliance_rule_pack_version) &&
+        writer.put_u64(pin.compliance_effective_from_utc_ns) &&
+        writer.put_u64(pin.compliance_effective_until_utc_ns);
 }
 
 [[nodiscard]] bool write_policy_order(
     BatchWriter& writer,
     const policy::PolicyOrder& order) noexcept {
     return writer.put_u64(order.parent_order_id.value()) &&
-           writer.put_u32(order.instrument.value()) &&
-           writer.put_u8(static_cast<std::uint8_t>(order.side)) &&
-           writer.put_u8(static_cast<std::uint8_t>(order.intent)) &&
-           writer.put_u64(order.quantity.units) &&
-           writer.put_i64(order.limit_price.units) &&
-           writer.put_u64(order.decision_monotonic_ns) &&
-           writer.put_u64(order.decision_utc_ns);
+        writer.put_u32(order.instrument.value()) &&
+        writer.put_u8(static_cast<std::uint8_t>(order.side)) &&
+        writer.put_u8(static_cast<std::uint8_t>(order.intent)) &&
+        writer.put_u64(order.quantity.units) &&
+        writer.put_i64(order.limit_price.units) &&
+        writer.put_u64(order.decision_monotonic_ns) &&
+        writer.put_u64(order.decision_utc_ns);
 }
 
 [[nodiscard]] bool write_fact_versions(
     BatchWriter& writer,
     const policy::VenueFactPin& pin) noexcept {
     return writer.put_u32(pin.venue.value()) &&
-           writer.put_u64(pin.versions.route_generation) &&
-           writer.put_u64(pin.versions.market_generation) &&
-           writer.put_u64(pin.versions.order_entry_generation) &&
-           writer.put_u64(pin.versions.risk_generation) &&
-           writer.put_u64(pin.versions.throttle_generation) &&
-           writer.put_u64(pin.versions.tx_credit_generation) &&
-           writer.put_u64(pin.versions.protected_quote_generation) &&
-           writer.put_u64(pin.versions.fee_generation) &&
-           writer.put_u64(pin.versions.metric_generation);
+        writer.put_u64(pin.versions.route_generation) &&
+        writer.put_u64(pin.versions.market_generation) &&
+        writer.put_u64(pin.versions.order_entry_generation) &&
+        writer.put_u64(pin.versions.risk_generation) &&
+        writer.put_u64(pin.versions.throttle_generation) &&
+        writer.put_u64(pin.versions.tx_credit_generation) &&
+        writer.put_u64(pin.versions.protected_quote_generation) &&
+        writer.put_u64(pin.versions.fee_generation) &&
+        writer.put_u64(pin.versions.metric_generation);
 }
 
 [[nodiscard]] bool write_score(
     BatchWriter& writer,
     const policy::ScoreBreakdown& score) noexcept {
     return writer.put_i64(score.depth_reward) &&
-           writer.put_i64(score.fee_economics) &&
-           writer.put_i64(score.fill_quality_reward) &&
-           writer.put_i64(score.adverse_selection_penalty) &&
-           writer.put_i64(score.latency_penalty) &&
-           writer.put_i64(score.reject_penalty) &&
-           writer.put_i64(score.total) && writer.put_bool(score.saturated);
+        writer.put_i64(score.fee_economics) &&
+        writer.put_i64(score.fill_quality_reward) &&
+        writer.put_i64(score.adverse_selection_penalty) &&
+        writer.put_i64(score.latency_penalty) &&
+        writer.put_i64(score.reject_penalty) &&
+        writer.put_i64(score.total) && writer.put_bool(score.saturated);
 }
 
 [[nodiscard]] bool write_adaptive_policy_overlay(
@@ -100,22 +110,43 @@ using BatchWriter =
     }
     const policy::RankedCandidate& evidence = overlay.evidence;
     return writer.put_u32(evidence.venue.value()) &&
-           writer.put_i64(evidence.executable_price.units) &&
-           writer.put_u64(evidence.available_depth.units) &&
-           writer.put_u64(evidence.quote_age_ns) &&
-           writer.put_u64(evidence.maximum_quote_age_ns) &&
-           writer.put_u32(evidence.throttle_credits) &&
-           writer.put_u32(evidence.normal_tx_credits) &&
-           writer.put_bool(evidence.protected_quote.view_healthy) &&
-           writer.put_bool(evidence.protected_quote.best_opposite_present) &&
-           writer.put_i64(evidence.protected_quote.best_opposite_price.units) &&
-           writer.put_u32(static_cast<std::uint32_t>(evidence.fee_ppm_used)) &&
-           writer.put_u32(evidence.metrics.fill_quality_ppm) &&
-           writer.put_u32(evidence.metrics.adverse_selection_ppm) &&
-           writer.put_u32(evidence.metrics.reject_rate_ppm) &&
-           writer.put_u64(evidence.metrics.measured_latency_ns) &&
-           write_score(writer, evidence.score) &&
-           writer.put_u32(evidence.configured_priority);
+        writer.put_i64(evidence.executable_price.units) &&
+        writer.put_u64(evidence.available_depth.units) &&
+        writer.put_u64(evidence.quote_age_ns) &&
+        writer.put_u64(evidence.maximum_quote_age_ns) &&
+        writer.put_u32(evidence.throttle_credits) &&
+        writer.put_u32(evidence.normal_tx_credits) &&
+        writer.put_bool(evidence.protected_quote.view_healthy) &&
+        writer.put_bool(evidence.protected_quote.best_opposite_present) &&
+        writer.put_i64(evidence.protected_quote.best_opposite_price.units) &&
+        writer.put_u32(static_cast<std::uint32_t>(evidence.fee_ppm_used)) &&
+        writer.put_u32(evidence.metrics.fill_quality_ppm) &&
+        writer.put_u32(evidence.metrics.adverse_selection_ppm) &&
+        writer.put_u32(evidence.metrics.reject_rate_ppm) &&
+        writer.put_u64(evidence.metrics.measured_latency_ns) &&
+        write_score(writer, evidence.score) &&
+        writer.put_u32(evidence.configured_priority);
+}
+
+[[nodiscard]] constexpr RemainderAccountingStatus remainder_status(
+    const risk::RiskAccountingStatus status) noexcept {
+    switch (status) {
+        case risk::RiskAccountingStatus::Applied:
+            return RemainderAccountingStatus::Applied;
+        case risk::RiskAccountingStatus::ParentNotFound:
+            return RemainderAccountingStatus::ParentNotFound;
+        case risk::RiskAccountingStatus::InvalidQuantity:
+            return RemainderAccountingStatus::InvalidQuantity;
+        case risk::RiskAccountingStatus::QuantityExceedsReservation:
+            return RemainderAccountingStatus::QuantityExceedsReservation;
+        case risk::RiskAccountingStatus::InvariantViolation:
+            return RemainderAccountingStatus::InvariantViolation;
+        case risk::RiskAccountingStatus::GenerationExhausted:
+            return RemainderAccountingStatus::GenerationExhausted;
+        case risk::RiskAccountingStatus::RecoveryOnly:
+            return RemainderAccountingStatus::RecoveryOnly;
+    }
+    return RemainderAccountingStatus::InvariantViolation;
 }
 
 [[nodiscard]] const dataplane::BookSlotView* find_view(
@@ -164,44 +195,73 @@ using BatchWriter =
     if (!view->has_book) {
         return true;
     }
-    return writer.put_u32(view->book.channel.value()) &&
-           writer.put_u32(view->book.profile.value()) &&
-           writer.put_i64(view->book.exchange_timestamp_ns) &&
-           writer.put_bool(view->book.depth_truncated);
+    return write_book_version(writer, view->book.version()) &&
+        writer.put_u32(view->book.channel.value()) &&
+        writer.put_u32(view->book.profile.value()) &&
+        writer.put_i64(view->book.exchange_timestamp_ns) &&
+        writer.put_u64(view->book.local_receive_time_ns) &&
+        writer.put_u64(view->book.local_publication_time_ns) &&
+        writer.put_u8(static_cast<std::uint8_t>(view->book.feed_state)) &&
+        writer.put_u8(static_cast<std::uint8_t>(view->book.trading_state)) &&
+        writer.put_bool(view->book.depth_truncated);
 }
 
 [[nodiscard]] bool write_depth_slice(
     BatchWriter& writer,
     const VenueId venue,
-    const Side book_side,
-    const std::uint16_t level_index,
+    const Side side,
+    const std::uint16_t index,
     const md::Level& level) noexcept {
     return writer.put_u32(venue.value()) &&
-           writer.put_u8(static_cast<std::uint8_t>(book_side)) &&
-           writer.put_u16(level_index) &&
-           writer.put_i64(level.price.units) &&
-           writer.put_u64(level.quantity.units) &&
-           writer.put_u32(level.order_count);
+        writer.put_u8(static_cast<std::uint8_t>(side)) &&
+        writer.put_u16(index) && writer.put_i64(level.price.units) &&
+        writer.put_u64(level.quantity.units) &&
+        writer.put_u32(level.order_count);
 }
 
-[[nodiscard]] bool append_record(
-    recorder::DurableBatch& batch,
-    const DispatchRecordType type,
-    const BatchWriter& writer) noexcept {
-    return writer.valid() && batch.try_append_record(
-        static_cast<std::uint16_t>(type),
-        kDispatchRecordVersion,
-        writer.bytes());
+[[nodiscard]] bool write_risk_command(
+    BatchWriter& writer,
+    const risk::RiskCommand& command) noexcept {
+    return writer.put_u8(static_cast<std::uint8_t>(command.kind)) &&
+        writer.put_u64(command.request_id) &&
+        writer.put_bytes(command.payload_digest) &&
+        writer.put_u64(command.client_id) &&
+        writer.put_u64(command.account_id) &&
+        writer.put_u64(command.parent_order_id.value()) &&
+        writer.put_u32(command.instrument.value()) &&
+        writer.put_u8(static_cast<std::uint8_t>(command.side)) &&
+        writer.put_u64(command.quantity.units) &&
+        writer.put_i64(command.limit_price.units);
 }
 
-[[nodiscard]] bool valid_policy(
-    const DispatchPipelinePolicy policy) noexcept {
+[[nodiscard]] bool write_scope_counters(
+    BatchWriter& writer,
+    const risk::ScopeRiskCounters& counters) noexcept {
+    return writer.put_bool(counters.found) &&
+        writer.put_u64(counters.open_quantity.units) &&
+        writer.put_u64(counters.open_notional.units) &&
+        writer.put_u32(counters.open_orders) &&
+        writer.put_u32(counters.normal_tokens) &&
+        writer.put_u32(counters.cancel_tokens);
+}
+
+[[nodiscard]] bool valid_policy(const DispatchPipelinePolicy policy) noexcept {
     const bool valid_domain =
         policy.required_domain ==
             recorder::DurabilityDomain::VolatileSoftwareReference ||
         policy.required_domain == recorder::DurabilityDomain::HardwarePersistent;
     return policy.leadership_epoch != 0U &&
-           policy.configuration_generation != 0U && valid_domain;
+        policy.configuration_generation != 0U && valid_domain;
+}
+
+[[nodiscard]] bool command_matches_parent(
+    const risk::RiskCommand& command,
+    const ParentOrder& parent) noexcept {
+    return command.kind == risk::RiskCommandKind::NewOrder &&
+        command.parent_order_id == parent.id &&
+        command.instrument == parent.instrument && command.side == parent.side &&
+        command.quantity == parent.quantity &&
+        command.limit_price == parent.limit_price;
 }
 
 }  // namespace
@@ -316,11 +376,13 @@ std::size_t FixedVenueRegistry::size() const noexcept {
 }
 
 DispatchPipeline::DispatchPipeline(
-    dataplane::RouteKernel& kernel,
+    risk::RiskKernel& account_risk,
+    dataplane::RouteKernel& route_kernel,
     recorder::IFlightRecorder& flight_recorder,
     const FixedVenueRegistry& venues,
     const DispatchPipelinePolicy policy) noexcept
-    : kernel_(&kernel),
+    : account_risk_(&account_risk),
+      route_kernel_(&route_kernel),
       recorder_(&flight_recorder),
       venues_(&venues),
       policy_(policy) {}
@@ -329,27 +391,39 @@ bool DispatchPipeline::fail_stopped() const noexcept {
     return recovery_.required;
 }
 
-DispatchRecoveryRequirement DispatchPipeline::recovery_requirement()
-    const noexcept {
+DispatchRecoveryRequirement
+DispatchPipeline::recovery_requirement() const noexcept {
     return recovery_;
 }
 
 void DispatchPipeline::require_recovery(
-    const std::uint64_t producer_sequence,
-    const recorder::DurableToken* const token,
-    const DispatchRecoveryPhase applied_phase,
-    const dataplane::CommitStatus commit_status) noexcept {
+    const recorder::DurableToken& token,
+    const std::uint64_t fallback_producer_sequence,
+    const RecoveryCommitPhase applied_phase,
+    const risk::RiskCommitStatus risk_status,
+    const dataplane::CommitStatus route_status,
+    const Quantity unrouted_remainder,
+    const RemainderAccountingStatus remainder_accounting_status) noexcept {
     recovery_.required = true;
-    recovery_.producer_sequence = producer_sequence;
+    recovery_.durable_locator_complete =
+        token.batch_id != 0U && std::any_of(
+            token.batch_hash.begin(),
+            token.batch_hash.end(),
+            [](const std::byte value) noexcept { return value != std::byte{}; });
+    recovery_.durable_batch_id = token.batch_id;
+    recovery_.producer_sequence = token.producer_sequence != 0U
+        ? token.producer_sequence
+        : fallback_producer_sequence;
     recovery_.applied_phase = applied_phase;
-    recovery_.commit_status = commit_status;
-    if (token != nullptr) {
-        recovery_.durable_batch_id = token->batch_id;
-        recovery_.batch_hash = token->batch_hash;
-    }
+    recovery_.risk_commit_status = risk_status;
+    recovery_.route_commit_status = route_status;
+    recovery_.unrouted_remainder = unrouted_remainder;
+    recovery_.remainder_accounting_status = remainder_accounting_status;
+    recovery_.batch_hash = token.batch_hash;
 }
 
 DispatchPipelineResult DispatchPipeline::try_dispatch(
+    const risk::RiskCommand& command,
     const ParentOrder& parent,
     const std::span<const dataplane::BookSlotView> pinned_views,
     const DispatchRequestMetadata metadata) noexcept {
@@ -359,8 +433,9 @@ DispatchPipelineResult DispatchPipeline::try_dispatch(
         result.recovery = recovery_;
         return result;
     }
-    if (kernel_ == nullptr || recorder_ == nullptr || venues_ == nullptr ||
-        !valid_policy(policy_) || !parent.id || !parent.instrument ||
+    if (account_risk_ == nullptr || route_kernel_ == nullptr ||
+        recorder_ == nullptr || venues_ == nullptr || !valid_policy(policy_) ||
+        !command_matches_parent(command, parent) ||
         metadata.producer_sequence == 0U || metadata.decision_time_ns == 0U ||
         metadata.commit_time_ns < metadata.decision_time_ns ||
         metadata.fence_time_ns == 0U) {
@@ -371,19 +446,67 @@ DispatchPipelineResult DispatchPipeline::try_dispatch(
         return result;
     }
 
-    const dataplane::PlanResult planned = kernel_->plan(
-        parent, pinned_views, metadata.decision_time_ns);
-    result.plan_status = planned.status;
-    if (!planned.accepted()) {
-        result.status = DispatchPipelineStatus::PlanRejected;
+    const risk::RiskPlanResult risk_plan =
+        account_risk_->plan(command, metadata.decision_time_ns);
+    result.risk_disposition = risk_plan.disposition;
+    result.risk_verdict = risk_plan.verdict;
+    if (risk_plan.disposition == risk::RiskPlanDisposition::DuplicateReplay) {
+        result.status = DispatchPipelineStatus::RiskDuplicateReplay;
+        return result;
+    }
+    if (risk_plan.disposition == risk::RiskPlanDisposition::DuplicateConflict) {
+        result.status = DispatchPipelineStatus::RiskDuplicateConflict;
+        return result;
+    }
+    if (risk_plan.disposition != risk::RiskPlanDisposition::Planned ||
+        risk_plan.verdict != risk::RiskVerdict::Allowed ||
+        !risk_plan.delta.committable()) {
+        result.status = DispatchPipelineStatus::RiskRejected;
+        return result;
+    }
+    if (risk_plan.delta.configuration_generation !=
+        policy_.configuration_generation) {
+        result.status = DispatchPipelineStatus::GenerationMismatch;
         return result;
     }
 
-    const dataplane::RoutePlan& plan = planned.plan;
+    const dataplane::PlanResult route_plan = route_kernel_->plan(
+        parent, pinned_views, metadata.decision_time_ns);
+    result.route_plan_status = route_plan.status;
+    if (!route_plan.accepted()) {
+        result.status = DispatchPipelineStatus::RouteRejected;
+        return result;
+    }
+    if (risk_plan.delta.risk_generation != route_plan.plan.risk_generation) {
+        result.status = DispatchPipelineStatus::GenerationMismatch;
+        return result;
+    }
+    const dataplane::RoutePlan& plan = route_plan.plan;
     if (plan.allocation_count == 0U ||
         plan.allocation_count > dataplane::kMaximumCandidatesPerInstrument) {
-        result.status = DispatchPipelineStatus::PlanRejected;
+        result.status = DispatchPipelineStatus::RouteRejected;
         return result;
+    }
+    const auto planned_total = checked_add(plan.allocated, plan.remainder);
+    if (!planned_total || *planned_total != risk_plan.delta.reservation_quantity ||
+        *planned_total != parent.quantity) {
+        result.status = DispatchPipelineStatus::RouteRejected;
+        return result;
+    }
+    result.unrouted_remainder = plan.remainder;
+    if (plan.remainder) {
+        result.remainder_accounting_status =
+            RemainderAccountingStatus::Pending;
+        constexpr std::uint64_t kMaximumStateGeneration =
+            std::numeric_limits<std::uint64_t>::max();
+        if (risk_plan.delta.kernel_state_generation >
+            kMaximumStateGeneration - 2U) {
+            result.status =
+                DispatchPipelineStatus::RemainderAccountingPreflightRejected;
+            result.remainder_accounting_status =
+                RemainderAccountingStatus::GenerationExhausted;
+            return result;
+        }
     }
 
     std::array<const VenueDispatchBinding*,
@@ -391,7 +514,7 @@ DispatchPipelineResult DispatchPipeline::try_dispatch(
         bindings{};
     std::array<std::uint16_t, kMaximumDispatchVenues> required{};
     std::array<VenueTxQueues*, kMaximumDispatchVenues> queues_by_registry{};
-    for (std::size_t index{}; index < plan.allocation_count; ++index) {
+    for (std::size_t index = 0U; index < plan.allocation_count; ++index) {
         const VenueLookup lookup = venues_->find(plan.allocations[index].venue);
         if (!lookup || lookup.binding->queues == nullptr ||
             lookup.binding->encoder == nullptr) {
@@ -408,13 +531,11 @@ DispatchPipelineResult DispatchPipeline::try_dispatch(
         }
         ++required[lookup.index];
     }
-    for (std::size_t index{}; index < venues_->size(); ++index) {
-        if (required[index] == 0U) {
-            continue;
-        }
-        if (queues_by_registry[index] == nullptr ||
-            queues_by_registry[index]->normal_available_approx() <
-                required[index]) {
+    for (std::size_t index = 0U; index < venues_->size(); ++index) {
+        if (required[index] != 0U &&
+            (queues_by_registry[index] == nullptr ||
+             queues_by_registry[index]->normal_available_approx() <
+                 required[index])) {
             result.status =
                 DispatchPipelineStatus::NormalQueueCapacityUnavailable;
             return result;
@@ -422,7 +543,7 @@ DispatchPipelineResult DispatchPipeline::try_dispatch(
     }
 
     std::array<EncodedFrame, dataplane::kMaximumCandidatesPerInstrument> frames{};
-    for (std::size_t index{}; index < plan.allocation_count; ++index) {
+    for (std::size_t index = 0U; index < plan.allocation_count; ++index) {
         EncodedFrame& frame = frames[index];
         const FrameEncodeResult encoded = bindings[index]->encoder->encode_new(
             plan.parent,
@@ -455,10 +576,10 @@ DispatchPipelineResult DispatchPipeline::try_dispatch(
     }
 
     const std::uint64_t first_child =
-        plan.planned_children[0].child_order_id.value();
+        plan.planned_children[0U].child_order_id.value();
     const std::uint64_t first_attempt =
-        plan.planned_children[0].dispatch_attempt_id;
-    for (std::size_t index{}; index < plan.allocation_count; ++index) {
+        plan.planned_children[0U].dispatch_attempt_id;
+    for (std::size_t index = 0U; index < plan.allocation_count; ++index) {
         if (index > std::numeric_limits<std::uint64_t>::max() - first_child ||
             index > std::numeric_limits<std::uint64_t>::max() - first_attempt ||
             plan.planned_children[index].child_order_id.value() !=
@@ -475,9 +596,7 @@ DispatchPipelineResult DispatchPipeline::try_dispatch(
     batch.set_leadership_epoch(policy_.leadership_epoch);
     batch.set_configuration_generation(policy_.configuration_generation);
     if (!batch.set_dispatch_authorization(recorder::DispatchAuthorization{
-            first_child,
-            first_attempt,
-            plan.allocation_count})) {
+            first_child, first_attempt, plan.allocation_count})) {
         result.status = DispatchPipelineStatus::DurableBatchCapacityExceeded;
         return result;
     }
@@ -492,21 +611,21 @@ DispatchPipelineResult DispatchPipeline::try_dispatch(
                 frame.ownership_generation,
                 static_cast<std::uint8_t>(frame.dispatch_class),
                 frame.bytes())) {
-            result.status =
-                DispatchPipelineStatus::DurableBatchCapacityExceeded;
+            result.status = DispatchPipelineStatus::DurableBatchCapacityExceeded;
             return result;
         }
     }
     if (!build_durable_batch(
+            risk_plan.delta,
             plan,
             pinned_views,
-            std::span<const EncodedFrame>{frames.data(), plan.allocation_count},
+            std::span<const EncodedFrame>{
+                frames.data(), plan.allocation_count},
             metadata,
             batch)) {
         result.status = DispatchPipelineStatus::DurableBatchCapacityExceeded;
         return result;
     }
-
     if (!completion_.reset()) {
         result.status = DispatchPipelineStatus::DurableTokenUnavailable;
         return result;
@@ -520,10 +639,13 @@ DispatchPipelineResult DispatchPipeline::try_dispatch(
     if (!token) {
         result.status = DispatchPipelineStatus::DurableTokenUnavailable;
         require_recovery(
+            {},
             metadata.producer_sequence,
-            nullptr,
-            DispatchRecoveryPhase::DurableOnly,
-            result.commit_status);
+            RecoveryCommitPhase::DurableOnly,
+            result.risk_commit_status,
+            result.route_commit_status,
+            result.unrouted_remainder,
+            result.remainder_accounting_status);
         result.recovery = recovery_;
         return result;
     }
@@ -540,10 +662,13 @@ DispatchPipelineResult DispatchPipeline::try_dispatch(
             result.token, policy_.required_domain)) {
         result.status = DispatchPipelineStatus::DurableTokenRejected;
         require_recovery(
+            result.token,
             metadata.producer_sequence,
-            &result.token,
-            DispatchRecoveryPhase::DurableOnly,
-            result.commit_status);
+            RecoveryCommitPhase::DurableOnly,
+            result.risk_commit_status,
+            result.route_commit_status,
+            result.unrouted_remainder,
+            result.remainder_accounting_status);
         result.recovery = recovery_;
         return result;
     }
@@ -560,40 +685,87 @@ DispatchPipelineResult DispatchPipeline::try_dispatch(
                 frame.bytes())) {
             result.status = DispatchPipelineStatus::DurableTokenRejected;
             require_recovery(
+                result.token,
                 metadata.producer_sequence,
-                &result.token,
-                DispatchRecoveryPhase::DurableOnly,
-                result.commit_status);
+                RecoveryCommitPhase::DurableOnly,
+                result.risk_commit_status,
+                result.route_commit_status,
+                result.unrouted_remainder,
+                result.remainder_accounting_status);
             result.recovery = recovery_;
             return result;
         }
     }
 
-    const dataplane::CommitResult committed = kernel_->commit(
-        plan, pinned_views, metadata.commit_time_ns);
-    result.commit_status = committed.status;
-    if (!committed.committed()) {
-        result.status = DispatchPipelineStatus::KernelCommitRejected;
+    result.risk_commit_status = account_risk_->commit(risk_plan.delta);
+    if (result.risk_commit_status != risk::RiskCommitStatus::Committed) {
+        result.status = DispatchPipelineStatus::RiskCommitRejectedFailStop;
         require_recovery(
+            result.token,
             metadata.producer_sequence,
-            &result.token,
-            DispatchRecoveryPhase::DurableOnly,
-            result.commit_status);
+            RecoveryCommitPhase::DurableOnly,
+            result.risk_commit_status,
+            result.route_commit_status,
+            result.unrouted_remainder,
+            result.remainder_accounting_status);
         result.recovery = recovery_;
         return result;
     }
 
-    for (std::size_t index{}; index < plan.allocation_count; ++index) {
+    RecoveryCommitPhase route_failure_phase =
+        RecoveryCommitPhase::RiskCommitted;
+    if (plan.remainder) {
+        const risk::RiskAccountingStatus release_status =
+            account_risk_->release(parent.id, plan.remainder);
+        result.remainder_accounting_status = remainder_status(release_status);
+        if (release_status != risk::RiskAccountingStatus::Applied) {
+            result.status =
+                DispatchPipelineStatus::RemainderReleaseRejectedFailStop;
+            require_recovery(
+                result.token,
+                metadata.producer_sequence,
+                RecoveryCommitPhase::RiskCommitted,
+                result.risk_commit_status,
+                result.route_commit_status,
+                result.unrouted_remainder,
+                result.remainder_accounting_status);
+            result.recovery = recovery_;
+            return result;
+        }
+        route_failure_phase = RecoveryCommitPhase::RiskAndRemainderReleased;
+    }
+
+    const dataplane::CommitResult route_commit = route_kernel_->commit(
+        plan, pinned_views, metadata.commit_time_ns);
+    result.route_commit_status = route_commit.status;
+    if (!route_commit.committed()) {
+        result.status = DispatchPipelineStatus::RouteCommitRejectedFailStop;
+        require_recovery(
+            result.token,
+            metadata.producer_sequence,
+            route_failure_phase,
+            result.risk_commit_status,
+            result.route_commit_status,
+            result.unrouted_remainder,
+            result.remainder_accounting_status);
+        result.recovery = recovery_;
+        return result;
+    }
+
+    for (std::size_t index = 0U; index < plan.allocation_count; ++index) {
         const auto permit = result.token.effect_permit(index);
         if (!bindings[index]->queues->try_enqueue_normal(
                 frames[index], permit ? *permit : recorder::DurableEffectPermit{})) {
             result.status =
-                DispatchPipelineStatus::QueueOwnershipInvariantViolated;
+                DispatchPipelineStatus::QueueOwnershipInvariantFailStop;
             require_recovery(
+                result.token,
                 metadata.producer_sequence,
-                &result.token,
-                DispatchRecoveryPhase::KernelCommitted,
-                result.commit_status);
+                RecoveryCommitPhase::RiskAndRouteCommitted,
+                result.risk_commit_status,
+                result.route_commit_status,
+                result.unrouted_remainder,
+                result.remainder_accounting_status);
             result.recovery = recovery_;
             return result;
         }
@@ -604,17 +776,20 @@ DispatchPipelineResult DispatchPipeline::try_dispatch(
 }
 
 bool DispatchPipeline::build_durable_batch(
-    const dataplane::RoutePlan& plan,
+    const risk::RiskDelta& risk_delta,
+    const dataplane::RoutePlan& route_plan,
     const std::span<const dataplane::BookSlotView> pinned_views,
     const std::span<const EncodedFrame> frames,
     const DispatchRequestMetadata metadata,
     recorder::DurableBatch& batch) const noexcept {
-    if (kernel_ == nullptr || frames.size() != plan.allocation_count) {
+    if (account_risk_ == nullptr || route_kernel_ == nullptr ||
+        frames.size() != route_plan.allocation_count) {
         return false;
     }
 
     BatchWriter writer;
-    if (!writer.put_u32(0x534f5258U) ||
+    if (!writer.put_u32(kDispatchSchemaMagic) ||
+        !writer.put_u16(kDispatchRecordVersion) ||
         !writer.put_u64(metadata.producer_sequence) ||
         !writer.put_u64(policy_.leadership_epoch) ||
         !writer.put_u64(policy_.configuration_generation) ||
@@ -622,22 +797,148 @@ bool DispatchPipeline::build_durable_batch(
         !writer.put_u64(metadata.commit_time_ns) ||
         !writer.put_u64(metadata.fence_time_ns) ||
         !writer.put_u8(static_cast<std::uint8_t>(policy_.required_domain)) ||
-        !writer.put_u64(plan.parent.id.value()) ||
-        !writer.put_u32(plan.parent.instrument.value()) ||
-        !writer.put_u8(static_cast<std::uint8_t>(plan.parent.side)) ||
-        !writer.put_u64(plan.parent.quantity.units) ||
-        !writer.put_i64(plan.parent.limit_price.units) ||
-        !writer.put_u8(static_cast<std::uint8_t>(plan.parent.intent)) ||
-        !append_record(batch, DispatchRecordType::ParentCommand, writer)) {
+        !write_risk_command(writer, risk_delta.command) ||
+        !writer.put_u8(static_cast<std::uint8_t>(route_plan.parent.intent)) ||
+        !append_record(
+            batch, DispatchRecordType::ClientAccountCommand, writer)) {
+        return false;
+    }
+
+    const risk::RiskKernelMetadata risk_metadata = account_risk_->metadata();
+    const risk::ScopeRiskCounters client_before =
+        account_risk_->client_counters(risk_delta.command.client_id);
+    const risk::ScopeRiskCounters account_before =
+        account_risk_->account_counters(risk_delta.command.account_id);
+    const auto planned_total = checked_add(
+        route_plan.allocated, route_plan.remainder);
+    const auto reservation_notional = checked_notional(
+        risk_delta.command.limit_price, risk_delta.reservation_quantity);
+    const auto released_notional = checked_notional(
+        risk_delta.command.limit_price, route_plan.remainder);
+    const auto final_notional = checked_notional(
+        risk_delta.command.limit_price, route_plan.allocated);
+    const auto client_quantity_after = checked_add(
+        client_before.open_quantity, risk_delta.reservation_quantity);
+    const auto account_quantity_after = checked_add(
+        account_before.open_quantity, risk_delta.reservation_quantity);
+    if (!client_before.found || !account_before.found || !planned_total ||
+        *planned_total != risk_delta.reservation_quantity ||
+        risk_delta.reservation_quantity != route_plan.parent.quantity ||
+        !reservation_notional ||
+        *reservation_notional != risk_delta.reservation_notional ||
+        !released_notional || !final_notional ||
+        released_notional->units > risk_delta.reservation_notional.units ||
+        final_notional->units !=
+            risk_delta.reservation_notional.units - released_notional->units ||
+        risk_metadata.risk_generation != risk_delta.risk_generation ||
+        risk_metadata.configuration_generation !=
+            risk_delta.configuration_generation ||
+        risk_metadata.kernel_state_generation !=
+            risk_delta.kernel_state_generation ||
+        !client_quantity_after || !account_quantity_after ||
+        risk_delta.reservation_notional.units >
+            std::numeric_limits<std::uint64_t>::max() -
+                client_before.open_notional.units ||
+        risk_delta.reservation_notional.units >
+            std::numeric_limits<std::uint64_t>::max() -
+                account_before.open_notional.units ||
+        client_before.open_orders == std::numeric_limits<std::uint32_t>::max() ||
+        account_before.open_orders == std::numeric_limits<std::uint32_t>::max()) {
+        return false;
+    }
+    const risk::ScopeRiskCounters client_full{
+        true,
+        *client_quantity_after,
+        Notional{client_before.open_notional.units +
+                 risk_delta.reservation_notional.units},
+        client_before.open_orders + 1U,
+        risk_delta.normal_tokens_after,
+        risk_delta.cancel_tokens_after,
+    };
+    const risk::ScopeRiskCounters account_full{
+        true,
+        *account_quantity_after,
+        Notional{account_before.open_notional.units +
+                 risk_delta.reservation_notional.units},
+        account_before.open_orders + 1U,
+        0U,
+        0U,
+    };
+    if (client_full.open_quantity < route_plan.remainder ||
+        account_full.open_quantity < route_plan.remainder ||
+        client_full.open_notional < *released_notional ||
+        account_full.open_notional < *released_notional) {
+        return false;
+    }
+    const risk::ScopeRiskCounters client_final{
+        true,
+        Quantity{client_full.open_quantity.units - route_plan.remainder.units},
+        Notional{client_full.open_notional.units - released_notional->units},
+        client_full.open_orders,
+        client_full.normal_tokens,
+        client_full.cancel_tokens,
+    };
+    const risk::ScopeRiskCounters account_final{
+        true,
+        Quantity{account_full.open_quantity.units - route_plan.remainder.units},
+        Notional{account_full.open_notional.units - released_notional->units},
+        account_full.open_orders,
+        account_full.normal_tokens,
+        account_full.cancel_tokens,
+    };
+    const std::uint64_t full_state_generation =
+        risk_delta.kernel_state_generation + 1U;
+    const std::uint64_t final_state_generation = route_plan.remainder
+        ? full_state_generation + 1U
+        : full_state_generation;
+    const RemainderAccountingStatus expected_remainder_status =
+        route_plan.remainder ? RemainderAccountingStatus::Applied
+                             : RemainderAccountingStatus::NotRequired;
+    writer.clear();
+    if (!writer.put_u8(static_cast<std::uint8_t>(risk_delta.disposition)) ||
+        !writer.put_u8(static_cast<std::uint8_t>(risk_delta.verdict)) ||
+        !write_risk_command(writer, risk_delta.command) ||
+        !writer.put_u64(risk_delta.command_fingerprint) ||
+        !writer.put_u64(risk_delta.risk_generation) ||
+        !writer.put_u64(risk_delta.configuration_generation) ||
+        !writer.put_u64(risk_delta.kernel_state_generation) ||
+        !writer.put_u64(risk_delta.monotonic_time_ns) ||
+        !writer.put_u64(risk_delta.reservation_quantity.units) ||
+        !writer.put_u64(risk_delta.reservation_notional.units) ||
+        !writer.put_u32(risk_delta.normal_tokens_after) ||
+        !writer.put_u32(risk_delta.cancel_tokens_after) ||
+        !writer.put_u64(risk_delta.normal_refill_time_after) ||
+        !writer.put_u64(risk_delta.cancel_refill_time_after) ||
+        !writer.put_u64(risk_delta.authentication_tag) ||
+        !writer.put_u64(risk_metadata.risk_generation) ||
+        !writer.put_u64(risk_metadata.configuration_generation) ||
+        !writer.put_u64(risk_metadata.kernel_state_generation) ||
+        !writer.put_u64(risk_metadata.last_committed_monotonic_time_ns) ||
+        !write_scope_counters(writer, client_before) ||
+        !write_scope_counters(writer, client_full) ||
+        !write_scope_counters(writer, account_before) ||
+        !write_scope_counters(writer, account_full) ||
+        !writer.put_bool(static_cast<bool>(route_plan.remainder)) ||
+        !writer.put_u64(risk_delta.command.parent_order_id.value()) ||
+        !writer.put_u64(route_plan.remainder.units) ||
+        !writer.put_u64(released_notional->units) ||
+        !writer.put_u8(static_cast<std::uint8_t>(expected_remainder_status)) ||
+        !writer.put_u64(full_state_generation) ||
+        !writer.put_u64(final_state_generation) ||
+        !write_scope_counters(writer, client_final) ||
+        !write_scope_counters(writer, account_final) ||
+        !append_record(
+            batch, DispatchRecordType::AccountClientRiskDelta, writer)) {
         return false;
     }
 
     writer.clear();
-    if (!writer.put_u16(plan.candidate_pin_count)) {
+    if (!writer.put_u16(route_plan.candidate_pin_count)) {
         return false;
     }
-    for (std::size_t index{}; index < plan.candidate_pin_count; ++index) {
-        const dataplane::DataplaneCandidatePin& pin = plan.candidate_pins[index];
+    for (std::size_t index = 0U; index < route_plan.candidate_pin_count; ++index) {
+        const dataplane::DataplaneCandidatePin& pin =
+            route_plan.candidate_pins[index];
         if (!writer.put_u32(pin.market.venue.value()) ||
             !writer.put_u64(pin.market.adjacency_generation) ||
             !writer.put_bool(pin.market.book_version.has_value())) {
@@ -660,29 +961,31 @@ bool DispatchPipeline::build_durable_batch(
             return false;
         }
     }
-
     const std::size_t slice_count_offset = writer.reserve_u16();
     std::uint16_t slice_count{};
-    for (std::size_t pin_index{};
-         pin_index < plan.candidate_pin_count;
+    for (std::size_t pin_index = 0U;
+         pin_index < route_plan.candidate_pin_count;
          ++pin_index) {
         const dataplane::BookSlotView* const view = find_view(
-            pinned_views, plan.candidate_pins[pin_index].market.venue);
+            pinned_views,
+            route_plan.candidate_pins[pin_index].market.venue);
         if (view == nullptr || !view->has_book) {
             continue;
         }
-        const bool consume_asks = plan.parent.side == Side::Buy;
-        const std::uint16_t available = consume_asks ?
-            view->book.ask_count : view->book.bid_count;
+        const bool consume_asks = route_plan.parent.side == Side::Buy;
+        const std::uint16_t available =
+            consume_asks ? view->book.ask_count : view->book.bid_count;
         const std::uint16_t recorded =
-            plan.parent.intent == RoutingIntent::PassiveGTC ?
-                std::min<std::uint16_t>(available, 1U) : available;
-        for (std::uint16_t level{}; level < recorded; ++level) {
+            route_plan.parent.intent == RoutingIntent::PassiveGTC
+            ? std::min<std::uint16_t>(available, 1U)
+            : available;
+        for (std::uint16_t level = 0U; level < recorded; ++level) {
             if (slice_count == kMaximumRecordedDepthSlices) {
                 return false;
             }
-            const md::Level& depth = consume_asks ?
-                view->book.asks[level] : view->book.bids[level];
+            const md::Level& depth = consume_asks
+                ? view->book.asks[level]
+                : view->book.bids[level];
             if (!write_depth_slice(
                     writer,
                     view->venue,
@@ -696,60 +999,61 @@ bool DispatchPipeline::build_durable_batch(
     }
     if (!writer.patch_u16(slice_count_offset, slice_count) ||
         !append_record(
-            batch, DispatchRecordType::PinnedRoutingInputs, writer)) {
+            batch, DispatchRecordType::PinnedRouteInputs, writer)) {
         return false;
     }
 
-    writer.clear();
     const dataplane::InstrumentRiskCounters instrument_before =
-        kernel_->instrument_counters(plan.parent.instrument);
+        route_kernel_->instrument_counters(route_plan.parent.instrument);
     const auto projected_gross = checked_add(
-        instrument_before.gross_outstanding, plan.allocated);
+        instrument_before.gross_outstanding, route_plan.allocated);
+    writer.clear();
     if (!instrument_before.found || !projected_gross ||
         instrument_before.open_parents ==
             std::numeric_limits<std::uint64_t>::max() ||
-        plan.allocation_count >
+        route_plan.allocation_count >
             std::numeric_limits<std::uint64_t>::max() -
                 instrument_before.open_children ||
-        !writer.put_u64(plan.kernel_state_generation) ||
-        !writer.put_u64(plan.candidate_table_generation) ||
-        !writer.put_u64(plan.risk_generation) ||
-        !writer.put_u64(plan.monotonic_decision_time_ns) ||
-        !writer.put_u64(plan.next_child_order_id) ||
-        !writer.put_u64(plan.next_dispatch_attempt_id) ||
+        !writer.put_u64(route_plan.kernel_state_generation) ||
+        !writer.put_u64(route_plan.candidate_table_generation) ||
+        !writer.put_u64(route_plan.risk_generation) ||
+        !writer.put_u64(route_plan.monotonic_decision_time_ns) ||
+        !writer.put_u64(route_plan.next_child_order_id) ||
+        !writer.put_u64(route_plan.next_dispatch_attempt_id) ||
         !writer.put_u64(instrument_before.gross_outstanding.units) ||
         !writer.put_u64(projected_gross->units) ||
         !writer.put_u64(instrument_before.open_parents) ||
         !writer.put_u64(instrument_before.open_parents + 1U) ||
         !writer.put_u64(instrument_before.open_children) ||
         !writer.put_u64(
-            instrument_before.open_children + plan.allocation_count) ||
-        !writer.put_u64(plan.allocated.units) ||
-        !writer.put_u64(plan.remainder.units) ||
-        !writer.put_u8(static_cast<std::uint8_t>(plan.remainder_reason)) ||
-        !writer.put_u8(static_cast<std::uint8_t>(plan.reject_reason)) ||
-        !writer.put_bool(plan.observed_truncated_depth) ||
-        !writer.put_u16(plan.exclusion_count)) {
+            instrument_before.open_children + route_plan.allocation_count) ||
+        !writer.put_u64(route_plan.allocated.units) ||
+        !writer.put_u64(route_plan.remainder.units) ||
+        !writer.put_u8(static_cast<std::uint8_t>(route_plan.remainder_reason)) ||
+        !writer.put_u8(static_cast<std::uint8_t>(route_plan.reject_reason)) ||
+        !writer.put_bool(route_plan.observed_truncated_depth) ||
+        !writer.put_u16(route_plan.exclusion_count)) {
         return false;
     }
-    for (std::size_t index{}; index < plan.exclusion_count; ++index) {
-        if (!writer.put_u32(plan.exclusions[index].venue.value()) ||
-            !writer.put_u8(
-                static_cast<std::uint8_t>(plan.exclusions[index].reason))) {
+    for (std::size_t index = 0U; index < route_plan.exclusion_count; ++index) {
+        if (!writer.put_u32(route_plan.exclusions[index].venue.value()) ||
+            !writer.put_u8(static_cast<std::uint8_t>(
+                route_plan.exclusions[index].reason))) {
             return false;
         }
     }
-    if (!writer.put_u16(plan.allocation_count)) {
+    if (!writer.put_u16(route_plan.allocation_count)) {
         return false;
     }
-    for (std::size_t index{}; index < plan.allocation_count; ++index) {
-        const ChildAllocation& allocation = plan.allocations[index];
-        const dataplane::PlannedChild& child = plan.planned_children[index];
+    for (std::size_t index = 0U; index < route_plan.allocation_count; ++index) {
+        const ChildAllocation& allocation = route_plan.allocations[index];
+        const dataplane::PlannedChild& child =
+            route_plan.planned_children[index];
         const dataplane::VenueRiskCounters venue_before =
-            kernel_->venue_counters(allocation.venue);
-        const auto venue_projected = checked_add(
+            route_kernel_->venue_counters(allocation.venue);
+        const auto venue_after = checked_add(
             venue_before.outstanding, allocation.quantity);
-        if (!venue_before.found || !venue_projected ||
+        if (!venue_before.found || !venue_after ||
             child.wire_identity.size > child.wire_identity.bytes.size() ||
             !writer.put_u32(allocation.venue.value()) ||
             !writer.put_u64(allocation.quantity.units) ||
@@ -760,7 +1064,10 @@ bool DispatchPipeline::build_durable_batch(
             !writer.put_u64(allocation.adjacency_generation) ||
             !write_book_version(writer, allocation.book_version) ||
             !writer.put_u64(venue_before.outstanding.units) ||
-            !writer.put_u64(venue_projected->units) ||
+            !writer.put_u64(venue_after->units) ||
+            !writer.put_u32(venue_before.reserved_normal_tx_credits) ||
+            !writer.put_u32(venue_before.reserved_cancel_tx_credits) ||
+            !writer.put_u32(venue_before.reserved_throttle_credits) ||
             !writer.put_u64(child.child_order_id.value()) ||
             !writer.put_u64(child.dispatch_attempt_id) ||
             !writer.put_u8(child.wire_identity.size) ||
@@ -775,19 +1082,20 @@ bool DispatchPipeline::build_durable_batch(
         }
     }
     if (!append_record(
-            batch, DispatchRecordType::RouteAndRiskDecision, writer)) {
+            batch, DispatchRecordType::RouteDecision, writer)) {
         return false;
     }
 
     writer.clear();
-    if (!writer.put_u16(plan.allocation_count)) {
+    if (!writer.put_u16(route_plan.allocation_count)) {
         return false;
     }
-    for (std::size_t index{}; index < plan.allocation_count; ++index) {
-        const dataplane::PlannedChild& child = plan.planned_children[index];
+    for (std::size_t index = 0U; index < route_plan.allocation_count; ++index) {
+        const dataplane::PlannedChild& child =
+            route_plan.planned_children[index];
         const EncodedFrame& frame = frames[index];
-        if (child.wire_identity.size > child.wire_identity.bytes.size() ||
-            !frame.valid() ||
+        if (!frame.valid() ||
+            child.wire_identity.size > child.wire_identity.bytes.size() ||
             !writer.put_u32(frame.venue_id) ||
             !writer.put_u64(frame.child_id) ||
             !writer.put_u64(frame.dispatch_attempt_id) ||
@@ -797,23 +1105,23 @@ bool DispatchPipeline::build_durable_batch(
             !writer.put_u8(child.wire_identity.size) ||
             !writer.put_bytes({
                 child.wire_identity.bytes.data(), child.wire_identity.size}) ||
-            !writer.put_u16(frame.size) ||
-            !writer.put_bytes(frame.bytes())) {
+            !writer.put_u16(frame.size) || !writer.put_bytes(frame.bytes())) {
             return false;
         }
     }
-    if (!writer.put_u16(plan.allocation_count)) {
+    if (!writer.put_u16(route_plan.allocation_count)) {
         return false;
     }
-    for (std::size_t index{}; index < plan.allocation_count; ++index) {
-        const dataplane::PlannedChild& child = plan.planned_children[index];
+    for (std::size_t index{}; index < route_plan.allocation_count; ++index) {
+        const dataplane::PlannedChild& child =
+            route_plan.planned_children[index];
         const EncodedFrame& frame = frames[index];
         if (child.venue_session_id == 0U ||
             child.venue_session_epoch == 0U ||
             child.ownership_generation == 0U ||
             child.wire_identity.size == 0U ||
             child.wire_identity.size > child.wire_identity.bytes.size() ||
-            frame.venue_id != plan.allocations[index].venue.value() ||
+            frame.venue_id != route_plan.allocations[index].venue.value() ||
             frame.child_id != child.child_order_id.value() ||
             frame.dispatch_attempt_id != child.dispatch_attempt_id ||
             !writer.put_u32(frame.venue_id) ||
@@ -827,8 +1135,9 @@ bool DispatchPipeline::build_durable_batch(
             return false;
         }
     }
-    return append_record(batch, DispatchRecordType::ChildDispatches, writer) &&
-           batch.valid();
+    return append_record(
+               batch, DispatchRecordType::ExactChildFrames, writer) &&
+        batch.valid();
 }
 
 TxOwner::TxOwner(
@@ -872,11 +1181,6 @@ TxPollResult TxOwner::poll_once() noexcept {
         return TxPollResult::Rejected;
     }
 
-    // A failed cancel/reconciliation effect, or any transport result for which
-    // descriptor ownership is unknown, invalidates the venue session itself.
-    // Do not dequeue even reserved traffic until reconciliation establishes a
-    // new owner/session. Only a non-ambiguous invariant rejection of a normal
-    // frame may continue to service already-authorized reserved cancels.
     if (recovery_.required &&
         (recovery_.cancel_or_reconcile ||
          recovery_.delivery_ambiguous || recovery_.session_fatal)) {
@@ -890,10 +1194,6 @@ TxPollResult TxOwner::poll_once() noexcept {
         return try_pending(pending_cancel_, has_pending_cancel_, true);
     }
 
-    // Once a durable effect has failed final transmission, normal order flow
-    // is recovery-only. The failed attempt is deliberately discarded and is
-    // never retried. Reserved traffic above remains serviceable only for the
-    // non-ambiguous normal-frame rejection case described at function entry.
     if (recovery_.required) {
         return TxPollResult::RecoveryRequired;
     }
