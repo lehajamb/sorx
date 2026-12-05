@@ -7,9 +7,6 @@ namespace sorx::appliance {
 
 enum class AppKind : std::uint8_t {
     DataPlane,
-    FixGateway,
-    AuditDaemon,
-    ManagementDaemon,
     ControlCli,
 };
 

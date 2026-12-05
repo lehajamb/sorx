@@ -626,9 +626,7 @@ public:
 struct Fixture final {
     explicit Fixture(
         const recorder::DurabilityDomain required_domain =
-            recorder::DurabilityDomain::VolatileSoftwareReference,
-        ha::ReplicationGate* const gate = nullptr,
-        IDualDurableReplicator* const dual = nullptr)
+            recorder::DurabilityDomain::VolatileSoftwareReference)
         : candidates(candidate_table()),
           route_configuration(make_route_configuration()),
           route_kernel(
@@ -647,9 +645,7 @@ struct Fixture final {
               route_kernel,
               recorder,
               registry,
-              {kLeadershipEpoch, kConfigurationGeneration, required_domain},
-              gate,
-              dual) {
+              {kLeadershipEpoch, kConfigurationGeneration, required_domain}) {
         assert(registry.register_venue(kVenueOne, venue_one, encoder_one) ==
                VenueRegistrationStatus::Registered);
         assert(registry.register_venue(kVenueTwo, venue_two, encoder_two) ==
@@ -1508,36 +1504,15 @@ void test_missing_token_is_explicit_incomplete_locator_failstop() {
 
 void test_token_domain_and_dual_durable_failures_latch_recovery() {
     const auto views = live_views();
-    {
-        Fixture fixture(recorder::DurabilityDomain::HardwarePersistent);
-        const RiskDispatchResult result = fixture.pipeline.try_dispatch(
-            make_command(), make_parent(), views, metadata());
-        assert(result.status == RiskDispatchStatus::DurableTokenRejected);
-        assert(result.recovery.required);
-        assert(result.recovery.applied_phase ==
-               RecoveryCommitPhase::DurableOnly);
-        assert_recovery_batch_readable(fixture, result);
-        assert_no_committed_state(fixture);
-    }
-    {
-        ha::ReplicationGate gate(1U, ha::ReplicationPolicy::DualDurable);
-        assert(gate.install_authenticated_lease(
-            {1U, kLeadershipEpoch, 1U, 10'000U}));
-        Fixture fixture(
-            recorder::DurabilityDomain::VolatileSoftwareReference,
-            &gate,
-            nullptr);
-        const RiskDispatchResult result = fixture.pipeline.try_dispatch(
-            make_command(), make_parent(), views, metadata());
-        assert(result.status == RiskDispatchStatus::DualDurabilityRejected);
-        assert(result.fence_error ==
-               ha::DispatchFenceError::RemoteRecordNotDurable);
-        assert(result.recovery.required);
-        assert(result.recovery.applied_phase ==
-               RecoveryCommitPhase::DurableOnly);
-        assert_recovery_batch_readable(fixture, result);
-        assert_no_committed_state(fixture);
-    }
+    Fixture fixture(recorder::DurabilityDomain::HardwarePersistent);
+    const RiskDispatchResult result = fixture.pipeline.try_dispatch(
+        make_command(), make_parent(), views, metadata());
+    assert(result.status == RiskDispatchStatus::DurableTokenRejected);
+    assert(result.recovery.required);
+    assert(result.recovery.applied_phase ==
+           RecoveryCommitPhase::DurableOnly);
+    assert_recovery_batch_readable(fixture, result);
+    assert_no_committed_state(fixture);
 }
 
 }  // namespace

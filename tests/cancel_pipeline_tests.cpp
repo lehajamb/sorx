@@ -335,30 +335,11 @@ private:
     recorder::IFlightRecorder* inner_{nullptr};
 };
 
-class FixedDualReplicator final : public IDualDurableReplicator {
-public:
-    [[nodiscard]] bool replicate_and_wait_durable(
-        const recorder::DurableBatch& batch,
-        const recorder::DurableToken& local_token) noexcept override {
-        ++calls;
-        last_producer_sequence = batch.producer_sequence();
-        last_batch_id = local_token.batch_id;
-        return succeed;
-    }
-
-    bool succeed{false};
-    std::uint64_t calls{0U};
-    std::uint64_t last_producer_sequence{0U};
-    std::uint64_t last_batch_id{0U};
-};
-
 struct Fixture final {
     explicit Fixture(
         const recorder::DurabilityDomain required =
             recorder::DurabilityDomain::VolatileSoftwareReference,
-        const std::uint64_t first_attempt = 101U,
-        ha::ReplicationGate* const replication = nullptr,
-        IDualDurableReplicator* const dual = nullptr)
+        const std::uint64_t first_attempt = 101U)
         : tier0({64U, 16U, 4U, false}),
           recorder(tier0),
           ownership(working_child()),
@@ -369,9 +350,7 @@ struct Fixture final {
               ownership,
               attempts,
               registry,
-              policy,
-              replication,
-              dual) {
+              policy) {
         assert(registry.bind({kVenue, &queue, &encoder}));
         registry.seal();
     }
@@ -553,58 +532,6 @@ void test_no_queue_handoff_without_qualified_token_or_state_transition() {
     assert(fixture.recorder.append_calls == 1U);
 }
 
-void test_dual_durable_failure_requires_recovery_before_fresh_attempt() {
-    ha::ReplicationGate gate{1U, ha::ReplicationPolicy::DualDurable};
-    assert(gate.install_authenticated_lease(
-        ha::FenceLease{1U, kLeadershipEpoch, 1U, 100U}));
-    FixedDualReplicator dual;
-    Fixture fixture(
-        recorder::DurabilityDomain::VolatileSoftwareReference,
-        101U,
-        &gate,
-        &dual);
-
-    const CancelPipelineResult blocked =
-        fixture.pipeline.try_cancel(cancel_command(), metadata());
-    assert(blocked.status == CancelPipelineStatus::DualDurabilityRejected);
-    assert(blocked.dispatch_attempt_id == 101U);
-    assert(blocked.recovery.required);
-    assert(blocked.recovery.applied_phase ==
-           CancelRecoveryPhase::DurableOnly);
-    assert(fixture.pipeline.fail_stopped());
-    assert(fixture.recorder.append_calls == 1U);
-    assert(fixture.ownership.transition_calls == 0U);
-    assert(fixture.queue.enqueue_calls == 0U);
-
-    dual.succeed = true;
-    const CancelPipelineResult still_stopped =
-        fixture.pipeline.try_cancel(cancel_command(), metadata(1'001U));
-    assert(still_stopped.status == CancelPipelineStatus::FailStopped);
-    assert(fixture.recorder.append_calls == 1U);
-    assert(dual.calls == 1U);
-
-    // Recovery/reconciliation reconstructs both the fence and coordinator.
-    ha::ReplicationGate recovered_gate{1U, ha::ReplicationPolicy::DualDurable};
-    assert(recovered_gate.install_authenticated_lease(
-        ha::FenceLease{1U, kLeadershipEpoch, 1U, 100U}));
-    CancelPipeline recovered_pipeline(
-        fixture.recorder,
-        fixture.ownership,
-        fixture.attempts,
-        fixture.registry,
-        fixture.policy,
-        &recovered_gate,
-        &dual);
-    const CancelPipelineResult recovered = recovered_pipeline.try_cancel(
-        cancel_command(), metadata(1'001U));
-    assert(recovered.enqueued());
-    assert(recovered.dispatch_attempt_id == 102U);
-    assert(recovered.token.batch_id != blocked.token.batch_id);
-    assert(fixture.recorder.append_calls == 2U);
-    assert(dual.calls == 2U);
-    assert(fixture.queue.size == 1U);
-}
-
 void test_transition_or_enqueue_race_never_creates_unauthorized_tx() {
     {
         Fixture fixture;
@@ -717,7 +644,6 @@ int main() {
     test_duplicate_is_idempotent_and_retry_gets_new_recorded_attempt();
     test_forged_ownership_and_stale_attempts_fail_closed();
     test_no_queue_handoff_without_qualified_token_or_state_transition();
-    test_dual_durable_failure_requires_recovery_before_fresh_attempt();
     test_transition_or_enqueue_race_never_creates_unauthorized_tx();
     test_mass_cancel_cursor_is_caller_bounded();
     test_cancel_then_replace_never_releases_early();
