@@ -6,7 +6,7 @@ SORX provides a deterministic in-process MockX example and separate native marke
 
 | Boundary | What it exercises | Requirements |
 |---|---|---|
-| `sorx_multi_mockx_demo` | Two normalized feeds, `SorRuntime`, durable order ownership, normalized FIX fields, fills, and conservation | `SORX_ENABLE_INTEGRATION=ON`; no external service or QuickFIX installation |
+| `sorx_multi_mockx_demo` | Two normalized feeds, `SorRuntime`, durable order ownership, normalized FIX fields, fills, and conservation | Part of the default build. Runs entirely in process. |
 | `MockXMdAdapter` | MockX MoldUDP64/ITCH and GLIMPSE/SoupBinTCP decoding through a bounded raw-input seam | Bytes supplied by a caller; no socket ownership in this class |
 | `MockXMdSession` | UDP receive, multicast/unicast selection, GLIMPSE connection/login/retry, and feed orchestration | Configured network endpoints and publication sink |
 | `QuickFixSessionAdapter` | One exact FIX session, normalized callbacks, new/cancel dispatch results, persistent native store | `SORX_ENABLE_QUICKFIX=ON` and a discoverable QuickFIX C++ installation |
@@ -14,12 +14,12 @@ SORX provides a deterministic in-process MockX example and separate native marke
 
 The demo's FIX output is a field-value transcript, not a transmitted FIX session. The [Getting Started](https://github.com/lehajamb/sorx/wiki/Getting-Started) result demonstrates deterministic profile behavior; it does not prove remote server connectivity or certification.
 
-## Build the optional QuickFIX layer
+## Build the optional QuickFIX layer in this checkout
 
 Follow [Build and Installation](https://github.com/lehajamb/sorx/wiki/Build-and-Installation) to install and locate a compatible QuickFIX C++ package. With `SORX_QUICKFIX_PREFIX` set to that installation prefix, use a separate build tree:
 
 ```powershell
-cmake -S . -B build-wiki-quickfix -A x64 -DBUILD_TESTING=ON -DSORX_ENABLE_QUICKFIX=ON -DSORX_ENABLE_INTEGRATION=ON "-DCMAKE_PREFIX_PATH=$env:SORX_QUICKFIX_PREFIX"
+cmake -S . -B build-wiki-quickfix -A x64 -DBUILD_TESTING=ON -DSORX_ENABLE_QUICKFIX=ON "-DCMAKE_PREFIX_PATH=$env:SORX_QUICKFIX_PREFIX"
 cmake --build build-wiki-quickfix --config Release --parallel
 ctest --test-dir build-wiki-quickfix -C Release -R "^sorx_(quickfix_session|quickfix_store_recovery|mockx_venue_runtime)_tests$" --output-on-failure
 ```
@@ -76,7 +76,7 @@ Automatic recovery completion is enabled by default, but the venue runtime does 
 
 Native Nasdaq/Cboe codec foundations belong to the separate [Protocol and Connector Foundations](https://github.com/lehajamb/sorx/wiki/Protocol-and-Connector-Foundations) page. They are not additional ready-to-run `MockXVenueRuntime` replacements.
 
-## Source references
+## Historical source references
 
 - [Venue ownership, lifetime, adjacency, and recovery API](https://github.com/lehajamb/sorx/blob/3234de923d6497b9a119c80485a717ac24d4e6fe/include/sorx/adapters/mockx_venue_runtime.hpp)
 - [Native market-data session configuration and sink contracts](https://github.com/lehajamb/sorx/blob/3234de923d6497b9a119c80485a717ac24d4e6fe/include/sorx/adapters/mockx_md_session.hpp)

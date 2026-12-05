@@ -9,14 +9,13 @@
     {
       "name": "msvc-dependency-free",
       "displayName": "MSVC dependency-free",
-      "description": "Core, runtime, persistence, neutral feed, profiles, and tests without QuickFIX or integration executables.",
+      "description": "Build the appliance tools, in-process multi-MockX demo, and tests without QuickFIX.",
       "generator": "Visual Studio 18 2026",
       "architecture": "x64",
       "binaryDir": "${sourceDir}/build/dependency-free-msvc",
       "cacheVariables": {
         "BUILD_TESTING": "ON",
-        "SORX_ENABLE_QUICKFIX": "OFF",
-        "SORX_ENABLE_INTEGRATION": "OFF"
+        "SORX_ENABLE_QUICKFIX": "OFF"
       }
     },
     {
@@ -29,7 +28,6 @@
       "cacheVariables": {
         "BUILD_TESTING": "ON",
         "SORX_ENABLE_QUICKFIX": "ON",
-        "SORX_ENABLE_INTEGRATION": "ON",
         "CMAKE_PREFIX_PATH": "$env{SORX_QUICKFIX_PREFIX}",
         "QUICKFIX_ROOT": "$env{SORX_QUICKFIX_PREFIX}"
       }

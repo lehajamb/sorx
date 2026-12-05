@@ -18,9 +18,8 @@ release gates are documented in
 [`docs/APPLIANCE_IMPLEMENTATION.md`](docs/APPLIANCE_IMPLEMENTATION.md) and
 [`docs/HARDWARE_QUALIFICATION.md`](docs/HARDWARE_QUALIFICATION.md).
 
-The checked-in MockX acceptance path is intentionally in-process and needs no
-external service. QuickFIX is optional for the dependency-free build and is
-enabled explicitly for the full adapter build.
+The default build includes the in-process MockX demo and acceptance tests. The
+QuickFIX adapter is optional and requires a separately installed QuickFIX library.
 
 ## Interactive visual guide
 
@@ -98,121 +97,52 @@ backends cannot be mistaken for hardware qualification evidence.
 All SORX targets compile with warnings as errors: `/W4 /WX /permissive-` on
 MSVC and `-Wall -Wextra -Wpedantic -Werror` elsewhere.
 
-### Dependency-free build
+### Default build
 
-This builds the core, configuration, journal, runtime, neutral feed engine,
-MockX profile, and their tests without QuickFIX or external MockX processes.
+From the repository root, configure the project and run the test suite. The
+default build includes the SORX libraries, `sorxd`, `sorxctl`, the
+`sorx_multi_mockx_demo` executable, and its in-process integration tests.
 
-On Windows with Visual Studio:
+On Windows with Visual Studio
 
 ```powershell
-cmake -S . -B build/dependency-free -G "Visual Studio 18 2026" -A x64 -DBUILD_TESTING=ON -DSORX_ENABLE_QUICKFIX=OFF -DSORX_ENABLE_INTEGRATION=OFF
-cmake --build build/dependency-free --config Release --parallel
-ctest --test-dir build/dependency-free -C Release --output-on-failure
+cmake -S . -B build -A x64
+cmake --build build --config Release --parallel
+ctest --test-dir build -C Release --output-on-failure
 ```
 
-On a single-config Linux toolchain:
+On Linux with a single-config generator
 
 ```bash
-cmake -S . -B build/dependency-free -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DSORX_ENABLE_QUICKFIX=OFF -DSORX_ENABLE_INTEGRATION=OFF
-cmake --build build/dependency-free --parallel
-ctest --test-dir build/dependency-free --output-on-failure
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
 ```
 
-The in-process multi-venue integration suite is still dependency-free. Enable
-it with the same commands plus `-DSORX_ENABLE_INTEGRATION=ON`.
-
-`SORX_BUILD_APPLIANCE=ON` is the default and additionally builds `sorxd`,
-`sorx-fixgw`, `sorx-auditd`, `sorx-mgmtd`, and `sorxctl`. Their current safe
-shell supports offline validation of the DeviceConfig v2 YAML import/export
-format:
+Use `-DBUILD_TESTING=OFF` at configure time to omit the tests. Both appliance
+commands and the demo are still built. The appliance commands support
+`--help`, `--version`, and offline validation of a strict v1 YAML file. For
+example, from the Windows build above, run
 
 ```powershell
-build\dependency-free\Release\sorxctl.exe --check-config configs\appliance\sorx-device-v2.yaml
+.\build\Release\sorxctl.exe --check-config configs\appliance\sorx-verdin.yaml
 ```
 
-`sorxctl` also supplies the explicit one-time migration path. It validates the
-complete legacy appliance INI document, round-trips the resulting YAML and its
-route-critical hash, and refuses to replace an existing output file:
+### Optional QuickFIX adapter
 
-```powershell
-build\dependency-free\Release\sorxctl.exe --migrate-ini legacy-device.ini device-v2.yaml
-```
-
-The C++ `DeviceConfigV2` object graph is mirrored by the normative
-`schemas/device_config_v2.proto` schema. A negative-drift test fails if their
-messages, enums, fields, ordering, repetition or scalar mappings diverge. The
-current contract contains 18 messages, four enums, and 132 fields:
-
-```powershell
-python tests\check_device_config_schema_contract.py --self-test
-```
-
-No generated protobuf runtime, `protoc` adapter or management RPC is linked
-yet. Runtime activation is also intentionally unavailable until the mirrored
-MRAM recorder, accelerated NIC/FPGA path, fixed Linux image, network
-supervisors and venue-certified sessions are implemented and qualified. The
-repository contains no measured latency or power-loss certificate.
-
-Production `DeviceConfigV2` validation is deliberately narrower than the
-general schema. It requires exactly one routing context, management/audit/data
-interfaces that do not overlap, a hardware-declared dedicated audit interface,
-management and audit mTLS with opaque TPM/TPM2/PKCS#11 references, at least 900
-seconds of retention at a qualified rate of at least 500,000,000 bytes/second,
-at least 4 GiB of usable Tier-0 capacity, nonzero cancel/reconciliation/normal
-lanes, and storage of at least `retention * qualified_rate + Tier0`. These are
-configuration admission checks, not evidence that a backend meets the stated
-hardware guarantees.
-
-Audit metadata does not copy a configured retention scalar. The reference
-source defaults to unverified retention and reports zero seconds; a nonzero
-claim requires authenticated capacity/rate/generation evidence and is rebound
-to live recorder capacity before publication. The checked-in source accounts
-only Tier-0 slots, so a production source that exposes the qualified Tier-1
-retention window is still required for the 900-second product guarantee.
-
-The current route-only and composite dispatch records are schema v3 and their
-current checkpoints are v2. Composite recovery additionally accepts checkpoint
-v1 and frozen dispatch schemas v1/v2 for migration. Those legacy records use
-the replay-only `LegacyRangeV0` authorization envelope: they can reconstruct
-state but can never mint a TX permit. Production composite checkpoint restore
-defaults to `RequireExternalProvenance`; the checked-in CRC/SHA self-check mode
-is an explicit reference-test option and no production TPM/signature verifier
-is supplied here.
-
-### Full QuickFIX and integration build
-
-Install QuickFIX into any conventional prefix containing `include/quickfix`
-and its library directory, then expose that prefix through the portable
-`SORX_QUICKFIX_PREFIX` environment convention and CMake's standard
-`CMAKE_PREFIX_PATH`. No developer-specific path is required.
-
-Use QuickFIX with C++20-compatible headers, such as the 1.16.0 release used by
-CI. Ubuntu 24.04's `libquickfix-dev` package still contains dynamic exception
-specifications that cannot compile with SORX's C++20 requirement.
-
-PowerShell/MSVC:
-
-```powershell
-$env:SORX_QUICKFIX_PREFIX = 'C:\path\to\quickfix-prefix'
-cmake -S . -B build/full-acceptance -G "Visual Studio 18 2026" -A x64 -DBUILD_TESTING=ON -DSORX_ENABLE_QUICKFIX=ON -DSORX_ENABLE_INTEGRATION=ON "-DCMAKE_PREFIX_PATH=$env:SORX_QUICKFIX_PREFIX"
-cmake --build build/full-acceptance --config Release --parallel
-ctest --test-dir build/full-acceptance -C Release --output-on-failure
-```
-
-POSIX shell:
+Install a C++20-compatible QuickFIX library, such as the v1.16.0 release used
+by CI. Configure SORX with `-DSORX_ENABLE_QUICKFIX=ON` and pass the install
+prefix through `CMAKE_PREFIX_PATH`. This adds the adapter and, when testing is
+enabled, its session and store-recovery tests. For example, on Linux, run
 
 ```bash
-export SORX_QUICKFIX_PREFIX=/path/to/quickfix-prefix
-cmake -S . -B build/full-acceptance -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DSORX_ENABLE_QUICKFIX=ON -DSORX_ENABLE_INTEGRATION=ON -DCMAKE_PREFIX_PATH="$SORX_QUICKFIX_PREFIX"
-cmake --build build/full-acceptance --parallel
-ctest --test-dir build/full-acceptance --output-on-failure
+cmake -S . -B build/quickfix -DCMAKE_BUILD_TYPE=Release -DSORX_ENABLE_QUICKFIX=ON -DCMAKE_PREFIX_PATH=/path/to/quickfix-prefix
+cmake --build build/quickfix --parallel
+ctest --test-dir build/quickfix --output-on-failure
 ```
 
-`FindQuickFIX.cmake` also accepts `QUICKFIX_ROOT` as a fallback. A vcpkg
-toolchain is supported but is not the only discovery method. For example, add
-`-DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"` to the
-configure command after installing the `quickfix` port.
+On Windows the full-acceptance preset below takes the prefix from
+`SORX_QUICKFIX_PREFIX`. The CMake find module also accepts `QUICKFIX_ROOT`.
 
 ### MSVC presets
 
@@ -233,12 +163,9 @@ ctest --preset msvc-full-acceptance-test
 
 ## Strict configuration
 
-`ConfigurationLoader` accepts schema version 1 INI input with exactly four
-case-sensitive section forms: `[sorx]`, `[instrument <id>]`, `[venue <id>]`,
-and `[route <instrument-id> <venue-id>]`. Unknown sections or fields,
-duplicates, missing required fields, invalid identities/references, overflows,
-and inexact conversion ratios are errors; parsing never silently substitutes a
-route-critical value. Whole-line comments begin with `#` or `;`.
+Set `sorx_version: 1` in the YAML configuration. The loader validates the
+instrument, venue, and route tables, rejects unknown or duplicate keys, and
+checks references, limits, and exact conversion ratios.
 
 The validated configuration produces a canonical SHA-256 route-critical hash.
 It covers schema/account identity, instruments and risk limits, venue/session
@@ -247,19 +174,24 @@ capabilities, limits, and deterministic priorities. Credential references are
 operational locators and are deliberately excluded. The journal stores the
 hash, schema, and account context and refuses incompatible recovery.
 
-[`configs/multi_mockx/sorx.ini`](configs/multi_mockx/sorx.ini) is the complete
+[`configs/multi_mockx/sorx.yaml`](configs/multi_mockx/sorx.yaml) is the complete
 strict two-venue example used by acceptance tests and the demo.
 
 ## Deterministic multi-MockX demo
 
-Build with `SORX_ENABLE_INTEGRATION=ON`, then run:
+Run the demo from the repository root after building. On Windows, run
 
 ```powershell
-build\full-acceptance\Release\sorx_multi_mockx_demo.exe configs\multi_mockx\sorx.ini
+.\build\Release\sorx_multi_mockx_demo.exe configs\multi_mockx\sorx.yaml
 ```
 
-For a dependency-free integration build, substitute that build directory. The
-expected transcript is:
+On Linux, run
+
+```bash
+./build/sorx_multi_mockx_demo configs/multi_mockx/sorx.yaml
+```
+
+The expected transcript is
 
 ```text
 FEED venue=1 snapshot=FRESH state=LIVE ask=100x4
@@ -371,7 +303,6 @@ docker compose config --quiet
 python -m pytest -q
 ```
 
-The SORX CI workflow always starts from a clean checkout and separately gates
-dependency-free and integration builds on Linux and Windows, plus the Linux
-QuickFIX adapter against a source build of QuickFIX 1.16.0 pinned to an upstream
-commit in the workflow.
+CI runs the default build and its in-process integration tests on Linux and
+Windows. A separate Linux job enables the adapter against a pinned QuickFIX
+1.16.0 build.

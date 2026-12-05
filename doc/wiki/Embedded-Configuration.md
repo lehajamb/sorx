@@ -1,8 +1,10 @@
 # Embedded Configuration
 
-The embedded `ConfigurationLoader` reads a strict schema-v1 INI document and produces a `ValidatedConfiguration`. That object supplies the runtime's route inventory, instrument and venue guardrails, queue capacities, profile identities, and route-critical hash.
+This page describes the historical embedded configuration at `3234de9`. For the strict YAML v1 fixtures used in the checkout containing this guide, see [Device configuration and CLI](https://github.com/lehajamb/sorx/wiki/Device-Configuration-and-CLI).
 
-Use the complete [two-venue fixture](https://github.com/lehajamb/sorx/blob/3234de923d6497b9a119c80485a717ac24d4e6fe/configs/multi_mockx/sorx.ini) as the starting point. The appliance uses a different [Device Configuration and CLI](https://github.com/lehajamb/sorx/wiki/Device-Configuration-and-CLI) contract; its legacy INI migration does not consume this embedded fixture.
+At that revision, the embedded `ConfigurationLoader` reads a strict schema-v1 INI document and produces a `ValidatedConfiguration`. That object supplies the runtime's route inventory, instrument and venue guardrails, queue capacities, profile identities, and route-critical hash.
+
+Use the complete [two-venue fixture](https://github.com/lehajamb/sorx/blob/3234de923d6497b9a119c80485a717ac24d4e6fe/configs/multi_mockx/sorx.ini) as the starting point. The appliance at that revision used a separate DeviceConfig v2 contract.
 
 ## Document shape
 

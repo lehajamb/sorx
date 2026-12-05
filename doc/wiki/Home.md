@@ -2,7 +2,7 @@
 
 SORX is a deterministic C++20 smart-order-routing codebase. It contains an embedded library for integrating routing into a strategy process and a separate bounded appliance software foundation. This wiki helps users build and exercise the library, developers understand its contracts, and appliance contributors identify the remaining implementation and qualification work.
 
-This wiki documents published source [3234de9](https://github.com/lehajamb/sorx/tree/3234de923d6497b9a119c80485a717ac24d4e6fe), reviewed on 1 November 2026. Examples and source links refer to that revision. Documentation changes are maintained on `codex/wiki-docs` until its documentation PR is merged.
+The build, quickstart and offline CLI instructions apply to the checkout containing those pages. Architecture descriptions and historical CI evidence are pinned to [3234de9, reviewed 1 November 2026](https://github.com/lehajamb/sorx/tree/3234de923d6497b9a119c80485a717ac24d4e6fe).
 
 ## Choose a starting point
 
@@ -18,7 +18,7 @@ This wiki documents published source [3234de9](https://github.com/lehajamb/sorx/
 | Assess operational readiness | [Operations and Qualification](https://github.com/lehajamb/sorx/wiki/Operations-and-Qualification) |
 | Test, troubleshoot, or contribute | [Testing and Troubleshooting](https://github.com/lehajamb/sorx/wiki/Testing-and-Troubleshooting) and [Contributing and Wiki Maintenance](https://github.com/lehajamb/sorx/wiki/Contributing-and-Wiki-Maintenance) |
 
-## Two execution tiers
+## Two execution tiers at the pinned revision
 
 | Tier | What exists | Integration boundary |
 |---|---|---|

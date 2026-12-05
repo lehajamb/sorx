@@ -15,10 +15,10 @@ permissions:
   contents: read
 
 jobs:
-  docs-smoke:
-    name: Docs / smoke and source links
+  linux:
+    name: Linux
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Verify interactive guide
@@ -27,79 +27,35 @@ jobs:
         env:
           DOCUMENTATION_COMMIT: ${{ github.sha }}
         run: node doc/.prepare-pages.cjs "$DOCUMENTATION_COMMIT"
-
-  linux-dependency-free:
-    name: Linux / dependency-free
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - name: Configure
-        run: >-
-          cmake -S . -B build
-          -DCMAKE_BUILD_TYPE=Release
-          -DBUILD_TESTING=ON
-          -DSORX_ENABLE_QUICKFIX=OFF
-          -DSORX_ENABLE_INTEGRATION=OFF
+      - name: Build and verify the package with tests disabled
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+          cmake --build build --parallel
+          cmake --install build --prefix "$RUNNER_TEMP/sorx-install"
+          "$RUNNER_TEMP/sorx-install/bin/sorxd" --version
+          "$RUNNER_TEMP/sorx-install/bin/sorxctl" --version
+      - name: Enable tests
+        run: cmake -S . -B build -DBUILD_TESTING=ON
       - name: Build
         run: cmake --build build --parallel
       - name: Test
         run: ctest --test-dir build --output-on-failure
 
-  windows-dependency-free:
-    name: Windows / dependency-free
+  windows:
+    name: Windows
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Configure
-        run: >-
-          cmake -S . -B build -A x64
-          -DBUILD_TESTING=ON
-          -DSORX_ENABLE_QUICKFIX=OFF
-          -DSORX_ENABLE_INTEGRATION=OFF
-      - name: Build
-        run: cmake --build build --config Release --parallel
-      - name: Test
-        run: ctest --test-dir build -C Release --output-on-failure
-
-  linux-integration:
-    name: Linux / in-process integration
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - name: Configure
-        run: >-
-          cmake -S . -B build
-          -DCMAKE_BUILD_TYPE=Release
-          -DBUILD_TESTING=ON
-          -DSORX_ENABLE_QUICKFIX=OFF
-          -DSORX_ENABLE_INTEGRATION=ON
-      - name: Build
-        run: cmake --build build --parallel
-      - name: Test
-        run: ctest --test-dir build --output-on-failure
-
-  windows-integration:
-    name: Windows / in-process integration
-    runs-on: windows-2025
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - name: Configure
-        run: >-
-          cmake -S . -B build -A x64
-          -DBUILD_TESTING=ON
-          -DSORX_ENABLE_QUICKFIX=OFF
-          -DSORX_ENABLE_INTEGRATION=ON
+        run: cmake -S . -B build -A x64
       - name: Build
         run: cmake --build build --config Release --parallel
       - name: Test
         run: ctest --test-dir build -C Release --output-on-failure
 
   linux-quickfix:
-    name: Linux / QuickFIX and integration
+    name: Linux + QuickFIX
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -137,9 +93,7 @@ jobs:
         run: >-
           cmake -S . -B build
           -DCMAKE_BUILD_TYPE=Release
-          -DBUILD_TESTING=ON
           -DSORX_ENABLE_QUICKFIX=ON
-          -DSORX_ENABLE_INTEGRATION=ON
           -DCMAKE_PREFIX_PATH="$QUICKFIX_INSTALL_DIR"
       - name: Build
         run: cmake --build build --parallel

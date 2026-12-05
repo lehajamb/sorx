@@ -2,19 +2,18 @@
 
 Validate the execution tier you are changing. Embedded tests establish deterministic behavior and durable ownership; appliance tests establish bounded software contracts and fail-closed reference behavior. Neither replaces venue certification or hardware qualification.
 
-## Run the portable software checks
+## Run the portable software checks for this checkout
 
 After [Getting Started](https://github.com/lehajamb/sorx/wiki/Getting-Started):
 
 ```powershell
 ctest --test-dir build-wiki -C Release --output-on-failure
-.\build-wiki\Release\sorx_multi_mockx_demo.exe configs\multi_mockx\sorx.ini
-.\build-wiki\Release\sorxctl.exe --check-config configs\appliance\sorx-device-v2.yaml
-python tests\check_device_config_schema_contract.py --self-test
+.\build-wiki\Release\sorx_multi_mockx_demo.exe configs\multi_mockx\sorx.yaml
+.\build-wiki\Release\sorxctl.exe --check-config configs\appliance\sorx-verdin.yaml
 node doc/.interaction-smoke.cjs
 ```
 
-Run the Node command from the repository root. It checks routing presets, lifecycle paths, feed recovery, crash points, keyboard plane navigation, reset cancellation and recovery outcomes. It is separate from CTest. The schema checker compares C++ and protobuf definitions and runs negative-drift checks; generated protobuf runtime integration is not present.
+Run the Node command from the repository root. It checks routing presets, lifecycle paths, feed recovery, crash points, keyboard plane navigation, reset cancellation and recovery outcomes. It is separate from CTest.
 
 For a focused rerun, CTest accepts a name regex:
 
@@ -22,7 +21,7 @@ For a focused rerun, CTest accepts a name regex:
 ctest --test-dir build-wiki -C Release -R 'sorx_multi_mockx_tests|sorx_core_protocol_boundary|sorx_install_consumer_smoke' --output-on-failure
 ```
 
-Use the complete suite after behavior changes. `ctest -N --test-dir build-wiki -C Release` lists registered tests; missing Python or disabled optional targets can change the count. Build failures are not test passes, and a zero-test selection is not coverage.
+Use the complete suite after behavior changes. List the tests registered for your configuration with `ctest -N --test-dir build-wiki -C Release`. Enabling QuickFIX adds its adapter tests.
 
 ## Evidence for the pinned source
 
@@ -36,11 +35,11 @@ The initial [GitHub CI run](https://github.com/lehajamb/sorx/actions/runs/413377
 | Linux, in-process integration | Build failed before CTest |
 | Linux, QuickFIX + integration | Build failed before CTest |
 
-The shared first Linux error is at [session_auth.cpp:258](https://github.com/lehajamb/sorx/blob/3234de923d6497b9a119c80485a717ac24d4e6fe/src/protocol/session_auth.cpp#L258): partial `AuthVerifyResult` aggregate initialization triggers GCC's missing-field-initializers warning under `-Werror`. Disabling appliance executables does not remove that library. Preserve this caveat until a later source revision has passing evidence.
+The shared first Linux error is at [session_auth.cpp:258](https://github.com/lehajamb/sorx/blob/3234de923d6497b9a119c80485a717ac24d4e6fe/src/protocol/session_auth.cpp#L258): partial `AuthVerifyResult` aggregate initialization triggers GCC's missing-field-initializers warning under `-Werror`. Disabling appliance executables does not remove that library. This diagnostic describes the historical run.
 
 The August 15 implementation report's 22/26-test counts describe earlier work. Do not substitute those numbers for current CI. Wiki publication validation is recorded in its documentation PR; configuration-validation success remains distinct from operational readiness.
 
-## Coverage map
+## Coverage map at the pinned revision
 
 | Contract | Relevant tests or evidence |
 |---|---|
@@ -56,7 +55,7 @@ The August 15 implementation report's 22/26-test counts describe earlier work. D
 
 Most compiled CTest names prefix the source basename with `sorx_`. The build definitions are the authoritative test registry. Assertions are kept active in optimized test configurations.
 
-## Common symptoms
+## Common symptoms at the pinned revision
 
 | Symptom | Check and next action |
 |---|---|

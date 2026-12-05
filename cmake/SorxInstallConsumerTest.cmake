@@ -3,6 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 foreach(required_variable IN ITEMS
         SORX_TEST_BUILD_DIR
         SORX_TEST_GENERATOR
+        SORX_TEST_EXPECT_QUICKFIX
         SORX_TEST_CTEST_COMMAND)
     if(NOT DEFINED ${required_variable} OR "${${required_variable}}" STREQUAL "")
         message(FATAL_ERROR "Missing install-consumer input: ${required_variable}")
@@ -44,7 +45,7 @@ file(WRITE "${SORX_TEST_SOURCE}/CMakeLists.txt" [=[
 cmake_minimum_required(VERSION 3.20)
 project(sorx_installed_consumer LANGUAGES CXX)
 include(CTest)
-find_package(sorx 0.2 CONFIG REQUIRED)
+find_package(sorx 0.2 CONFIG REQUIRED PATHS "${SORX_TEST_PREFIX}" NO_DEFAULT_PATH)
 add_executable(sorx_installed_consumer main.cpp)
 target_link_libraries(
     sorx_installed_consumer
@@ -57,15 +58,37 @@ target_compile_definitions(
     PRIVATE
         SORX_CONSUMER_HAS_MD=1
         SORX_CONSUMER_HAS_MOCKX_MD=1)
-if(TARGET sorx::quickfix)
+if(SORX_TEST_EXPECT_QUICKFIX)
     target_link_libraries(sorx_installed_consumer PRIVATE sorx::quickfix)
     target_compile_definitions(
         sorx_installed_consumer
         PRIVATE
             SORX_CONSUMER_HAS_QUICKFIX=1
             SORX_CONSUMER_HAS_MOCKX_VENUE=1)
+elseif(TARGET sorx::quickfix)
+    message(FATAL_ERROR "Dependency-free package unexpectedly exports sorx::quickfix")
 endif()
 add_test(NAME sorx_installed_consumer_runs COMMAND sorx_installed_consumer)
+foreach(app IN ITEMS sorxd sorxctl)
+    add_test(
+        NAME ${app}_installed_version
+        COMMAND "${CMAKE_COMMAND}"
+            "-Dapp_path=$<TARGET_FILE:sorx::${app}>"
+            "-Dexpected_version=${app} ${sorx_VERSION}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/check_version.cmake")
+endforeach()
+]=])
+
+file(WRITE "${SORX_TEST_SOURCE}/check_version.cmake" [=[
+execute_process(
+    COMMAND "${app_path}" --version
+    RESULT_VARIABLE status
+    OUTPUT_VARIABLE version
+    OUTPUT_STRIP_TRAILING_WHITESPACE)
+if(NOT status STREQUAL "0" OR NOT version STREQUAL expected_version)
+    message(FATAL_ERROR
+        "${app_path} --version returned ${status} with '${version}', expected '${expected_version}'")
+endif()
 ]=])
 
 file(WRITE "${SORX_TEST_SOURCE}/main.cpp" [=[
@@ -145,7 +168,9 @@ set(configure_command
     "${CMAKE_COMMAND}"
     -S "${SORX_TEST_SOURCE}"
     -B "${SORX_TEST_CONSUMER_BUILD}"
-    -G "${SORX_TEST_GENERATOR}")
+    -G "${SORX_TEST_GENERATOR}"
+    "-DSORX_TEST_PREFIX=${SORX_TEST_PREFIX}"
+    "-DSORX_TEST_EXPECT_QUICKFIX=${SORX_TEST_EXPECT_QUICKFIX}")
 if(DEFINED SORX_TEST_GENERATOR_PLATFORM AND
    NOT SORX_TEST_GENERATOR_PLATFORM STREQUAL "")
     list(APPEND configure_command -A "${SORX_TEST_GENERATOR_PLATFORM}")
