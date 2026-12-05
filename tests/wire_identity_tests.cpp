@@ -545,6 +545,8 @@ config::VenueConfiguration configured_venue(
         "SORX-" + suffix,
         "MOCKX-" + suffix,
         std::nullopt,
+        std::nullopt,
+        std::nullopt,
     };
 }
 

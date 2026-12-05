@@ -1,0 +1,110 @@
+# Embedded Linux / Verdin SoM (< 100 us FRAM + eMMC) router appliance profile.
+---
+sorx_version: 1
+device_id: SORX-VERDIN-01
+account_id: ACCOUNT-APPLIANCE-PRIMARY
+maximum_aggressive_venues: 2
+ingress_capacity: 2048
+risk_generation: 1
+
+persistence:
+  journal_path: /var/lib/sorx/orders.journal
+  checkpoint_path: /var/lib/sorx/orders.checkpoint
+  commit_log_path: /dev/spidev0.0
+  commit_log_slots: 2048
+  cancel_reserved_slots: 128
+  reconciliation_reserved_slots: 64
+
+daemon:
+  ingress_listen: 0.0.0.0:19000
+  metrics_listen: 127.0.0.1:9100
+
+instruments:
+  - id: 1
+    symbol: BTC-USD
+    allowed: true
+    maximum_parent_quantity: 5000
+    maximum_child_quantity: 2500
+    maximum_parent_notional: 500000000
+    maximum_child_notional: 250000000
+    minimum_price: 1
+    maximum_price: 1000000
+    maximum_open_parents: 256
+    maximum_open_children: 512
+    maximum_gross_outstanding: 50000
+
+venues:
+  - id: 1
+    name: VENUE-A
+    admin_state: UP
+    risk_allowed: true
+    maximum_outstanding: 25000
+    market_data_ingress_capacity: 1024
+    order_entry_ingress_capacity: 512
+    cancel_egress_capacity: 16
+    normal_egress_capacity: 64
+    market_data_channel_id: 101
+    market_data_profile_id: 201
+    order_entry_profile_id: 301
+    market_data_profile: MockXItchV1
+    market_data_session: VENUE-A-MD
+    order_entry_profile: MockXFix44V1
+    order_entry_session: VENUE-A-FIX
+    dictionary_identity: FIX44-MOCKX-2026
+    sender_comp_id: SORX-VERDIN-A
+    target_comp_id: VENUE-A
+    credential_reference: TPM2:VENUE-A-KEY
+    market_data_endpoint: 239.0.0.1:18000
+    order_entry_endpoint: 203.0.113.10:19001
+
+  - id: 2
+    name: VENUE-B
+    admin_state: UP
+    risk_allowed: true
+    maximum_outstanding: 25000
+    market_data_ingress_capacity: 1024
+    order_entry_ingress_capacity: 512
+    cancel_egress_capacity: 16
+    normal_egress_capacity: 64
+    market_data_channel_id: 102
+    market_data_profile_id: 201
+    order_entry_profile_id: 301
+    market_data_profile: MockXItchV1
+    market_data_session: VENUE-B-MD
+    order_entry_profile: MockXFix44V1
+    order_entry_session: VENUE-B-FIX
+    dictionary_identity: FIX44-MOCKX-2026
+    sender_comp_id: SORX-VERDIN-B
+    target_comp_id: VENUE-B
+    credential_reference: TPM2:VENUE-B-KEY
+    market_data_endpoint: 239.0.0.2:18000
+    order_entry_endpoint: 203.0.113.11:19001
+
+routes:
+  - instrument_id: 1
+    venue_id: 1
+    wire_symbol: BTCUSD
+    price_numerator: 1
+    price_denominator: 1
+    quantity_numerator: 1
+    quantity_denominator: 1
+    aggressive_ioc: true
+    passive_gtc: true
+    allocation_cap: 2500
+    aggressive_priority: 1
+    passive_priority: 1
+    configured_latency_ns: 12000
+
+  - instrument_id: 1
+    venue_id: 2
+    wire_symbol: XBTUSD
+    price_numerator: 1
+    price_denominator: 1
+    quantity_numerator: 1
+    quantity_denominator: 1
+    aggressive_ioc: true
+    passive_gtc: true
+    allocation_cap: 2500
+    aggressive_priority: 2
+    passive_priority: 2
+    configured_latency_ns: 15000

@@ -72,7 +72,7 @@ file(WRITE "${SORX_TEST_SOURCE}/main.cpp" [=[
 #include <sorx/persistence/journal.hpp>
 #include <sorx/route_rib.hpp>
 #include <sorx/runtime.hpp>
-#include <sorx/appliance/device_config.hpp>
+#include <sorx/config.hpp>
 #include <sorx/dataplane/route_kernel.hpp>
 #include <sorx/fastpath/cancel_pipeline.hpp>
 #include <sorx/fastpath/dispatch_pipeline.hpp>

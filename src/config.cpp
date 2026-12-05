@@ -5,8 +5,8 @@
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <cctype>
+#include <charconv>
 #include <cstdint>
 #include <fstream>
 #include <initializer_list>
@@ -26,10 +26,11 @@ namespace {
 
 enum class SectionKind : std::uint8_t {
     Sorx,
+    Persistence,
+    Daemon,
     Instrument,
     Venue,
     Route,
-    Unknown,
 };
 
 struct RawField final {
@@ -38,16 +39,22 @@ struct RawField final {
 };
 
 struct RawSection final {
-    SectionKind kind{SectionKind::Unknown};
+    SectionKind kind{SectionKind::Sorx};
     std::size_t line{};
     std::string label;
-    std::uint32_t first_id{};
-    std::uint32_t second_id{};
     std::map<std::string, RawField> fields;
 };
 
 struct RawDocument final {
-    std::vector<RawSection> sections;
+    RawSection sorx{SectionKind::Sorx, 1U, "sorx", {}};
+    std::optional<RawSection> persistence;
+    std::optional<RawSection> daemon;
+    std::vector<RawSection> instruments;
+    std::vector<RawSection> venues;
+    std::vector<RawSection> routes;
+    bool has_instruments_block{};
+    bool has_venues_block{};
+    bool has_routes_block{};
     std::vector<ConfigurationError> errors;
 };
 
@@ -63,26 +70,6 @@ struct RawDocument final {
         --last;
     }
     return value.substr(first, last - first);
-}
-
-[[nodiscard]] std::vector<std::string_view> split_words(const std::string_view value) {
-    std::vector<std::string_view> words;
-    std::size_t position = 0;
-    while (position < value.size()) {
-        while (position < value.size() &&
-               std::isspace(static_cast<unsigned char>(value[position])) != 0) {
-            ++position;
-        }
-        const auto first = position;
-        while (position < value.size() &&
-               std::isspace(static_cast<unsigned char>(value[position])) == 0) {
-            ++position;
-        }
-        if (first != position) {
-            words.push_back(value.substr(first, position - first));
-        }
-    }
-    return words;
 }
 
 void add_error(
@@ -101,13 +88,608 @@ void add_error(
     });
 }
 
+[[nodiscard]] bool valid_key(const std::string_view key) noexcept {
+    if (key.empty() || key.front() < 'a' || key.front() > 'z') {
+        return false;
+    }
+    return std::all_of(key.begin(), key.end(), [](const char value) {
+        return (value >= 'a' && value <= 'z') ||
+               (value >= '0' && value <= '9') || value == '_';
+    });
+}
+
+// Strips YAML `# ...` comments outside double quotes (requiring `#` to be at
+// start of line or preceded by a space) and detects raw tab indentation/tokens.
+[[nodiscard]] bool strip_comment_and_check_tabs(
+    const std::string_view raw_line,
+    std::string_view& without_comment,
+    bool& has_unquoted_tab) noexcept {
+    bool in_quotes = false;
+    bool escaped = false;
+    has_unquoted_tab = false;
+    for (std::size_t idx = 0; idx < raw_line.size(); ++idx) {
+        const char ch = raw_line[idx];
+        if (in_quotes) {
+            if (escaped) {
+                escaped = false;
+            } else if (ch == '\\') {
+                escaped = true;
+            } else if (ch == '"') {
+                in_quotes = false;
+            }
+            continue;
+        }
+        if (ch == '\t') {
+            has_unquoted_tab = true;
+            return false;
+        }
+        if (ch == '"') {
+            in_quotes = true;
+            continue;
+        }
+        if (ch == '#' && (idx == 0U || raw_line[idx - 1U] == ' ')) {
+            without_comment = raw_line.substr(0U, idx);
+            return true;
+        }
+    }
+    if (in_quotes) {
+        return false;
+    }
+    without_comment = raw_line;
+    return true;
+}
+
+[[nodiscard]] std::optional<std::string> parse_yaml_scalar(
+    const std::string_view raw_value,
+    const std::size_t line,
+    const std::string& section,
+    const std::string& key,
+    std::vector<ConfigurationError>& errors) {
+    const std::string_view trimmed = trim(raw_value);
+    if (trimmed.empty()) {
+        add_error(
+            errors,
+            ConfigurationErrorCode::Syntax,
+            line,
+            section,
+            key,
+            "missing scalar value after ':'");
+        return std::nullopt;
+    }
+    if (trimmed.front() == '"') {
+        if (trimmed.size() < 2U || trimmed.back() != '"') {
+            add_error(
+                errors,
+                ConfigurationErrorCode::Syntax,
+                line,
+                section,
+                key,
+                "unterminated double-quoted YAML string");
+            return std::nullopt;
+        }
+        std::string out;
+        out.reserve(trimmed.size() - 2U);
+        for (std::size_t idx = 1U; idx + 1U < trimmed.size(); ++idx) {
+            const char ch = trimmed[idx];
+            if (ch == '\\') {
+                if (idx + 2U >= trimmed.size()) {
+                    add_error(
+                        errors,
+                        ConfigurationErrorCode::Syntax,
+                        line,
+                        section,
+                        key,
+                        "dangling escape in quoted YAML string");
+                    return std::nullopt;
+                }
+                const char next = trimmed[++idx];
+                switch (next) {
+                    case '"':
+                    case '\\':
+                    case '/':
+                        out.push_back(next);
+                        break;
+                    default:
+                        add_error(
+                            errors,
+                            ConfigurationErrorCode::Syntax,
+                            line,
+                            section,
+                            key,
+                            "unsupported escape sequence in quoted YAML string");
+                        return std::nullopt;
+                }
+            } else if (ch == '"') {
+                add_error(
+                    errors,
+                    ConfigurationErrorCode::Syntax,
+                    line,
+                    section,
+                    key,
+                    "unescaped quote inside double-quoted YAML string");
+                return std::nullopt;
+            } else {
+                out.push_back(ch);
+            }
+        }
+        return out;
+    }
+    const char first = trimmed.front();
+    if (first == '\'' || first == '[' || first == '{' || first == '|' ||
+        first == '>' || first == '&' || first == '*' || first == '!') {
+        add_error(
+            errors,
+            ConfigurationErrorCode::Syntax,
+            line,
+            section,
+            key,
+            "flow collections, anchors, tags, and single-quoted scalars are not permitted");
+        return std::nullopt;
+    }
+    return std::string{trimmed};
+}
+
+[[nodiscard]] bool split_key_colon_value(
+    const std::string_view content,
+    std::string_view& out_key,
+    std::string_view& out_rest) noexcept {
+    const std::size_t colon = content.find(':');
+    if (colon == std::string_view::npos) {
+        return false;
+    }
+    out_key = trim(content.substr(0U, colon));
+    const std::string_view after = content.substr(colon + 1U);
+    if (!after.empty() && after.front() != ' ') {
+        return false;
+    }
+    out_rest = trim(after);
+    return true;
+}
+
+void insert_field(
+    RawSection& section,
+    const std::string_view key,
+    std::string value,
+    const std::size_t line,
+    std::vector<ConfigurationError>& errors) {
+    const auto [it, inserted] =
+        section.fields.emplace(std::string{key}, RawField{std::move(value), line});
+    static_cast<void>(it);
+    if (!inserted) {
+        add_error(
+            errors,
+            ConfigurationErrorCode::DuplicateField,
+            line,
+            section.label,
+            std::string{key},
+            "duplicate YAML key in mapping");
+    }
+}
+
+[[nodiscard]] RawDocument parse_raw_yaml_document(const std::string_view text) {
+    enum class BlockContext : std::uint8_t {
+        Root,
+        Mapping,
+        Sequence,
+        UnknownSkip,
+    };
+
+    RawDocument document;
+    BlockContext context = BlockContext::Root;
+    RawSection* active_mapping = nullptr;
+    std::vector<RawSection>* active_sequence = nullptr;
+    SectionKind active_seq_kind = SectionKind::Instrument;
+    std::string active_seq_name;
+    std::optional<std::size_t> mapping_indent;
+    std::optional<std::size_t> seq_dash_indent;
+    std::optional<std::size_t> seq_item_indent;
+    bool seen_content = false;
+    bool seen_doc_end = false;
+
+    std::size_t position = 0U;
+    std::size_t line_number = 1U;
+    bool done = false;
+    while (!done) {
+        const auto newline = text.find('\n', position);
+        const auto end = newline == std::string_view::npos ? text.size() : newline;
+        auto raw_line = text.substr(position, end - position);
+        done = newline == std::string_view::npos;
+        position = done ? text.size() : newline + 1U;
+
+        if (!raw_line.empty() && raw_line.back() == '\r') {
+            raw_line.remove_suffix(1U);
+        }
+        if (line_number == 1U && raw_line.size() >= 3U &&
+            static_cast<unsigned char>(raw_line[0]) == 0xefU &&
+            static_cast<unsigned char>(raw_line[1]) == 0xbbU &&
+            static_cast<unsigned char>(raw_line[2]) == 0xbfU) {
+            raw_line.remove_prefix(3U);
+        }
+
+        std::string_view clean_line;
+        bool has_tab = false;
+        if (!strip_comment_and_check_tabs(raw_line, clean_line, has_tab)) {
+            add_error(
+                document.errors,
+                ConfigurationErrorCode::Syntax,
+                line_number,
+                "document",
+                {},
+                has_tab ? "tabs are not permitted in YAML configuration"
+                        : "unterminated double-quoted YAML string");
+            ++line_number;
+            continue;
+        }
+
+        std::size_t indent = 0U;
+        while (indent < clean_line.size() && clean_line[indent] == ' ') {
+            ++indent;
+        }
+        const std::string_view content = trim(clean_line.substr(indent));
+        if (content.empty()) {
+            ++line_number;
+            continue;
+        }
+        if (seen_doc_end) {
+            add_error(
+                document.errors,
+                ConfigurationErrorCode::Syntax,
+                line_number,
+                "document",
+                {},
+                "multiple YAML documents are not supported");
+            ++line_number;
+            continue;
+        }
+        if (indent == 0U && content == "---") {
+            if (seen_content) {
+                add_error(
+                    document.errors,
+                    ConfigurationErrorCode::Syntax,
+                    line_number,
+                    "document",
+                    {},
+                    "unexpected secondary YAML document start '---'");
+            }
+            ++line_number;
+            continue;
+        }
+        if (indent == 0U && content == "...") {
+            seen_doc_end = true;
+            ++line_number;
+            continue;
+        }
+        seen_content = true;
+
+        // Returning to column 0 closes any active nested block.
+        if (indent == 0U &&
+            !(context == BlockContext::Sequence && content.starts_with("-"))) {
+            context = BlockContext::Root;
+            active_mapping = nullptr;
+            active_sequence = nullptr;
+            mapping_indent.reset();
+            seq_dash_indent.reset();
+            seq_item_indent.reset();
+        }
+
+        if (context == BlockContext::UnknownSkip) {
+            ++line_number;
+            continue;
+        }
+
+        if (context == BlockContext::Root) {
+            if (indent != 0U) {
+                add_error(
+                    document.errors,
+                    ConfigurationErrorCode::Syntax,
+                    line_number,
+                    "sorx",
+                    {},
+                    "unexpected indentation at root level");
+                ++line_number;
+                continue;
+            }
+            if (content.front() == '[' || content.front() == ';' ||
+                content.starts_with("-")) {
+                add_error(
+                    document.errors,
+                    ConfigurationErrorCode::Syntax,
+                    line_number,
+                    "sorx",
+                    {},
+                    "invalid root YAML mapping entry");
+                ++line_number;
+                continue;
+            }
+            std::string_view key;
+            std::string_view rest;
+            if (!split_key_colon_value(content, key, rest) || !valid_key(key)) {
+                add_error(
+                    document.errors,
+                    ConfigurationErrorCode::Syntax,
+                    line_number,
+                    "sorx",
+                    {},
+                    "expected 'key: value' or 'section:' in root YAML mapping");
+                ++line_number;
+                continue;
+            }
+            if (rest.empty()) {
+                // Block mapping or sequence header.
+                if (key == "persistence") {
+                    if (document.persistence.has_value()) {
+                        add_error(
+                            document.errors,
+                            ConfigurationErrorCode::DuplicateSection,
+                            line_number,
+                            "persistence",
+                            {},
+                            "duplicate 'persistence' block");
+                        context = BlockContext::UnknownSkip;
+                    } else {
+                        document.persistence = RawSection{
+                            SectionKind::Persistence, line_number, "persistence", {}};
+                        active_mapping = &*document.persistence;
+                        mapping_indent.reset();
+                        context = BlockContext::Mapping;
+                    }
+                } else if (key == "daemon") {
+                    if (document.daemon.has_value()) {
+                        add_error(
+                            document.errors,
+                            ConfigurationErrorCode::DuplicateSection,
+                            line_number,
+                            "daemon",
+                            {},
+                            "duplicate 'daemon' block");
+                        context = BlockContext::UnknownSkip;
+                    } else {
+                        document.daemon = RawSection{
+                            SectionKind::Daemon, line_number, "daemon", {}};
+                        active_mapping = &*document.daemon;
+                        mapping_indent.reset();
+                        context = BlockContext::Mapping;
+                    }
+                } else if (key == "instruments") {
+                    if (document.has_instruments_block) {
+                        add_error(
+                            document.errors,
+                            ConfigurationErrorCode::DuplicateSection,
+                            line_number,
+                            "instruments",
+                            {},
+                            "duplicate 'instruments' sequence");
+                        context = BlockContext::UnknownSkip;
+                    } else {
+                        document.has_instruments_block = true;
+                        active_sequence = &document.instruments;
+                        active_seq_kind = SectionKind::Instrument;
+                        active_seq_name = "instruments";
+                        seq_dash_indent.reset();
+                        seq_item_indent.reset();
+                        context = BlockContext::Sequence;
+                    }
+                } else if (key == "venues") {
+                    if (document.has_venues_block) {
+                        add_error(
+                            document.errors,
+                            ConfigurationErrorCode::DuplicateSection,
+                            line_number,
+                            "venues",
+                            {},
+                            "duplicate 'venues' sequence");
+                        context = BlockContext::UnknownSkip;
+                    } else {
+                        document.has_venues_block = true;
+                        active_sequence = &document.venues;
+                        active_seq_kind = SectionKind::Venue;
+                        active_seq_name = "venues";
+                        seq_dash_indent.reset();
+                        seq_item_indent.reset();
+                        context = BlockContext::Sequence;
+                    }
+                } else if (key == "routes") {
+                    if (document.has_routes_block) {
+                        add_error(
+                            document.errors,
+                            ConfigurationErrorCode::DuplicateSection,
+                            line_number,
+                            "routes",
+                            {},
+                            "duplicate 'routes' sequence");
+                        context = BlockContext::UnknownSkip;
+                    } else {
+                        document.has_routes_block = true;
+                        active_sequence = &document.routes;
+                        active_seq_kind = SectionKind::Route;
+                        active_seq_name = "routes";
+                        seq_dash_indent.reset();
+                        seq_item_indent.reset();
+                        context = BlockContext::Sequence;
+                    }
+                } else {
+                    add_error(
+                        document.errors,
+                        ConfigurationErrorCode::UnknownSection,
+                        line_number,
+                        std::string{key},
+                        {},
+                        "unknown top-level YAML block");
+                    context = BlockContext::UnknownSkip;
+                }
+            } else {
+                const auto scalar = parse_yaml_scalar(
+                    rest, line_number, "sorx", std::string{key}, document.errors);
+                if (scalar.has_value()) {
+                    insert_field(
+                        document.sorx, key, *scalar, line_number, document.errors);
+                }
+            }
+            ++line_number;
+            continue;
+        }
+
+        if (context == BlockContext::Mapping && active_mapping != nullptr) {
+            if (!mapping_indent.has_value()) {
+                mapping_indent = indent;
+            } else if (indent != *mapping_indent) {
+                add_error(
+                    document.errors,
+                    ConfigurationErrorCode::Syntax,
+                    line_number,
+                    active_mapping->label,
+                    {},
+                    "inconsistent indentation inside YAML mapping");
+                ++line_number;
+                continue;
+            }
+            std::string_view key;
+            std::string_view rest;
+            if (!split_key_colon_value(content, key, rest) || !valid_key(key) ||
+                rest.empty()) {
+                add_error(
+                    document.errors,
+                    ConfigurationErrorCode::Syntax,
+                    line_number,
+                    active_mapping->label,
+                    {},
+                    "expected 'key: value' inside YAML mapping");
+                ++line_number;
+                continue;
+            }
+            const auto scalar = parse_yaml_scalar(
+                rest,
+                line_number,
+                active_mapping->label,
+                std::string{key},
+                document.errors);
+            if (scalar.has_value()) {
+                insert_field(
+                    *active_mapping, key, *scalar, line_number, document.errors);
+            }
+            ++line_number;
+            continue;
+        }
+
+        if (context == BlockContext::Sequence && active_sequence != nullptr) {
+            const bool is_dash =
+                content == "-" || content.starts_with("- ");
+            if (is_dash &&
+                (!seq_dash_indent.has_value() || indent == *seq_dash_indent)) {
+                if (!seq_dash_indent.has_value()) {
+                    seq_dash_indent = indent;
+                }
+                seq_item_indent.reset();
+                const std::string item_label =
+                    active_seq_name + "[" +
+                    std::to_string(active_sequence->size()) + "]";
+                active_sequence->push_back(
+                    RawSection{active_seq_kind, line_number, item_label, {}});
+                RawSection& current_item = active_sequence->back();
+                if (content.size() > 2U) {
+                    const std::string_view inline_entry =
+                        trim(content.substr(2U));
+                    seq_item_indent = indent + 2U;
+                    std::string_view key;
+                    std::string_view rest;
+                    if (!split_key_colon_value(inline_entry, key, rest) ||
+                        !valid_key(key) || rest.empty()) {
+                        add_error(
+                            document.errors,
+                            ConfigurationErrorCode::Syntax,
+                            line_number,
+                            current_item.label,
+                            {},
+                            "expected '- key: value' in YAML sequence item");
+                    } else {
+                        const auto scalar = parse_yaml_scalar(
+                            rest,
+                            line_number,
+                            current_item.label,
+                            std::string{key},
+                            document.errors);
+                        if (scalar.has_value()) {
+                            insert_field(
+                                current_item,
+                                key,
+                                *scalar,
+                                line_number,
+                                document.errors);
+                        }
+                    }
+                }
+                ++line_number;
+                continue;
+            }
+
+            if (active_sequence->empty() || !seq_dash_indent.has_value() ||
+                indent <= *seq_dash_indent) {
+                add_error(
+                    document.errors,
+                    ConfigurationErrorCode::Syntax,
+                    line_number,
+                    active_seq_name,
+                    {},
+                    "expected '- ' sequence item or valid item indentation");
+                ++line_number;
+                continue;
+            }
+            if (!seq_item_indent.has_value()) {
+                seq_item_indent = indent;
+            } else if (indent != *seq_item_indent) {
+                add_error(
+                    document.errors,
+                    ConfigurationErrorCode::Syntax,
+                    line_number,
+                    active_sequence->back().label,
+                    {},
+                    "inconsistent indentation inside YAML sequence item");
+                ++line_number;
+                continue;
+            }
+            RawSection& current_item = active_sequence->back();
+            std::string_view key;
+            std::string_view rest;
+            if (!split_key_colon_value(content, key, rest) || !valid_key(key) ||
+                rest.empty()) {
+                add_error(
+                    document.errors,
+                    ConfigurationErrorCode::Syntax,
+                    line_number,
+                    current_item.label,
+                    {},
+                    "expected 'key: value' inside YAML sequence item");
+                ++line_number;
+                continue;
+            }
+            const auto scalar = parse_yaml_scalar(
+                rest,
+                line_number,
+                current_item.label,
+                std::string{key},
+                document.errors);
+            if (scalar.has_value()) {
+                insert_field(
+                    current_item, key, *scalar, line_number, document.errors);
+            }
+            ++line_number;
+            continue;
+        }
+
+        ++line_number;
+    }
+
+    return document;
+}
+
 struct UnsignedParse final {
     bool ok{};
     bool overflow{};
     std::uint64_t value{};
 };
 
-[[nodiscard]] UnsignedParse parse_unsigned_text(const std::string_view text) noexcept {
+[[nodiscard]] UnsignedParse parse_unsigned_text(
+    const std::string_view text) noexcept {
     if (text.empty() ||
         !std::all_of(text.begin(), text.end(), [](const unsigned char value) {
             return std::isdigit(value) != 0;
@@ -115,7 +697,8 @@ struct UnsignedParse final {
         return {};
     }
     std::uint64_t value = 0;
-    const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
+    const auto result =
+        std::from_chars(text.data(), text.data() + text.size(), value);
     if (result.ec == std::errc::result_out_of_range) {
         return UnsignedParse{false, true, 0};
     }
@@ -132,7 +715,8 @@ struct SignedParse final {
     std::int64_t value{};
 };
 
-[[nodiscard]] SignedParse parse_signed_text(const std::string_view text) noexcept {
+[[nodiscard]] SignedParse parse_signed_text(
+    const std::string_view text) noexcept {
     if (text.empty()) {
         return {};
     }
@@ -144,7 +728,8 @@ struct SignedParse final {
         return {};
     }
     std::int64_t value = 0;
-    const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
+    const auto result =
+        std::from_chars(text.data(), text.data() + text.size(), value);
     if (result.ec == std::errc::result_out_of_range) {
         return SignedParse{false, true, 0};
     }
@@ -155,245 +740,26 @@ struct SignedParse final {
     };
 }
 
-[[nodiscard]] bool valid_key(const std::string_view key) noexcept {
-    if (key.empty() || key.front() < 'a' || key.front() > 'z') {
-        return false;
-    }
-    return std::all_of(key.begin(), key.end(), [](const char value) {
-        return (value >= 'a' && value <= 'z') ||
-               (value >= '0' && value <= '9') || value == '_';
-    });
-}
-
-[[nodiscard]] std::optional<std::uint32_t> parse_section_id(
-    const std::string_view token,
-    const std::size_t line,
-    const std::string& section,
-    std::vector<ConfigurationError>& errors) {
-    const auto parsed = parse_unsigned_text(token);
-    if (!parsed.ok) {
-        add_error(
-            errors,
-            parsed.overflow ? ConfigurationErrorCode::Overflow
-                            : ConfigurationErrorCode::InvalidValue,
-            line,
-            section,
-            {},
-            parsed.overflow ? "section ID is out of range"
-                            : "section ID must be a positive decimal integer");
-        return std::nullopt;
-    }
-    if (parsed.value == 0 ||
-        parsed.value > std::numeric_limits<std::uint32_t>::max()) {
-        add_error(
-            errors,
-            parsed.value > std::numeric_limits<std::uint32_t>::max()
-                ? ConfigurationErrorCode::Overflow
-                : ConfigurationErrorCode::InvalidValue,
-            line,
-            section,
-            {},
-            "section ID must fit a nonzero uint32 value");
-        return std::nullopt;
-    }
-    return static_cast<std::uint32_t>(parsed.value);
-}
-
-[[nodiscard]] RawDocument parse_raw_document(const std::string_view text) {
-    RawDocument document;
-    std::optional<std::size_t> current_section;
-    std::set<std::tuple<SectionKind, std::uint32_t, std::uint32_t>> section_keys;
-
-    std::size_t position = 0;
-    std::size_t line_number = 1;
-    bool done = false;
-    while (!done) {
-        const auto newline = text.find('\n', position);
-        const auto end = newline == std::string_view::npos ? text.size() : newline;
-        auto line = text.substr(position, end - position);
-        done = newline == std::string_view::npos;
-        position = done ? text.size() : newline + 1;
-
-        if (!line.empty() && line.back() == '\r') {
-            line.remove_suffix(1);
-        }
-        if (line_number == 1 && line.size() >= 3 &&
-            static_cast<unsigned char>(line[0]) == 0xefU &&
-            static_cast<unsigned char>(line[1]) == 0xbbU &&
-            static_cast<unsigned char>(line[2]) == 0xbfU) {
-            line.remove_prefix(3);
-        }
-
-        const auto stripped = trim(line);
-        if (stripped.empty() || stripped.front() == '#' || stripped.front() == ';') {
-            ++line_number;
-            continue;
-        }
-
-        if (stripped.front() == '[') {
-            current_section.reset();
-            if (stripped.size() < 2 || stripped.back() != ']') {
-                add_error(
-                    document.errors,
-                    ConfigurationErrorCode::Syntax,
-                    line_number,
-                    {},
-                    {},
-                    "section header must end with ']'");
-                ++line_number;
-                continue;
-            }
-
-            const auto body = trim(stripped.substr(1, stripped.size() - 2));
-            const auto words = split_words(body);
-            RawSection section;
-            section.line = line_number;
-            section.label = std::string{body};
-
-            bool valid_section = true;
-            if (words.size() == 1 && words[0] == "sorx") {
-                section.kind = SectionKind::Sorx;
-            } else if (words.size() == 2 && words[0] == "instrument") {
-                section.kind = SectionKind::Instrument;
-                const auto id = parse_section_id(
-                    words[1], line_number, section.label, document.errors);
-                if (id) {
-                    section.first_id = *id;
-                } else {
-                    valid_section = false;
-                }
-            } else if (words.size() == 2 && words[0] == "venue") {
-                section.kind = SectionKind::Venue;
-                const auto id = parse_section_id(
-                    words[1], line_number, section.label, document.errors);
-                if (id) {
-                    section.first_id = *id;
-                } else {
-                    valid_section = false;
-                }
-            } else if (words.size() == 3 && words[0] == "route") {
-                section.kind = SectionKind::Route;
-                const auto instrument = parse_section_id(
-                    words[1], line_number, section.label, document.errors);
-                const auto venue = parse_section_id(
-                    words[2], line_number, section.label, document.errors);
-                if (instrument && venue) {
-                    section.first_id = *instrument;
-                    section.second_id = *venue;
-                } else {
-                    valid_section = false;
-                }
-            } else {
-                section.kind = SectionKind::Unknown;
-                valid_section = false;
-                add_error(
-                    document.errors,
-                    ConfigurationErrorCode::UnknownSection,
-                    line_number,
-                    section.label,
-                    {},
-                    "unknown section or invalid section arity");
-            }
-
-            document.sections.push_back(std::move(section));
-            current_section = document.sections.size() - 1;
-            if (valid_section) {
-                const auto& stored = document.sections.back();
-                const auto key = std::tuple{
-                    stored.kind,
-                    stored.first_id,
-                    stored.second_id,
-                };
-                if (!section_keys.insert(key).second) {
-                    add_error(
-                        document.errors,
-                        ConfigurationErrorCode::DuplicateSection,
-                        line_number,
-                        stored.label,
-                        {},
-                        "section identity is duplicated");
-                }
-            }
-            ++line_number;
-            continue;
-        }
-
-        if (!current_section) {
-            add_error(
-                document.errors,
-                ConfigurationErrorCode::Syntax,
-                line_number,
-                {},
-                {},
-                "field appears before a section header");
-            ++line_number;
-            continue;
-        }
-
-        const auto equals = stripped.find('=');
-        if (equals == std::string_view::npos) {
-            add_error(
-                document.errors,
-                ConfigurationErrorCode::Syntax,
-                line_number,
-                document.sections[*current_section].label,
-                {},
-                "field must use key=value syntax");
-            ++line_number;
-            continue;
-        }
-        const auto key_view = trim(stripped.substr(0, equals));
-        const auto value_view = trim(stripped.substr(equals + 1));
-        if (!valid_key(key_view)) {
-            add_error(
-                document.errors,
-                ConfigurationErrorCode::Syntax,
-                line_number,
-                document.sections[*current_section].label,
-                std::string{key_view},
-                "field name must use lowercase letters, digits, and underscores");
-            ++line_number;
-            continue;
-        }
-
-        auto& section = document.sections[*current_section];
-        const std::string key{key_view};
-        if (!section.fields.emplace(
-                key,
-                RawField{std::string{value_view}, line_number}).second) {
-            add_error(
-                document.errors,
-                ConfigurationErrorCode::DuplicateField,
-                line_number,
-                section.label,
-                key,
-                "field is duplicated in its section");
-        }
-        ++line_number;
-    }
-    return document;
-}
-
-[[nodiscard]] bool contains_name(
-    const std::initializer_list<std::string_view> names,
-    const std::string_view value) noexcept {
-    return std::find(names.begin(), names.end(), value) != names.end();
-}
-
 void validate_fields(
     const RawSection& section,
     const std::initializer_list<std::string_view> required,
     const std::initializer_list<std::string_view> optional,
     std::vector<ConfigurationError>& errors) {
-    for (const auto& [key, field] : section.fields) {
-        if (!contains_name(required, key) && !contains_name(optional, key)) {
+    const auto allowed = [&](const std::string_view candidate) noexcept {
+        return std::find(required.begin(), required.end(), candidate) !=
+                   required.end() ||
+               std::find(optional.begin(), optional.end(), candidate) !=
+                   optional.end();
+    };
+    for (const auto& [name, field] : section.fields) {
+        if (!allowed(name)) {
             add_error(
                 errors,
                 ConfigurationErrorCode::UnknownField,
                 field.line,
                 section.label,
-                key,
-                "field is not valid for this section");
+                name,
+                "unknown YAML key in mapping");
         }
     }
     for (const auto name : required) {
@@ -425,10 +791,11 @@ void validate_fields(
         return std::nullopt;
     }
     const auto& value = field->value;
-    const bool has_control = std::any_of(value.begin(), value.end(), [](const char character) {
-        return static_cast<unsigned char>(character) < 0x20U ||
-               static_cast<unsigned char>(character) == 0x7fU;
-    });
+    const bool has_control = std::any_of(
+        value.begin(), value.end(), [](const char character) {
+            return static_cast<unsigned char>(character) < 0x20U ||
+                   static_cast<unsigned char>(character) == 0x7fU;
+        });
     if (value.empty() || value.size() > 255 || has_control) {
         add_error(
             errors,
@@ -436,7 +803,7 @@ void validate_fields(
             field->line,
             section.label,
             std::string{name},
-            "identity must contain 1 to 255 non-control bytes");
+            "value must contain 1 to 255 non-control bytes");
         return std::nullopt;
     }
     return value;
@@ -563,6 +930,43 @@ void validate_fields(
     return std::nullopt;
 }
 
+[[nodiscard]] std::optional<std::string> parse_endpoint_field(
+    const RawSection& section,
+    const std::string_view name,
+    std::vector<ConfigurationError>& errors) {
+    const auto text = parse_identity_field(section, name, errors);
+    if (!text) {
+        return std::nullopt;
+    }
+    const auto colon = text->rfind(':');
+    if (colon == std::string::npos || colon == 0U ||
+        colon + 1U >= text->size()) {
+        const auto* field = find_field(section, name);
+        add_error(
+            errors,
+            ConfigurationErrorCode::InvalidValue,
+            field == nullptr ? section.line : field->line,
+            section.label,
+            std::string{name},
+            "endpoint must have 'host:port' format");
+        return std::nullopt;
+    }
+    const auto port = parse_unsigned_text(
+        std::string_view{*text}.substr(colon + 1U));
+    if (!port.ok || port.value == 0U || port.value > 65'535U) {
+        const auto* field = find_field(section, name);
+        add_error(
+            errors,
+            ConfigurationErrorCode::InvalidValue,
+            field == nullptr ? section.line : field->line,
+            section.label,
+            std::string{name},
+            "endpoint port must be in 1..65535");
+        return std::nullopt;
+    }
+    return text;
+}
+
 [[nodiscard]] std::uint64_t size_t_max_as_u64() noexcept {
     if constexpr (sizeof(std::size_t) >= sizeof(std::uint64_t)) {
         return std::numeric_limits<std::uint64_t>::max();
@@ -591,19 +995,39 @@ using HashBufferWriter = support::BufferWriter;
 
 }  // namespace
 
-ConfigurationResult ConfigurationLoader::parse_ini(const std::string_view text) {
-    auto raw = parse_raw_document(text);
+ConfigurationResult ConfigurationLoader::parse_yaml(const std::string_view text) {
+    auto raw = parse_raw_yaml_document(text);
     ConfigurationResult result;
     result.errors = std::move(raw.errors);
 
-    const std::initializer_list<std::string_view> sorx_fields{
-        "schema_version",
+    const std::initializer_list<std::string_view> sorx_required{
+        "sorx_version",
         "account_id",
         "maximum_aggressive_venues",
         "ingress_capacity",
         "risk_generation",
     };
-    const std::initializer_list<std::string_view> instrument_fields{
+    const std::initializer_list<std::string_view> sorx_optional{
+        "device_id",
+    };
+    const std::initializer_list<std::string_view> persistence_required{
+        "journal_path",
+        "commit_log_slots",
+        "cancel_reserved_slots",
+        "reconciliation_reserved_slots",
+    };
+    const std::initializer_list<std::string_view> persistence_optional{
+        "checkpoint_path",
+        "commit_log_path",
+    };
+    const std::initializer_list<std::string_view> daemon_required{
+        "ingress_listen",
+    };
+    const std::initializer_list<std::string_view> daemon_optional{
+        "metrics_listen",
+    };
+    const std::initializer_list<std::string_view> instrument_required{
+        "id",
         "symbol",
         "allowed",
         "maximum_parent_quantity",
@@ -616,7 +1040,8 @@ ConfigurationResult ConfigurationLoader::parse_ini(const std::string_view text) 
         "maximum_open_children",
         "maximum_gross_outstanding",
     };
-    const std::initializer_list<std::string_view> venue_fields{
+    const std::initializer_list<std::string_view> venue_required{
+        "id",
         "name",
         "admin_state",
         "risk_allowed",
@@ -638,8 +1063,12 @@ ConfigurationResult ConfigurationLoader::parse_ini(const std::string_view text) 
     };
     const std::initializer_list<std::string_view> venue_optional{
         "credential_reference",
+        "market_data_endpoint",
+        "order_entry_endpoint",
     };
-    const std::initializer_list<std::string_view> route_fields{
+    const std::initializer_list<std::string_view> route_required{
+        "instrument_id",
+        "venue_id",
         "wire_symbol",
         "price_numerator",
         "price_denominator",
@@ -653,119 +1082,179 @@ ConfigurationResult ConfigurationLoader::parse_ini(const std::string_view text) 
         "configured_latency_ns",
     };
 
-    std::vector<const RawSection*> sorx_sections;
-    std::vector<const RawSection*> instrument_sections;
-    std::vector<const RawSection*> venue_sections;
-    std::vector<const RawSection*> route_sections;
-    for (const auto& section : raw.sections) {
-        switch (section.kind) {
-            case SectionKind::Sorx:
-                sorx_sections.push_back(&section);
-                validate_fields(section, sorx_fields, {}, result.errors);
-                break;
-            case SectionKind::Instrument:
-                instrument_sections.push_back(&section);
-                validate_fields(section, instrument_fields, {}, result.errors);
-                break;
-            case SectionKind::Venue:
-                venue_sections.push_back(&section);
-                validate_fields(section, venue_fields, venue_optional, result.errors);
-                break;
-            case SectionKind::Route:
-                route_sections.push_back(&section);
-                validate_fields(section, route_fields, {}, result.errors);
-                break;
-            case SectionKind::Unknown:
-                break;
-        }
+    validate_fields(raw.sorx, sorx_required, sorx_optional, result.errors);
+    if (raw.persistence.has_value()) {
+        validate_fields(
+            *raw.persistence,
+            persistence_required,
+            persistence_optional,
+            result.errors);
+    }
+    if (raw.daemon.has_value()) {
+        validate_fields(
+            *raw.daemon, daemon_required, daemon_optional, result.errors);
+    }
+    for (const auto& section : raw.instruments) {
+        validate_fields(section, instrument_required, {}, result.errors);
+    }
+    for (const auto& section : raw.venues) {
+        validate_fields(section, venue_required, venue_optional, result.errors);
+    }
+    for (const auto& section : raw.routes) {
+        validate_fields(section, route_required, {}, result.errors);
     }
 
-    if (sorx_sections.size() != 1U) {
-        add_error(
-            result.errors,
-            sorx_sections.empty() ? ConfigurationErrorCode::MissingField
-                                  : ConfigurationErrorCode::DuplicateSection,
-            sorx_sections.empty() ? 0U : sorx_sections[1]->line,
-            "sorx",
-            {},
-            "configuration must contain exactly one [sorx] section");
-    }
-    if (instrument_sections.empty()) {
+    if (!raw.has_instruments_block || raw.instruments.empty()) {
         add_error(
             result.errors,
             ConfigurationErrorCode::MissingField,
             0,
             "document",
-            "instrument",
-            "at least one instrument section is required");
+            "instruments",
+            "at least one entry under 'instruments:' is required");
     }
-    if (venue_sections.empty()) {
+    if (!raw.has_venues_block || raw.venues.empty()) {
         add_error(
             result.errors,
             ConfigurationErrorCode::MissingField,
             0,
             "document",
-            "venue",
-            "at least one venue section is required");
+            "venues",
+            "at least one entry under 'venues:' is required");
     }
-    if (route_sections.empty()) {
+    if (!raw.has_routes_block || raw.routes.empty()) {
         add_error(
             result.errors,
             ConfigurationErrorCode::MissingField,
             0,
             "document",
-            "route",
-            "at least one route section is required");
+            "routes",
+            "at least one entry under 'routes:' is required");
     }
 
     std::optional<std::uint32_t> schema_version;
-    std::optional<std::string> account_id;
+    const auto schema = parse_unsigned_field(
+        raw.sorx,
+        "sorx_version",
+        1,
+        std::numeric_limits<std::uint32_t>::max(),
+        result.errors);
+    const auto account_id =
+        parse_identity_field(raw.sorx, "account_id", result.errors);
+    std::optional<std::string> device_id;
+    if (find_field(raw.sorx, "device_id") != nullptr) {
+        device_id = parse_identity_field(raw.sorx, "device_id", result.errors);
+    }
+    const auto maximum = parse_unsigned_field(
+        raw.sorx,
+        "maximum_aggressive_venues",
+        1,
+        size_t_max_as_u64(),
+        result.errors);
+    const auto ingress = parse_unsigned_field(
+        raw.sorx,
+        "ingress_capacity",
+        1,
+        size_t_max_as_u64(),
+        result.errors);
+    const auto risk_generation = parse_unsigned_field(
+        raw.sorx,
+        "risk_generation",
+        1,
+        std::numeric_limits<std::uint64_t>::max(),
+        result.errors);
+    if (schema) {
+        schema_version = static_cast<std::uint32_t>(*schema);
+        if (*schema_version != 1U) {
+            add_semantic_error(
+                result.errors,
+                ConfigurationErrorCode::InvalidValue,
+                raw.sorx,
+                "sorx_version",
+                "only sorx_version: 1 is supported");
+        }
+    }
     std::optional<std::size_t> maximum_aggressive_venues;
+    if (maximum) {
+        maximum_aggressive_venues = static_cast<std::size_t>(*maximum);
+    }
     std::optional<std::size_t> ingress_capacity;
-    std::optional<std::uint64_t> risk_generation;
-    if (!sorx_sections.empty()) {
-        const auto& section = *sorx_sections.front();
-        const auto schema = parse_unsigned_field(
+    if (ingress) {
+        ingress_capacity = static_cast<std::size_t>(*ingress);
+    }
+
+    std::optional<PersistenceConfiguration> persistence;
+    if (raw.persistence.has_value()) {
+        const auto& section = *raw.persistence;
+        const auto journal =
+            parse_identity_field(section, "journal_path", result.errors);
+        std::optional<std::string> checkpoint;
+        if (find_field(section, "checkpoint_path") != nullptr) {
+            checkpoint = parse_identity_field(
+                section, "checkpoint_path", result.errors);
+        }
+        std::optional<std::string> commit_log;
+        if (find_field(section, "commit_log_path") != nullptr) {
+            commit_log = parse_identity_field(
+                section, "commit_log_path", result.errors);
+        }
+        const auto total_slots = parse_unsigned_field(
+            section, "commit_log_slots", 4, size_t_max_as_u64(), result.errors);
+        const auto cancel_slots = parse_unsigned_field(
             section,
-            "schema_version",
-            1,
-            std::numeric_limits<std::uint32_t>::max(),
-            result.errors);
-        account_id = parse_identity_field(section, "account_id", result.errors);
-        const auto maximum = parse_unsigned_field(
-            section,
-            "maximum_aggressive_venues",
+            "cancel_reserved_slots",
             1,
             size_t_max_as_u64(),
             result.errors);
-        const auto ingress = parse_unsigned_field(
+        const auto reconcile_slots = parse_unsigned_field(
             section,
-            "ingress_capacity",
+            "reconciliation_reserved_slots",
             1,
             size_t_max_as_u64(),
             result.errors);
-        risk_generation = parse_unsigned_field(
-            section,
-            "risk_generation",
-            1,
-            std::numeric_limits<std::uint64_t>::max(),
-            result.errors);
-        if (schema) {
-            schema_version = static_cast<std::uint32_t>(*schema);
-            if (*schema_version != 1U) {
+        if (journal && total_slots && cancel_slots && reconcile_slots) {
+            if (*cancel_slots > *total_slots ||
+                *reconcile_slots >= *total_slots - *cancel_slots) {
                 add_semantic_error(
                     result.errors,
                     ConfigurationErrorCode::InvalidValue,
                     section,
-                    "schema_version",
-                    "only schema_version=1 is supported");
+                    "commit_log_slots",
+                    "commit_log_slots must leave at least 1 normal slot beyond cancel and reconciliation reserves");
+            } else {
+                persistence = PersistenceConfiguration{
+                    *journal,
+                    checkpoint,
+                    commit_log,
+                    static_cast<std::size_t>(*total_slots),
+                    static_cast<std::size_t>(*cancel_slots),
+                    static_cast<std::size_t>(*reconcile_slots),
+                };
             }
         }
-        if (maximum) {
-            maximum_aggressive_venues = static_cast<std::size_t>(*maximum);
+    }
+
+    std::optional<DaemonConfiguration> daemon;
+    if (raw.daemon.has_value()) {
+        const auto& section = *raw.daemon;
+        const auto ingress_listen =
+            parse_endpoint_field(section, "ingress_listen", result.errors);
+        std::optional<std::string> metrics_listen;
+        if (find_field(section, "metrics_listen") != nullptr) {
+            metrics_listen =
+                parse_endpoint_field(section, "metrics_listen", result.errors);
         }
-        if (ingress) {
-            ingress_capacity = static_cast<std::size_t>(*ingress);
+        if (ingress_listen) {
+            if (metrics_listen && *metrics_listen == *ingress_listen) {
+                add_semantic_error(
+                    result.errors,
+                    ConfigurationErrorCode::DuplicateIdentity,
+                    section,
+                    "metrics_listen",
+                    "metrics_listen must differ from ingress_listen");
+            } else {
+                daemon = DaemonConfiguration{*ingress_listen, metrics_listen};
+            }
         }
     }
 
@@ -773,51 +1262,86 @@ ConfigurationResult ConfigurationLoader::parse_ini(const std::string_view text) 
     std::map<InstrumentId, std::size_t> instrument_indexes;
     std::map<InstrumentId, const RawSection*> instrument_sources;
     std::map<std::string, InstrumentId> instrument_symbols;
-    for (const auto* section : instrument_sections) {
-        const InstrumentId id{section->first_id};
-        const auto symbol = parse_identity_field(*section, "symbol", result.errors);
-        const auto allowed = parse_bool_field(*section, "allowed", result.errors);
+    for (const auto& section : raw.instruments) {
+        const auto raw_id = parse_unsigned_field(
+            section,
+            "id",
+            1,
+            std::numeric_limits<std::uint32_t>::max(),
+            result.errors);
+        const auto symbol =
+            parse_identity_field(section, "symbol", result.errors);
+        const auto allowed =
+            parse_bool_field(section, "allowed", result.errors);
         const auto maximum_parent_quantity = parse_unsigned_field(
-            *section, "maximum_parent_quantity", 1,
-            std::numeric_limits<std::uint64_t>::max(), result.errors);
+            section,
+            "maximum_parent_quantity",
+            1,
+            std::numeric_limits<std::uint64_t>::max(),
+            result.errors);
         const auto maximum_child_quantity = parse_unsigned_field(
-            *section, "maximum_child_quantity", 1,
-            std::numeric_limits<std::uint64_t>::max(), result.errors);
+            section,
+            "maximum_child_quantity",
+            1,
+            std::numeric_limits<std::uint64_t>::max(),
+            result.errors);
         const auto maximum_parent_notional = parse_unsigned_field(
-            *section, "maximum_parent_notional", 1,
-            std::numeric_limits<std::uint64_t>::max(), result.errors);
+            section,
+            "maximum_parent_notional",
+            1,
+            std::numeric_limits<std::uint64_t>::max(),
+            result.errors);
         const auto maximum_child_notional = parse_unsigned_field(
-            *section, "maximum_child_notional", 1,
-            std::numeric_limits<std::uint64_t>::max(), result.errors);
+            section,
+            "maximum_child_notional",
+            1,
+            std::numeric_limits<std::uint64_t>::max(),
+            result.errors);
         const auto minimum_price = parse_signed_field(
-            *section, "minimum_price", 1,
-            std::numeric_limits<std::int64_t>::max(), result.errors);
+            section,
+            "minimum_price",
+            1,
+            std::numeric_limits<std::int64_t>::max(),
+            result.errors);
         const auto maximum_price = parse_signed_field(
-            *section, "maximum_price", 1,
-            std::numeric_limits<std::int64_t>::max(), result.errors);
+            section,
+            "maximum_price",
+            1,
+            std::numeric_limits<std::int64_t>::max(),
+            result.errors);
         const auto maximum_open_parents = parse_unsigned_field(
-            *section, "maximum_open_parents", 1,
-            std::numeric_limits<std::uint64_t>::max(), result.errors);
+            section,
+            "maximum_open_parents",
+            1,
+            std::numeric_limits<std::uint64_t>::max(),
+            result.errors);
         const auto maximum_open_children = parse_unsigned_field(
-            *section, "maximum_open_children", 1,
-            std::numeric_limits<std::uint64_t>::max(), result.errors);
+            section,
+            "maximum_open_children",
+            1,
+            std::numeric_limits<std::uint64_t>::max(),
+            result.errors);
         const auto maximum_gross_outstanding = parse_unsigned_field(
-            *section, "maximum_gross_outstanding", 1,
-            std::numeric_limits<std::uint64_t>::max(), result.errors);
+            section,
+            "maximum_gross_outstanding",
+            1,
+            std::numeric_limits<std::uint64_t>::max(),
+            result.errors);
 
-        if (!symbol || !allowed.has_value() || !maximum_parent_quantity ||
-            !maximum_child_quantity || !maximum_parent_notional ||
-            !maximum_child_notional || !minimum_price || !maximum_price ||
-            !maximum_open_parents || !maximum_open_children ||
-            !maximum_gross_outstanding) {
+        if (!raw_id || !symbol || !allowed.has_value() ||
+            !maximum_parent_quantity || !maximum_child_quantity ||
+            !maximum_parent_notional || !maximum_child_notional ||
+            !minimum_price || !maximum_price || !maximum_open_parents ||
+            !maximum_open_children || !maximum_gross_outstanding) {
             continue;
         }
+        const InstrumentId id{static_cast<std::uint32_t>(*raw_id)};
 
         if (*maximum_child_quantity > *maximum_parent_quantity) {
             add_semantic_error(
                 result.errors,
                 ConfigurationErrorCode::InvalidValue,
-                *section,
+                section,
                 "maximum_child_quantity",
                 "maximum child quantity cannot exceed maximum parent quantity");
         }
@@ -825,7 +1349,7 @@ ConfigurationResult ConfigurationLoader::parse_ini(const std::string_view text) 
             add_semantic_error(
                 result.errors,
                 ConfigurationErrorCode::InvalidValue,
-                *section,
+                section,
                 "maximum_child_notional",
                 "maximum child notional cannot exceed maximum parent notional");
         }
@@ -833,7 +1357,7 @@ ConfigurationResult ConfigurationLoader::parse_ini(const std::string_view text) 
             add_semantic_error(
                 result.errors,
                 ConfigurationErrorCode::InvalidValue,
-                *section,
+                section,
                 "maximum_price",
                 "maximum price must not be below minimum price");
         }
@@ -841,7 +1365,7 @@ ConfigurationResult ConfigurationLoader::parse_ini(const std::string_view text) 
             add_semantic_error(
                 result.errors,
                 ConfigurationErrorCode::InvalidValue,
-                *section,
+                section,
                 "maximum_gross_outstanding",
                 "gross outstanding limit must cover one maximum parent");
         }
@@ -850,7 +1374,7 @@ ConfigurationResult ConfigurationLoader::parse_ini(const std::string_view text) 
             add_semantic_error(
                 result.errors,
                 ConfigurationErrorCode::Overflow,
-                *section,
+                section,
                 "maximum_parent_quantity",
                 "maximum price times maximum parent quantity overflows notional");
         }
@@ -859,27 +1383,27 @@ ConfigurationResult ConfigurationLoader::parse_ini(const std::string_view text) 
             add_semantic_error(
                 result.errors,
                 ConfigurationErrorCode::Overflow,
-                *section,
+                section,
                 "maximum_child_quantity",
                 "maximum price times maximum child quantity overflows notional");
         }
 
         if (instrument_indexes.contains(id)) {
-            add_error(
+            add_semantic_error(
                 result.errors,
                 ConfigurationErrorCode::DuplicateIdentity,
-                section->line,
-                section->label,
-                {},
+                section,
+                "id",
                 "instrument ID is duplicated");
             continue;
         }
-        const auto [symbol_it, symbol_inserted] = instrument_symbols.emplace(*symbol, id);
+        const auto [symbol_it, symbol_inserted] =
+            instrument_symbols.emplace(*symbol, id);
         if (!symbol_inserted && symbol_it->second != id) {
             add_semantic_error(
                 result.errors,
                 ConfigurationErrorCode::DuplicateIdentity,
-                *section,
+                section,
                 "symbol",
                 "canonical instrument symbol is duplicated");
         }
@@ -898,7 +1422,7 @@ ConfigurationResult ConfigurationLoader::parse_ini(const std::string_view text) 
             Quantity{*maximum_gross_outstanding},
         };
         instrument_indexes.emplace(id, instruments.size());
-        instrument_sources.emplace(id, section);
+        instrument_sources.emplace(id, &section);
         instruments.push_back(InstrumentConfiguration{id, *symbol, risk});
     }
 
@@ -909,69 +1433,109 @@ ConfigurationResult ConfigurationLoader::parse_ini(const std::string_view text) 
     std::map<ChannelId, VenueId> channel_ids;
     std::map<std::string, VenueId> market_data_sessions;
     std::map<std::string, VenueId> order_entry_sessions;
-    for (const auto* section : venue_sections) {
-        const VenueId id{section->first_id};
-        const auto name = parse_identity_field(*section, "name", result.errors);
-        const auto admin = parse_admin_field(*section, result.errors);
-        const auto risk_allowed = parse_bool_field(*section, "risk_allowed", result.errors);
+    for (const auto& section : raw.venues) {
+        const auto raw_id = parse_unsigned_field(
+            section,
+            "id",
+            1,
+            std::numeric_limits<std::uint32_t>::max(),
+            result.errors);
+        const auto name = parse_identity_field(section, "name", result.errors);
+        const auto admin = parse_admin_field(section, result.errors);
+        const auto risk_allowed =
+            parse_bool_field(section, "risk_allowed", result.errors);
         const auto maximum_outstanding = parse_unsigned_field(
-            *section, "maximum_outstanding", 1,
-            std::numeric_limits<std::uint64_t>::max(), result.errors);
+            section,
+            "maximum_outstanding",
+            1,
+            std::numeric_limits<std::uint64_t>::max(),
+            result.errors);
         const auto md_ingress = parse_unsigned_field(
-            *section, "market_data_ingress_capacity", 1,
-            size_t_max_as_u64(), result.errors);
+            section,
+            "market_data_ingress_capacity",
+            1,
+            size_t_max_as_u64(),
+            result.errors);
         const auto oe_ingress = parse_unsigned_field(
-            *section, "order_entry_ingress_capacity", 1,
-            size_t_max_as_u64(), result.errors);
+            section,
+            "order_entry_ingress_capacity",
+            1,
+            size_t_max_as_u64(),
+            result.errors);
         const auto cancel_egress = parse_unsigned_field(
-            *section, "cancel_egress_capacity", 1,
-            size_t_max_as_u64(), result.errors);
+            section,
+            "cancel_egress_capacity",
+            1,
+            size_t_max_as_u64(),
+            result.errors);
         const auto normal_egress = parse_unsigned_field(
-            *section, "normal_egress_capacity", 1,
-            size_t_max_as_u64(), result.errors);
+            section,
+            "normal_egress_capacity",
+            1,
+            size_t_max_as_u64(),
+            result.errors);
         const auto channel = parse_unsigned_field(
-            *section, "market_data_channel_id", 1,
-            std::numeric_limits<std::uint32_t>::max(), result.errors);
+            section,
+            "market_data_channel_id",
+            1,
+            std::numeric_limits<std::uint32_t>::max(),
+            result.errors);
         const auto md_profile_id = parse_unsigned_field(
-            *section, "market_data_profile_id", 1,
-            std::numeric_limits<std::uint32_t>::max(), result.errors);
+            section,
+            "market_data_profile_id",
+            1,
+            std::numeric_limits<std::uint32_t>::max(),
+            result.errors);
         const auto oe_profile_id = parse_unsigned_field(
-            *section, "order_entry_profile_id", 1,
-            std::numeric_limits<std::uint32_t>::max(), result.errors);
-        const auto md_profile =
-            parse_identity_field(*section, "market_data_profile", result.errors);
-        const auto md_session =
-            parse_identity_field(*section, "market_data_session", result.errors);
-        const auto oe_profile =
-            parse_identity_field(*section, "order_entry_profile", result.errors);
-        const auto oe_session =
-            parse_identity_field(*section, "order_entry_session", result.errors);
-        const auto dictionary =
-            parse_identity_field(*section, "dictionary_identity", result.errors);
+            section,
+            "order_entry_profile_id",
+            1,
+            std::numeric_limits<std::uint32_t>::max(),
+            result.errors);
+        const auto md_profile = parse_identity_field(
+            section, "market_data_profile", result.errors);
+        const auto md_session = parse_identity_field(
+            section, "market_data_session", result.errors);
+        const auto oe_profile = parse_identity_field(
+            section, "order_entry_profile", result.errors);
+        const auto oe_session = parse_identity_field(
+            section, "order_entry_session", result.errors);
+        const auto dictionary = parse_identity_field(
+            section, "dictionary_identity", result.errors);
         const auto sender =
-            parse_identity_field(*section, "sender_comp_id", result.errors);
+            parse_identity_field(section, "sender_comp_id", result.errors);
         const auto target =
-            parse_identity_field(*section, "target_comp_id", result.errors);
+            parse_identity_field(section, "target_comp_id", result.errors);
         std::optional<std::string> credential_reference;
-        if (find_field(*section, "credential_reference") != nullptr) {
+        if (find_field(section, "credential_reference") != nullptr) {
             credential_reference = parse_identity_field(
-                *section, "credential_reference", result.errors);
+                section, "credential_reference", result.errors);
+        }
+        std::optional<std::string> md_endpoint;
+        if (find_field(section, "market_data_endpoint") != nullptr) {
+            md_endpoint = parse_endpoint_field(
+                section, "market_data_endpoint", result.errors);
+        }
+        std::optional<std::string> oe_endpoint;
+        if (find_field(section, "order_entry_endpoint") != nullptr) {
+            oe_endpoint = parse_endpoint_field(
+                section, "order_entry_endpoint", result.errors);
         }
 
-        if (!name || !admin || !risk_allowed.has_value() || !maximum_outstanding ||
-            !md_ingress || !oe_ingress || !cancel_egress || !normal_egress ||
-            !channel || !md_profile_id || !oe_profile_id || !md_profile ||
-            !md_session || !oe_profile || !oe_session || !dictionary ||
-            !sender || !target) {
+        if (!raw_id || !name || !admin || !risk_allowed.has_value() ||
+            !maximum_outstanding || !md_ingress || !oe_ingress ||
+            !cancel_egress || !normal_egress || !channel || !md_profile_id ||
+            !oe_profile_id || !md_profile || !md_session || !oe_profile ||
+            !oe_session || !dictionary || !sender || !target) {
             continue;
         }
+        const VenueId id{static_cast<std::uint32_t>(*raw_id)};
         if (venue_indexes.contains(id)) {
-            add_error(
+            add_semantic_error(
                 result.errors,
                 ConfigurationErrorCode::DuplicateIdentity,
-                section->line,
-                section->label,
-                {},
+                section,
+                "id",
                 "venue ID is duplicated");
             continue;
         }
@@ -980,17 +1544,18 @@ ConfigurationResult ConfigurationLoader::parse_ini(const std::string_view text) 
             add_semantic_error(
                 result.errors,
                 ConfigurationErrorCode::DuplicateIdentity,
-                *section,
+                section,
                 "name",
                 "venue name is duplicated");
         }
         const ChannelId channel_id{static_cast<std::uint32_t>(*channel)};
-        const auto [channel_it, channel_inserted] = channel_ids.emplace(channel_id, id);
+        const auto [channel_it, channel_inserted] =
+            channel_ids.emplace(channel_id, id);
         if (!channel_inserted && channel_it->second != id) {
             add_semantic_error(
                 result.errors,
                 ConfigurationErrorCode::DuplicateIdentity,
-                *section,
+                section,
                 "market_data_channel_id",
                 "market-data channel ID is duplicated");
         }
@@ -1000,7 +1565,7 @@ ConfigurationResult ConfigurationLoader::parse_ini(const std::string_view text) 
             add_semantic_error(
                 result.errors,
                 ConfigurationErrorCode::DuplicateIdentity,
-                *section,
+                section,
                 "market_data_session",
                 "market-data session identity is duplicated");
         }
@@ -1010,7 +1575,7 @@ ConfigurationResult ConfigurationLoader::parse_ini(const std::string_view text) 
             add_semantic_error(
                 result.errors,
                 ConfigurationErrorCode::DuplicateIdentity,
-                *section,
+                section,
                 "order_entry_session",
                 "order-entry session identity is duplicated");
         }
@@ -1036,9 +1601,11 @@ ConfigurationResult ConfigurationLoader::parse_ini(const std::string_view text) 
             *sender,
             *target,
             credential_reference,
+            md_endpoint,
+            oe_endpoint,
         };
         venue_indexes.emplace(id, venues.size());
-        venue_sources.emplace(id, section);
+        venue_sources.emplace(id, &section);
         venues.push_back(std::move(venue));
     }
 
@@ -1046,61 +1613,97 @@ ConfigurationResult ConfigurationLoader::parse_ini(const std::string_view text) 
     std::set<std::pair<InstrumentId, VenueId>> route_keys;
     std::set<InstrumentId> mapped_instruments;
     std::set<VenueId> mapped_venues;
-    for (const auto* section : route_sections) {
-        const InstrumentId instrument{section->first_id};
-        const VenueId venue{section->second_id};
+    for (const auto& section : raw.routes) {
+        const auto raw_instrument = parse_unsigned_field(
+            section,
+            "instrument_id",
+            1,
+            std::numeric_limits<std::uint32_t>::max(),
+            result.errors);
+        const auto raw_venue = parse_unsigned_field(
+            section,
+            "venue_id",
+            1,
+            std::numeric_limits<std::uint32_t>::max(),
+            result.errors);
+        const auto wire_symbol =
+            parse_identity_field(section, "wire_symbol", result.errors);
+        const auto price_numerator = parse_unsigned_field(
+            section,
+            "price_numerator",
+            1,
+            std::numeric_limits<std::uint64_t>::max(),
+            result.errors);
+        const auto price_denominator = parse_unsigned_field(
+            section,
+            "price_denominator",
+            1,
+            std::numeric_limits<std::uint64_t>::max(),
+            result.errors);
+        const auto quantity_numerator = parse_unsigned_field(
+            section,
+            "quantity_numerator",
+            1,
+            std::numeric_limits<std::uint64_t>::max(),
+            result.errors);
+        const auto quantity_denominator = parse_unsigned_field(
+            section,
+            "quantity_denominator",
+            1,
+            std::numeric_limits<std::uint64_t>::max(),
+            result.errors);
+        const auto aggressive =
+            parse_bool_field(section, "aggressive_ioc", result.errors);
+        const auto passive =
+            parse_bool_field(section, "passive_gtc", result.errors);
+        const auto allocation_cap = parse_unsigned_field(
+            section,
+            "allocation_cap",
+            1,
+            std::numeric_limits<std::uint64_t>::max(),
+            result.errors);
+        const auto aggressive_priority = parse_unsigned_field(
+            section,
+            "aggressive_priority",
+            0,
+            std::numeric_limits<std::uint32_t>::max(),
+            result.errors);
+        const auto passive_priority = parse_unsigned_field(
+            section,
+            "passive_priority",
+            0,
+            std::numeric_limits<std::uint32_t>::max(),
+            result.errors);
+        const auto configured_latency = parse_unsigned_field(
+            section,
+            "configured_latency_ns",
+            0,
+            std::numeric_limits<std::uint64_t>::max(),
+            result.errors);
+
+        if (!raw_instrument || !raw_venue) {
+            continue;
+        }
+        const InstrumentId instrument{static_cast<std::uint32_t>(*raw_instrument)};
+        const VenueId venue{static_cast<std::uint32_t>(*raw_venue)};
         const auto instrument_it = instrument_indexes.find(instrument);
         const auto venue_it = venue_indexes.find(venue);
         if (instrument_it == instrument_indexes.end()) {
-            add_error(
+            add_semantic_error(
                 result.errors,
                 ConfigurationErrorCode::UnmappedReference,
-                section->line,
-                section->label,
-                {},
+                section,
+                "instrument_id",
                 "route references an undefined instrument");
         }
         if (venue_it == venue_indexes.end()) {
-            add_error(
+            add_semantic_error(
                 result.errors,
                 ConfigurationErrorCode::UnmappedReference,
-                section->line,
-                section->label,
-                {},
+                section,
+                "venue_id",
                 "route references an undefined venue");
         }
-
-        const auto wire_symbol =
-            parse_identity_field(*section, "wire_symbol", result.errors);
-        const auto price_numerator = parse_unsigned_field(
-            *section, "price_numerator", 1,
-            std::numeric_limits<std::uint64_t>::max(), result.errors);
-        const auto price_denominator = parse_unsigned_field(
-            *section, "price_denominator", 1,
-            std::numeric_limits<std::uint64_t>::max(), result.errors);
-        const auto quantity_numerator = parse_unsigned_field(
-            *section, "quantity_numerator", 1,
-            std::numeric_limits<std::uint64_t>::max(), result.errors);
-        const auto quantity_denominator = parse_unsigned_field(
-            *section, "quantity_denominator", 1,
-            std::numeric_limits<std::uint64_t>::max(), result.errors);
-        const auto aggressive =
-            parse_bool_field(*section, "aggressive_ioc", result.errors);
-        const auto passive =
-            parse_bool_field(*section, "passive_gtc", result.errors);
-        const auto allocation_cap = parse_unsigned_field(
-            *section, "allocation_cap", 1,
-            std::numeric_limits<std::uint64_t>::max(), result.errors);
-        const auto aggressive_priority = parse_unsigned_field(
-            *section, "aggressive_priority", 0,
-            std::numeric_limits<std::uint32_t>::max(), result.errors);
-        const auto passive_priority = parse_unsigned_field(
-            *section, "passive_priority", 0,
-            std::numeric_limits<std::uint32_t>::max(), result.errors);
-        const auto configured_latency = parse_unsigned_field(
-            *section, "configured_latency_ns", 0,
-            std::numeric_limits<std::uint64_t>::max(), result.errors);
-
         if (!wire_symbol || !price_numerator || !price_denominator ||
             !quantity_numerator || !quantity_denominator ||
             !aggressive.has_value() || !passive.has_value() ||
@@ -1112,13 +1715,13 @@ ConfigurationResult ConfigurationLoader::parse_ini(const std::string_view text) 
 
         const auto price_conversion =
             RationalConversion::create(*price_numerator, *price_denominator);
-        const auto quantity_conversion =
-            RationalConversion::create(*quantity_numerator, *quantity_denominator);
+        const auto quantity_conversion = RationalConversion::create(
+            *quantity_numerator, *quantity_denominator);
         if (!price_conversion) {
             add_semantic_error(
                 result.errors,
                 ConfigurationErrorCode::Overflow,
-                *section,
+                section,
                 "price_numerator",
                 "price conversion cannot be represented safely");
         }
@@ -1126,7 +1729,7 @@ ConfigurationResult ConfigurationLoader::parse_ini(const std::string_view text) 
             add_semantic_error(
                 result.errors,
                 ConfigurationErrorCode::Overflow,
-                *section,
+                section,
                 "quantity_numerator",
                 "quantity conversion cannot be represented safely");
         }
@@ -1137,7 +1740,7 @@ ConfigurationResult ConfigurationLoader::parse_ini(const std::string_view text) 
             add_semantic_error(
                 result.errors,
                 ConfigurationErrorCode::InvalidValue,
-                *section,
+                section,
                 "aggressive_ioc",
                 "route must support at least one routing intent");
         }
@@ -1150,7 +1753,7 @@ ConfigurationResult ConfigurationLoader::parse_ini(const std::string_view text) 
                     add_semantic_error(
                         result.errors,
                         ConfigurationErrorCode::InexactConversion,
-                        *section,
+                        section,
                         field,
                         "configured canonical price is inexact for the venue conversion");
                 }
@@ -1161,28 +1764,34 @@ ConfigurationResult ConfigurationLoader::parse_ini(const std::string_view text) 
                     add_semantic_error(
                         result.errors,
                         ConfigurationErrorCode::InexactConversion,
-                        *section,
+                        section,
                         field,
                         "configured canonical quantity is inexact for the venue conversion");
                 }
             };
-        require_exact_price(instrument_config.risk.minimum_price, "price_denominator");
-        require_exact_price(instrument_config.risk.maximum_price, "price_denominator");
+        require_exact_price(
+            instrument_config.risk.minimum_price, "price_denominator");
+        require_exact_price(
+            instrument_config.risk.maximum_price, "price_denominator");
         require_exact_quantity(
-            instrument_config.risk.maximum_parent_quantity, "quantity_denominator");
+            instrument_config.risk.maximum_parent_quantity,
+            "quantity_denominator");
         require_exact_quantity(
-            instrument_config.risk.maximum_child_quantity, "quantity_denominator");
+            instrument_config.risk.maximum_child_quantity,
+            "quantity_denominator");
         require_exact_quantity(
-            instrument_config.risk.maximum_gross_outstanding, "quantity_denominator");
+            instrument_config.risk.maximum_gross_outstanding,
+            "quantity_denominator");
         require_exact_quantity(
             venue_config.risk.maximum_outstanding, "quantity_denominator");
         require_exact_quantity(Quantity{*allocation_cap}, "allocation_cap");
 
-        if (*allocation_cap > instrument_config.risk.maximum_child_quantity.units) {
+        if (*allocation_cap >
+            instrument_config.risk.maximum_child_quantity.units) {
             add_semantic_error(
                 result.errors,
                 ConfigurationErrorCode::InvalidValue,
-                *section,
+                section,
                 "allocation_cap",
                 "route allocation cap exceeds instrument child risk limit");
         }
@@ -1190,7 +1799,7 @@ ConfigurationResult ConfigurationLoader::parse_ini(const std::string_view text) 
             add_semantic_error(
                 result.errors,
                 ConfigurationErrorCode::InvalidValue,
-                *section,
+                section,
                 "allocation_cap",
                 "route allocation cap exceeds venue outstanding limit");
         }
@@ -1198,8 +1807,8 @@ ConfigurationResult ConfigurationLoader::parse_ini(const std::string_view text) 
             add_error(
                 result.errors,
                 ConfigurationErrorCode::DuplicateIdentity,
-                section->line,
-                section->label,
+                section.line,
+                section.label,
                 {},
                 "instrument-to-venue route is duplicated");
         }
@@ -1253,7 +1862,7 @@ ConfigurationResult ConfigurationLoader::parse_ini(const std::string_view text) 
         add_semantic_error(
             result.errors,
             ConfigurationErrorCode::InvalidValue,
-            *sorx_sections.front(),
+            raw.sorx,
             "maximum_aggressive_venues",
             "maximum aggressive venues exceeds configured venue count");
     }
@@ -1279,9 +1888,8 @@ ConfigurationResult ConfigurationLoader::parse_ini(const std::string_view text) 
     std::sort(
         instruments.begin(),
         instruments.end(),
-        [](const InstrumentConfiguration& lhs, const InstrumentConfiguration& rhs) {
-            return lhs.id < rhs.id;
-        });
+        [](const InstrumentConfiguration& lhs,
+           const InstrumentConfiguration& rhs) { return lhs.id < rhs.id; });
     std::sort(
         venues.begin(),
         venues.end(),
@@ -1307,7 +1915,8 @@ ConfigurationResult ConfigurationLoader::parse_ini(const std::string_view text) 
 
     ValidatedConfiguration configuration;
     configuration.schema_version = *schema_version;
-    configuration.account_id = std::move(*account_id);
+    configuration.account_id = *account_id;
+    configuration.device_id = device_id;
     configuration.ingress_capacity = *ingress_capacity;
     configuration.core = CoreConfiguration{
         std::move(risk),
@@ -1316,6 +1925,8 @@ ConfigurationResult ConfigurationLoader::parse_ini(const std::string_view text) 
     configuration.instruments = std::move(instruments);
     configuration.venues = std::move(venues);
     configuration.routes = std::move(routes);
+    configuration.persistence = std::move(persistence);
+    configuration.daemon = std::move(daemon);
     configuration.route_critical_hash =
         compute_route_critical_hash(configuration);
     configuration.route_critical_hash_hex =
@@ -1324,7 +1935,7 @@ ConfigurationResult ConfigurationLoader::parse_ini(const std::string_view text) 
     return result;
 }
 
-ConfigurationResult ConfigurationLoader::load_ini_file(
+ConfigurationResult ConfigurationLoader::load_yaml_file(
     const std::filesystem::path& path) {
     std::ifstream input{path, std::ios::binary};
     if (!input) {
@@ -1353,7 +1964,7 @@ ConfigurationResult ConfigurationLoader::load_ini_file(
             "failed while reading configuration file");
         return result;
     }
-    return parse_ini(text);
+    return parse_yaml(text);
 }
 
 Sha256Digest compute_route_critical_hash(
@@ -1409,10 +2020,10 @@ Sha256Digest compute_route_critical_hash(
         writer.put_u8(static_cast<std::uint8_t>(venue->admin_state));
         writer.put_bool(venue->risk.allowed);
         writer.put_u64(venue->risk.maximum_outstanding.units);
-        writer.put_u64(static_cast<std::uint64_t>(
-            venue->market_data_ingress_capacity));
-        writer.put_u64(static_cast<std::uint64_t>(
-            venue->order_entry_ingress_capacity));
+        writer.put_u64(
+            static_cast<std::uint64_t>(venue->market_data_ingress_capacity));
+        writer.put_u64(
+            static_cast<std::uint64_t>(venue->order_entry_ingress_capacity));
         writer.put_u64(static_cast<std::uint64_t>(venue->cancel_egress_capacity));
         writer.put_u64(static_cast<std::uint64_t>(venue->normal_egress_capacity));
         writer.put_u32(venue->market_data_channel_id.value());
@@ -1469,5 +2080,3 @@ std::string sha256_hex(const Sha256Digest& digest) {
 }
 
 }  // namespace sorx::config
-
-

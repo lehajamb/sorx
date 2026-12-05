@@ -3,92 +3,68 @@
 #endif
 
 #include "sorx/appliance/app_main.hpp"
-#include "sorx/appliance/device_config.hpp"
 
 #include <cassert>
 #include <filesystem>
 #include <fstream>
-#include <iterator>
 #include <string>
 
 #ifndef SORX_SOURCE_DIR
 #error "SORX_SOURCE_DIR must identify the source tree"
 #endif
 
-namespace {
-
-[[nodiscard]] std::string read_file(const std::filesystem::path& path) {
-    std::ifstream input(path, std::ios::binary);
-    assert(input);
-    return {
-        std::istreambuf_iterator<char>{input},
-        std::istreambuf_iterator<char>{}};
-}
-
-void write_file(
-    const std::filesystem::path& path,
-    const std::string& content) {
-    std::ofstream output(path, std::ios::binary | std::ios::trunc);
-    assert(output);
-    output.write(content.data(), static_cast<std::streamsize>(content.size()));
-    output.flush();
-    assert(output);
-}
-
-}  // namespace
-
 int main() {
     namespace fs = std::filesystem;
     using namespace sorx::appliance;
 
-    const fs::path sample =
+    const fs::path verdin_cfg =
         fs::path{SORX_SOURCE_DIR} / "configs" / "appliance" /
-        "sorx-device-v2.yaml";
-    YamlDeviceConfigCodec yaml;
-    const auto source = yaml.decode(read_file(sample));
-    assert(source);
+        "sorx-verdin.yaml";
+    const fs::path multi_mockx_cfg =
+        fs::path{SORX_SOURCE_DIR} / "configs" / "multi_mockx" / "sorx.yaml";
 
-    LegacyIniMigrationCodec legacy;
-    const auto temporary_root = fs::current_path();
-    const auto input = temporary_root / "sorxctl-migration-test-input.ini";
-    const auto output = temporary_root / "sorxctl-migration-test-output.yaml";
-    const fs::path staging = output.string() + ".sorxctl.tmp";
-    static_cast<void>(fs::remove(input));
-    static_cast<void>(fs::remove(output));
-    static_cast<void>(fs::remove(staging));
-    write_file(input, legacy.encode(*source.config));
+    const std::string verdin_str = verdin_cfg.string();
+    const std::string multi_str = multi_mockx_cfg.string();
 
-    const auto input_text = input.string();
-    const auto output_text = output.string();
-    const char* const migrate_arguments[]{
+    const char* const sorxd_check[]{
+        "sorxd",
+        "--check-config",
+        verdin_str.c_str(),
+    };
+    assert(run_appliance_app(AppKind::DataPlane, 3, sorxd_check) == 0);
+
+    const char* const sorxctl_check[]{
+        "sorxctl",
+        "--check-config",
+        multi_str.c_str(),
+    };
+    assert(run_appliance_app(AppKind::ControlCli, 3, sorxctl_check) == 0);
+
+    // Retired --migrate-ini flag must be rejected as unsupported arguments (64).
+    const char* const retired_migrate[]{
         "sorxctl",
         "--migrate-ini",
-        input_text.c_str(),
-        output_text.c_str(),
+        "legacy.ini",
+        "out.yaml",
     };
-    assert(run_appliance_app(
-               AppKind::ControlCli,
-               4,
-               migrate_arguments) == 0);
-    assert(fs::exists(output));
-    assert(!fs::exists(staging));
+    assert(run_appliance_app(AppKind::ControlCli, 4, retired_migrate) == 64);
 
-    const auto migrated_document = read_file(output);
-    const auto migrated = yaml.decode(migrated_document);
-    assert(migrated);
-    assert(*migrated.config == *source.config);
-    assert(route_critical_sha256(*migrated.config) ==
-           route_critical_sha256(*source.config));
-
-    // A second invocation must fail without changing the published output.
-    assert(run_appliance_app(
-               AppKind::ControlCli,
-               4,
-               migrate_arguments) == 2);
-    assert(read_file(output) == migrated_document);
-
-    static_cast<void>(fs::remove(input));
-    static_cast<void>(fs::remove(output));
-    static_cast<void>(fs::remove(staging));
+    // Invalid YAML fails closed with exit code 2.
+    const fs::path bad_cfg =
+        fs::temp_directory_path() / "sorxctl_invalid_config_test.yaml";
+    {
+        std::ofstream out(bad_cfg, std::ios::binary | std::ios::trunc);
+        assert(out);
+        out << "sorx_version: 1\nunknown_field: 42\n";
+    }
+    const std::string bad_str = bad_cfg.string();
+    const char* const bad_check[]{
+        "sorxctl",
+        "--check-config",
+        bad_str.c_str(),
+    };
+    assert(run_appliance_app(AppKind::ControlCli, 3, bad_check) == 2);
+    std::error_code ec;
+    fs::remove(bad_cfg, ec);
     return 0;
 }

@@ -73,20 +73,20 @@ private:
         source = std::filesystem::absolute(source);
     }
     const auto beside_source = source.parent_path().parent_path() /
-        "configs" / "multi_mockx" / "sorx.ini";
+        "configs" / "multi_mockx" / "sorx.yaml";
     if (std::filesystem::exists(beside_source)) {
         return beside_source;
     }
     const auto below_working_directory = std::filesystem::current_path() /
-        "configs" / "multi_mockx" / "sorx.ini";
+        "configs" / "multi_mockx" / "sorx.yaml";
     if (std::filesystem::exists(below_working_directory)) {
         return below_working_directory;
     }
-    throw std::runtime_error("cannot locate configs/multi_mockx/sorx.ini");
+    throw std::runtime_error("cannot locate configs/multi_mockx/sorx.yaml");
 }
 
 [[nodiscard]] config::ValidatedConfiguration load_acceptance_configuration() {
-    const auto parsed = config::ConfigurationLoader::load_ini_file(
+    const auto parsed = config::ConfigurationLoader::load_yaml_file(
         acceptance_configuration_path());
     assert(parsed);
     assert(parsed.errors.empty());

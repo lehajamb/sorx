@@ -71,7 +71,6 @@ add_library(
         src/fastpath/cancel_pipeline.cpp
         src/recovery/recovery_ledger.cpp
         src/feed_engine.cpp
-        src/appliance/device_config.cpp
         src/appliance/app_main.cpp
         src/runtime.cpp)
 add_library(sorx::runtime ALIAS sorx_runtime)
@@ -182,25 +181,6 @@ function(sorx_add_test target source)
 endfunction()
 
 if(BUILD_TESTING)
-    find_package(Python3 QUIET COMPONENTS Interpreter)
-    if(Python3_Interpreter_FOUND)
-        add_test(
-            NAME sorx_device_config_schema_contract
-            COMMAND
-                "${Python3_EXECUTABLE}"
-                -X dev
-                -W error
-                "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_device_config_schema_contract.py"
-                --self-test)
-        set_tests_properties(
-            sorx_device_config_schema_contract
-            PROPERTIES TIMEOUT 30)
-    else()
-        message(
-            STATUS
-            "Python3 not found; DeviceConfigV2 schema drift test is disabled")
-    endif()
-
     sorx_add_test(
         sorx_support_primitives_tests
         tests/support_primitives_tests.cpp
@@ -431,9 +411,6 @@ install(
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
     FILES_MATCHING
     PATTERN "*.hpp")
-install(
-    DIRECTORY schemas/
-    DESTINATION ${CMAKE_INSTALL_DATADIR}/sorx/schemas)
 install(
     DIRECTORY deploy/
     DESTINATION ${CMAKE_INSTALL_DATADIR}/sorx/deploy)

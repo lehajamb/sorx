@@ -15,7 +15,7 @@ cmake --build build --config Release --target sorx_multi_mockx_demo sorx_multi_m
 Run the demo with the checked-in strict configuration:
 
 ```powershell
-build\Release\sorx_multi_mockx_demo.exe configs\multi_mockx\sorx.ini
+build\Release\sorx_multi_mockx_demo.exe configs\multi_mockx\sorx.yaml
 ```
 
 Run the acceptance and core-boundary gates:
