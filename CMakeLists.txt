@@ -50,144 +50,32 @@ add_library(
         src/route_rib.cpp
         src/routing_policy.cpp
         src/order_core.cpp
-        src/transcript.cpp)
+        src/transcript.cpp
+        src/policy/adaptive_policy.cpp
+        src/risk/risk_kernel.cpp
+        src/marketdata/fixed_l3_book.cpp
+        src/marketdata/feed_arbiter.cpp)
 add_library(sorx::core ALIAS sorx_core)
 set_target_properties(sorx_core PROPERTIES EXPORT_NAME core)
 sorx_target_defaults(sorx_core)
 
-add_library(sorx_config STATIC src/config.cpp)
-add_library(sorx::config ALIAS sorx_config)
-set_target_properties(sorx_config PROPERTIES EXPORT_NAME config)
-sorx_target_defaults(sorx_config)
-target_link_libraries(sorx_config PUBLIC sorx_core)
-
 add_library(
-    sorx_persistence
+    sorx_runtime
     STATIC
-        src/persistence/journal.cpp)
-add_library(sorx::persistence ALIAS sorx_persistence)
-set_target_properties(sorx_persistence PROPERTIES EXPORT_NAME persistence)
-sorx_target_defaults(sorx_persistence)
-
-add_library(sorx_recorder STATIC src/recorder/flight_recorder.cpp)
-add_library(sorx::recorder ALIAS sorx_recorder)
-set_target_properties(sorx_recorder PROPERTIES EXPORT_NAME recorder)
-sorx_target_defaults(sorx_recorder)
-
-add_library(
-    sorx_protocol
-    STATIC
-        src/protocol/sobp_v1.cpp
-        src/protocol/session_auth.cpp)
-add_library(sorx::protocol ALIAS sorx_protocol)
-set_target_properties(sorx_protocol PROPERTIES EXPORT_NAME protocol)
-sorx_target_defaults(sorx_protocol)
-
-add_library(
-    sorx_appliance
-    STATIC
-        src/appliance/device_config.cpp
-        src/appliance/app_main.cpp)
-add_library(sorx::appliance ALIAS sorx_appliance)
-set_target_properties(sorx_appliance PROPERTIES EXPORT_NAME appliance)
-sorx_target_defaults(sorx_appliance)
-
-add_library(
-    sorx_fastpath
-    STATIC
+        src/config.cpp
+        src/persistence/journal.cpp
+        src/recorder/flight_recorder.cpp
+        src/dataplane/route_kernel.cpp
         src/fastpath/contracts.cpp
         src/fastpath/dispatch_pipeline.cpp
-        src/fastpath/cancel_pipeline.cpp)
-add_library(sorx::fastpath ALIAS sorx_fastpath)
-set_target_properties(sorx_fastpath PROPERTIES EXPORT_NAME fastpath)
-sorx_target_defaults(sorx_fastpath)
-target_link_libraries(
-    sorx_fastpath
-    PUBLIC
-        sorx_recorder
-        sorx_dataplane)
-
-add_library(
-    sorx_risk_fastpath
-    STATIC src/fastpath/risk_dispatch_pipeline.cpp)
-add_library(sorx::risk_fastpath ALIAS sorx_risk_fastpath)
-set_target_properties(
-    sorx_risk_fastpath
-    PROPERTIES EXPORT_NAME risk_fastpath)
-sorx_target_defaults(sorx_risk_fastpath)
-target_link_libraries(
-    sorx_risk_fastpath
-    PUBLIC
-        sorx_fastpath
-        sorx_risk)
-
-add_library(
-    sorx_recovery
-    STATIC
+        src/fastpath/cancel_pipeline.cpp
+        src/fastpath/risk_dispatch_pipeline.cpp
         src/recovery/fast_recovery.cpp
-        src/recovery/risk_dispatch_recovery.cpp)
-add_library(sorx::recovery ALIAS sorx_recovery)
-set_target_properties(sorx_recovery PROPERTIES EXPORT_NAME recovery)
-sorx_target_defaults(sorx_recovery)
-target_link_libraries(
-    sorx_recovery
-    PUBLIC
-        sorx_dataplane
-        sorx_recorder
-        sorx_risk_fastpath
-    PRIVATE sorx_fastpath)
-
-add_library(sorx_telemetry INTERFACE)
-add_library(sorx::telemetry ALIAS sorx_telemetry)
-set_target_properties(sorx_telemetry PROPERTIES EXPORT_NAME telemetry)
-target_compile_features(sorx_telemetry INTERFACE cxx_std_20)
-target_include_directories(
-    sorx_telemetry
-    INTERFACE
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
-
-add_library(sorx_dataplane STATIC src/dataplane/route_kernel.cpp)
-add_library(sorx::dataplane ALIAS sorx_dataplane)
-set_target_properties(sorx_dataplane PROPERTIES EXPORT_NAME dataplane)
-sorx_target_defaults(sorx_dataplane)
-target_link_libraries(sorx_dataplane PUBLIC sorx_core)
-
-add_library(
-    sorx_marketdata
-    STATIC
-        src/marketdata/fixed_l3_book.cpp
-        src/marketdata/feed_arbiter.cpp)
-add_library(sorx::marketdata ALIAS sorx_marketdata)
-set_target_properties(sorx_marketdata PROPERTIES EXPORT_NAME marketdata)
-sorx_target_defaults(sorx_marketdata)
-
-add_library(sorx_risk STATIC src/risk/risk_kernel.cpp)
-add_library(sorx::risk ALIAS sorx_risk)
-set_target_properties(sorx_risk PROPERTIES EXPORT_NAME risk)
-sorx_target_defaults(sorx_risk)
-target_link_libraries(sorx_risk PUBLIC sorx_core)
-
-add_library(sorx_adaptive_policy STATIC src/policy/adaptive_policy.cpp)
-add_library(sorx::adaptive_policy ALIAS sorx_adaptive_policy)
-set_target_properties(
-    sorx_adaptive_policy
-    PROPERTIES EXPORT_NAME adaptive_policy)
-sorx_target_defaults(sorx_adaptive_policy)
-target_link_libraries(sorx_adaptive_policy PUBLIC sorx_core)
-
-add_library(
-    sorx_order_entry_profiles
-    STATIC
-        src/adapters/mockx_fix44.cpp)
-add_library(sorx::order_entry_profiles ALIAS sorx_order_entry_profiles)
-set_target_properties(
-    sorx_order_entry_profiles
-    PROPERTIES EXPORT_NAME order_entry_profiles)
-sorx_target_defaults(sorx_order_entry_profiles)
-target_link_libraries(sorx_order_entry_profiles PUBLIC sorx_core)
-
-add_library(sorx_runtime STATIC src/runtime.cpp)
+        src/recovery/risk_dispatch_recovery.cpp
+        src/feed_engine.cpp
+        src/appliance/device_config.cpp
+        src/appliance/app_main.cpp
+        src/runtime.cpp)
 add_library(sorx::runtime ALIAS sorx_runtime)
 set_target_properties(sorx_runtime PROPERTIES EXPORT_NAME runtime)
 sorx_target_defaults(sorx_runtime)
@@ -195,40 +83,27 @@ target_link_libraries(
     sorx_runtime
     PUBLIC
         sorx_core
-        sorx_config
-        sorx_persistence
         Threads::Threads)
 
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/feed_engine.cpp")
-    add_library(sorx_md_core STATIC src/feed_engine.cpp)
-    add_library(sorx::md_core ALIAS sorx_md_core)
-    set_target_properties(sorx_md_core PROPERTIES EXPORT_NAME md_core)
-    sorx_target_defaults(sorx_md_core)
-    target_link_libraries(sorx_md_core PUBLIC sorx_core)
-    target_link_libraries(sorx_runtime PUBLIC sorx_md_core)
-endif()
-
-if(TARGET sorx_md_core AND
-   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/adapters/mockx_md.cpp")
-    add_library(
-        sorx_mockx_md_adapter
-        STATIC
-            src/adapters/mockx_md.cpp
-            src/adapters/mockx_md_session.cpp)
-    add_library(sorx::mockx_md_adapter ALIAS sorx_mockx_md_adapter)
-    set_target_properties(
-        sorx_mockx_md_adapter
-        PROPERTIES EXPORT_NAME mockx_md_adapter)
-    sorx_target_defaults(sorx_mockx_md_adapter)
-    target_link_libraries(
-        sorx_mockx_md_adapter
-        PUBLIC sorx_md_core
-        PRIVATE Threads::Threads)
-    if(WIN32)
-        target_link_libraries(
-            sorx_mockx_md_adapter
-            PRIVATE ws2_32)
-    endif()
+add_library(
+    sorx_adapters
+    STATIC
+        src/protocol/sobp_v1.cpp
+        src/protocol/session_auth.cpp
+        src/adapters/mockx_fix44.cpp
+        src/adapters/mockx_md.cpp
+        src/adapters/mockx_md_session.cpp)
+add_library(sorx::adapters ALIAS sorx_adapters)
+set_target_properties(sorx_adapters PROPERTIES EXPORT_NAME adapters)
+sorx_target_defaults(sorx_adapters)
+target_link_libraries(
+    sorx_adapters
+    PUBLIC
+        sorx_runtime
+    PRIVATE
+        Threads::Threads)
+if(WIN32)
+    target_link_libraries(sorx_adapters PRIVATE ws2_32)
 endif()
 
 if(SORX_ENABLE_QUICKFIX)
@@ -247,64 +122,41 @@ if(SORX_ENABLE_QUICKFIX)
     endif()
 
     add_library(
-        sorx_quickfix_adapter
+        sorx_quickfix
         STATIC
-            src/adapters/quickfix_session.cpp)
-    add_library(sorx::quickfix_adapter ALIAS sorx_quickfix_adapter)
-    set_target_properties(
-        sorx_quickfix_adapter
-        PROPERTIES EXPORT_NAME quickfix_adapter)
-    sorx_target_defaults(sorx_quickfix_adapter)
-    target_link_libraries(
-        sorx_quickfix_adapter
-        PUBLIC
-            sorx_order_entry_profiles
-        PRIVATE
-            QuickFIX::QuickFIX)
-endif()
-
-if(TARGET sorx_mockx_md_adapter AND
-   TARGET sorx_quickfix_adapter AND
-   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/adapters/mockx_venue_runtime.cpp")
-    add_library(
-        sorx_mockx_venue_runtime
-        STATIC
+            src/adapters/quickfix_session.cpp
             src/adapters/mockx_venue_runtime.cpp)
-    add_library(
-        sorx::mockx_venue_runtime
-        ALIAS sorx_mockx_venue_runtime)
-    set_target_properties(
-        sorx_mockx_venue_runtime
-        PROPERTIES EXPORT_NAME mockx_venue_runtime)
-    sorx_target_defaults(sorx_mockx_venue_runtime)
+    add_library(sorx::quickfix ALIAS sorx_quickfix)
+    set_target_properties(sorx_quickfix PROPERTIES EXPORT_NAME quickfix)
+    sorx_target_defaults(sorx_quickfix)
     target_link_libraries(
-        sorx_mockx_venue_runtime
+        sorx_quickfix
         PUBLIC
             sorx_runtime
-            sorx_mockx_md_adapter
-            sorx_quickfix_adapter
+            sorx_adapters
         PRIVATE
+            QuickFIX::QuickFIX
             Threads::Threads)
+    if(WIN32)
+        target_link_libraries(sorx_quickfix PRIVATE ws2_32)
+    endif()
 endif()
 
 if(SORX_ENABLE_INTEGRATION)
-    if(NOT TARGET sorx_md_core)
-        message(FATAL_ERROR "The multi-MockX harness requires sorx_md_core")
-    endif()
     add_executable(
         sorx_multi_mockx_demo
         examples/multi_mockx/main.cpp)
     sorx_target_defaults(sorx_multi_mockx_demo)
     target_link_libraries(
         sorx_multi_mockx_demo
-        PRIVATE sorx_runtime sorx_order_entry_profiles)
+        PRIVATE sorx_runtime sorx_adapters)
 endif()
 
 if(SORX_BUILD_APPLIANCE)
     function(sorx_add_appliance_executable target source output_name)
         add_executable(${target} ${source})
         sorx_target_defaults(${target})
-        target_link_libraries(${target} PRIVATE sorx_appliance)
+        target_link_libraries(${target} PRIVATE sorx_runtime)
         set_target_properties(${target} PROPERTIES OUTPUT_NAME ${output_name})
     endfunction()
 
@@ -360,7 +212,7 @@ if(BUILD_TESTING)
         sorx_allocation_property_tests
         tests/allocation_property_tests.cpp
         sorx_core)
-    sorx_add_test(sorx_config_tests tests/config_tests.cpp sorx_config)
+    sorx_add_test(sorx_config_tests tests/config_tests.cpp sorx_runtime)
     sorx_add_test(sorx_order_core_tests tests/order_core_tests.cpp sorx_core)
     sorx_add_test(
         sorx_dispatch_lifecycle_tests
@@ -400,159 +252,133 @@ if(BUILD_TESTING)
     sorx_add_test(
         sorx_mockx_fix44_tests
         tests/mockx_fix44_tests.cpp
-        sorx_order_entry_profiles)
+        sorx_adapters)
     sorx_add_test(
         sorx_venue_conversion_tests
         tests/venue_conversion_tests.cpp
-        sorx_order_entry_profiles)
+        sorx_adapters)
     sorx_add_test(
         sorx_wire_identity_tests
         tests/wire_identity_tests.cpp
-        sorx_runtime
-        sorx_order_entry_profiles)
+        sorx_adapters)
     sorx_add_test(
         sorx_journal_tests
         tests/journal_tests.cpp
-        sorx_persistence)
+        sorx_runtime)
     sorx_add_test(
         sorx_flight_recorder_foundation_tests
         tests/flight_recorder_foundation_tests.cpp
-        sorx_recorder)
+        sorx_runtime)
     sorx_add_test(
         sorx_appliance_protocol_tests
         tests/appliance_protocol_tests.cpp
-        sorx_protocol
-        sorx_appliance)
+        sorx_adapters)
     sorx_add_test(
         sorx_appliance_cli_tests
         tests/appliance_cli_tests.cpp
-        sorx_appliance)
+        sorx_runtime)
     target_compile_definitions(
         sorx_appliance_cli_tests
         PRIVATE SORX_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     sorx_add_test(
         sorx_session_auth_tests
         tests/session_auth_tests.cpp
-        sorx_protocol)
+        sorx_adapters)
     sorx_add_test(
         sorx_fastpath_contract_tests
         tests/fastpath_contract_tests.cpp
-        sorx_fastpath)
+        sorx_runtime)
     sorx_add_test(
         sorx_dispatch_pipeline_tests
         tests/dispatch_pipeline_tests.cpp
-        sorx_fastpath)
+        sorx_runtime)
     sorx_add_test(
         sorx_cancel_pipeline_tests
         tests/cancel_pipeline_tests.cpp
-        sorx_fastpath)
+        sorx_runtime)
     sorx_add_test(
         sorx_risk_dispatch_pipeline_tests
         tests/risk_dispatch_pipeline_tests.cpp
-        sorx_risk_fastpath)
+        sorx_runtime)
     sorx_add_test(
         sorx_fast_recovery_tests
         tests/fast_recovery_tests.cpp
-        sorx_recovery)
+        sorx_runtime)
     sorx_add_test(
         sorx_risk_dispatch_recovery_tests
         tests/risk_dispatch_recovery_tests.cpp
-        sorx_recovery
-        sorx_risk_fastpath)
+        sorx_runtime)
     sorx_add_test(
         sorx_telemetry_snapshot_tests
         tests/telemetry_snapshot_tests.cpp
-        sorx_telemetry)
+        sorx_runtime)
     sorx_add_test(
         sorx_dataplane_foundation_tests
         tests/dataplane_foundation_tests.cpp
-        sorx_dataplane)
+        sorx_runtime)
     sorx_add_test(
         sorx_dataplane_equivalence_tests
         tests/dataplane_equivalence_tests.cpp
-        sorx_dataplane)
+        sorx_runtime)
     sorx_add_test(
         sorx_marketdata_foundation_tests
         tests/marketdata_foundation_tests.cpp
-        sorx_marketdata)
+        sorx_core)
     sorx_add_test(
         sorx_risk_kernel_foundation_tests
         tests/risk_kernel_foundation_tests.cpp
-        sorx_risk)
+        sorx_core)
     sorx_add_test(
         sorx_adaptive_policy_tests
         tests/adaptive_policy_tests.cpp
-        sorx_adaptive_policy)
+        sorx_core)
     sorx_add_test(
         sorx_adaptive_route_integration_tests
         tests/adaptive_route_integration_tests.cpp
-        sorx_fastpath
-        sorx_adaptive_policy)
-    if(TARGET sorx_md_core AND
-       EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/feed_engine_tests.cpp")
-        sorx_add_test(
-            sorx_feed_engine_tests
-            tests/feed_engine_tests.cpp
-            sorx_md_core)
-    endif()
-    if(TARGET sorx_mockx_md_adapter AND
-       EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/mockx_md_tests.cpp")
-        sorx_add_test(
-            sorx_mockx_md_tests
-            tests/mockx_md_tests.cpp
-            sorx_mockx_md_adapter)
-        sorx_add_test(
-            sorx_mockx_md_session_tests
-            tests/mockx_md_session_tests.cpp
-            sorx_mockx_md_adapter)
-        set_tests_properties(
-            sorx_mockx_md_session_tests
-            PROPERTIES TIMEOUT 120)
-    endif()
+        sorx_runtime)
+    sorx_add_test(
+        sorx_feed_engine_tests
+        tests/feed_engine_tests.cpp
+        sorx_runtime)
+    sorx_add_test(
+        sorx_mockx_md_tests
+        tests/mockx_md_tests.cpp
+        sorx_adapters)
+    sorx_add_test(
+        sorx_mockx_md_session_tests
+        tests/mockx_md_session_tests.cpp
+        sorx_adapters)
+    set_tests_properties(
+        sorx_mockx_md_session_tests
+        PROPERTIES TIMEOUT 120)
 
-    set(sorx_public_validation_libraries
-        sorx_core
-        sorx_config
-        sorx_order_entry_profiles)
-    if(TARGET sorx_md_core)
-        list(APPEND sorx_public_validation_libraries sorx_md_core)
-    endif()
-    if(TARGET sorx_mockx_md_adapter)
-        list(APPEND
-            sorx_public_validation_libraries
-            sorx_mockx_md_adapter)
-    endif()
     sorx_add_test(
         sorx_public_validation_tests
         tests/public_validation_tests.cpp
-        ${sorx_public_validation_libraries})
-    if(TARGET sorx_md_core)
-        target_compile_definitions(
-            sorx_public_validation_tests
-            PRIVATE SORX_PUBLIC_VALIDATION_HAS_MD_CORE=1)
-    endif()
+        sorx_adapters)
+    target_compile_definitions(
+        sorx_public_validation_tests
+        PRIVATE SORX_PUBLIC_VALIDATION_HAS_MD_CORE=1)
 
     if(SORX_ENABLE_QUICKFIX)
         sorx_add_test(
             sorx_quickfix_session_tests
             tests/quickfix_session_tests.cpp
-            sorx_quickfix_adapter)
+            sorx_quickfix)
         sorx_add_test(
             sorx_quickfix_store_recovery_tests
             tests/quickfix_store_recovery_tests.cpp
-            sorx_quickfix_adapter
+            sorx_quickfix
             QuickFIX::QuickFIX)
         if(WIN32)
             target_link_libraries(
                 sorx_quickfix_store_recovery_tests
                 PRIVATE ws2_32)
         endif()
-    endif()
-    if(TARGET sorx_mockx_venue_runtime)
         sorx_add_test(
             sorx_mockx_venue_runtime_tests
             tests/mockx_venue_runtime_tests.cpp
-            sorx_mockx_venue_runtime)
+            sorx_quickfix)
         set_tests_properties(
             sorx_mockx_venue_runtime_tests
             PROPERTIES TIMEOUT 120)
@@ -561,8 +387,7 @@ if(BUILD_TESTING)
         sorx_add_test(
             sorx_multi_mockx_tests
             tests/multi_mockx_tests.cpp
-            sorx_runtime
-            sorx_order_entry_profiles)
+            sorx_adapters)
     endif()
 
     set(
@@ -592,32 +417,10 @@ endif()
 
 set(sorx_install_targets
     sorx_core
-    sorx_config
-    sorx_persistence
-    sorx_recorder
-    sorx_protocol
-    sorx_appliance
-    sorx_fastpath
-    sorx_risk_fastpath
-    sorx_recovery
-    sorx_telemetry
-    sorx_dataplane
-    sorx_marketdata
-    sorx_risk
-    sorx_adaptive_policy
-    sorx_order_entry_profiles
-    sorx_runtime)
-if(TARGET sorx_md_core)
-    list(APPEND sorx_install_targets sorx_md_core)
-endif()
-if(TARGET sorx_mockx_md_adapter)
-    list(APPEND sorx_install_targets sorx_mockx_md_adapter)
-endif()
-if(TARGET sorx_quickfix_adapter)
-    list(APPEND sorx_install_targets sorx_quickfix_adapter)
-endif()
-if(TARGET sorx_mockx_venue_runtime)
-    list(APPEND sorx_install_targets sorx_mockx_venue_runtime)
+    sorx_runtime
+    sorx_adapters)
+if(TARGET sorx_quickfix)
+    list(APPEND sorx_install_targets sorx_quickfix)
 endif()
 if(SORX_BUILD_APPLIANCE)
     list(
