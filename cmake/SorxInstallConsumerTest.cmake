@@ -104,32 +104,22 @@ file(WRITE "${SORX_TEST_SOURCE}/main.cpp" [=[
 int main() {
     static_assert(sorx::fastpath::kNormalVenueQueueCapacity == 64U);
     static_assert(sorx::policy::kMaximumAdaptiveCandidates == 32U);
-    static_assert(sorx::recorder::kMaximumDurableBatchBytes == 4'096U);
+    static_assert(sorx::recorder::kHotPathCommitIntentMaxBytes == 128U);
+    static_assert(sorx::recorder::kRingFramSlotBytes == 176U);
+    static_assert(sorx::fastpath::kTwoChildDispatchIntentBytes <=
+                  sorx::recorder::kHotPathCommitIntentMaxBytes);
+    static_assert(sorx::fastpath::kCancelCommitIntentBytes <=
+                  sorx::recorder::kHotPathCommitIntentMaxBytes);
     static_assert(sorx::fastpath::kDispatchRecordVersion == 1U);
     static_assert(sorx::fastpath::kDispatchSchemaMagic == 0x53524450U);
     static_assert(sorx::recovery::kRecoveryCheckpointVersion == 1U);
-    static_assert(
-        static_cast<std::uint8_t>(
-            sorx::recorder::AuthorizationEnvelopeVersion::ExactEffectsV1) ==
-        1U);
-    static_assert(std::is_trivially_copyable_v<
-                  sorx::recorder::DurableEffectPermit>);
-    static_assert(sizeof(sorx::recorder::DurableEffectPermit) <= 160U);
-    static_assert(sizeof(sorx::fastpath::AuthorizedFrame) <= 12U * 64U);
-    static_assert(
-        sorx::fastpath::DispatchPipelinePolicy{}.required_domain ==
-        sorx::recorder::DurabilityDomain::HardwarePersistent);
-    static_assert(
-        sorx::fastpath::TokenGatePolicy{}.required_domain ==
-        sorx::recorder::DurabilityDomain::HardwarePersistent);
-    static_assert(
-        sorx::recovery::RecoveryConfiguration{}.required_domain ==
-        sorx::recorder::DurabilityDomain::HardwarePersistent);
+    static_assert(std::is_trivially_copyable_v<sorx::recorder::CommitReceipt>);
+    static_assert(sizeof(sorx::recorder::CommitReceipt) <= 160U);
+    static_assert(sizeof(sorx::fastpath::AuthorizedFrame) <= 10U * 64U);
     sorx::RouteRib rib;
     const auto crc = sorx::persistence::crc32c(std::span<const std::byte>{});
     const sorx::recorder::DurableBatch batch;
-    if (batch.authorization_envelope_version() !=
-        sorx::recorder::AuthorizationEnvelopeVersion::ExactEffectsV1) {
+    if (batch.record_count() != 0U) {
         return 5;
     }
     if (rib.set_admin(sorx::VenueId{1U}, sorx::AdminState::Down)) {

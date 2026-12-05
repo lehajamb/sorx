@@ -1,10 +1,10 @@
 #pragma once
 
 #include <array>
-#include <atomic>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
@@ -12,29 +12,26 @@
 
 namespace sorx::recorder {
 
+using CommitSeq = std::uint64_t;
+inline constexpr CommitSeq kInvalidCommitSeq = 0U;
+
+// Hot-path synchronous commit budget: a 1-2 child routing decision or cancel
+// intent fits in <= 128 bytes for direct SPI FRAM / compact WAL writes.
+inline constexpr std::size_t kHotPathCommitIntentMaxBytes = 128U;
+inline constexpr std::size_t kMaximumCommitIntentBytes = 1'024U;
+inline constexpr std::size_t kRingFramSlotPayloadBytes =
+    kHotPathCommitIntentMaxBytes;
+inline constexpr std::size_t kRingFramSlotBytes = 176U;
+
 inline constexpr std::size_t kMaximumDurableBatchBytes = 4U * 1'024U;
 inline constexpr std::size_t kMaximumDurableRecordsPerBatch = 32U;
-inline constexpr std::size_t kMaximumExternalEffectAuthorizations = 32U;
-inline constexpr std::size_t kMaximumAuthorizedFrameBytes = 512U;
 
 using HashChainDigest = std::array<std::byte, 32U>;
 
 enum class DurabilityLane : std::uint8_t {
-    Normal,
-    Cancel,
-    Reconciliation,
-};
-
-// The reference recorder deliberately returns VolatileSoftwareReference.
-// HardwarePersistent may only be returned by a backend that has completed a
-// platform-specific power-fail persistence barrier (for example, real MRAM).
-enum class DurabilityDomain : std::uint8_t {
-    VolatileSoftwareReference,
-    HardwarePersistent,
-};
-
-enum class AuthorizationEnvelopeVersion : std::uint8_t {
-    ExactEffectsV1 = 1U,
+    Normal = 0U,
+    Cancel = 1U,
+    Reconciliation = 2U,
 };
 
 struct DurableRecordView final {
@@ -43,11 +40,8 @@ struct DurableRecordView final {
     std::span<const std::byte> payload;
 };
 
-// A token authorizes one aligned, contiguous range of (child, attempt) pairs.
-// Pair N is (first_child_id + N, first_attempt_id + N). This lets one atomic
-// parent/risk/children batch authorize all initially planned child sends while
-// ensuring a retry, which has a new attempt id for an existing child, requires
-// a new durable batch and token.
+// Contiguous range of (child_id, dispatch_attempt_id) pairs authorized by one
+// parent routing decision or single-child cancel decision.
 struct DispatchAuthorization final {
     std::uint64_t first_child_id{};
     std::uint64_t first_attempt_id{};
@@ -61,73 +55,8 @@ struct DispatchAuthorization final {
     auto operator<=>(const DispatchAuthorization&) const = default;
 };
 
-// Exact pre-wire authorization generated before recorder append. The frame
-// digest covers only the native bytes; all envelope/session fields below are
-// independently bound into the recorder CRC and chained batch hash.
-struct ExternalEffectAuthorization final {
-    std::uint32_t venue_id{};
-    std::uint64_t child_id{};
-    std::uint64_t dispatch_attempt_id{};
-    std::uint64_t venue_session_id{};
-    std::uint64_t venue_session_epoch{};
-    std::uint64_t ownership_generation{};
-    std::uint8_t dispatch_class{};
-    std::uint16_t frame_size{};
-    HashChainDigest frame_hash{};
-
-    [[nodiscard]] bool valid() const noexcept;
-    auto operator<=>(const ExternalEffectAuthorization&) const = default;
-};
-
-struct ExternalEffectAuthorizationList final {
-    std::array<ExternalEffectAuthorization,
-               kMaximumExternalEffectAuthorizations>
-        entries{};
-    std::uint16_t count{};
-
-    [[nodiscard]] std::span<const ExternalEffectAuthorization> values()
-        const noexcept {
-        return {entries.data(), count};
-    }
-    [[nodiscard]] bool valid(
-        DispatchAuthorization dispatch_authorization) const noexcept;
-    auto operator<=>(const ExternalEffectAuthorizationList&) const = default;
-};
-
-// Compact, per-frame capability narrowed from a committed master token. Queue
-// entries carry one permit rather than copying the complete authorization list.
-struct DurableEffectPermit final {
-    std::uint64_t batch_id{};
-    std::uint64_t producer_sequence{};
-    std::uint64_t leadership_epoch{};
-    std::uint64_t configuration_generation{};
-    std::uint16_t effect_ordinal{};
-    DurabilityLane lane{DurabilityLane::Normal};
-    DurabilityDomain domain{DurabilityDomain::VolatileSoftwareReference};
-    ExternalEffectAuthorization authorization{};
-    HashChainDigest batch_hash{};
-
-    [[nodiscard]] explicit operator bool() const noexcept;
-    [[nodiscard]] bool authorizes_external_effect(
-        std::uint32_t candidate_venue_id,
-        std::uint64_t candidate_child_id,
-        std::uint64_t candidate_attempt_id,
-        std::uint64_t candidate_venue_session_id,
-        std::uint64_t candidate_venue_session_epoch,
-        std::uint64_t candidate_ownership_generation,
-        std::uint8_t candidate_dispatch_class,
-        std::span<const std::byte> candidate_frame) const noexcept;
-
-    auto operator<=>(const DurableEffectPermit&) const = default;
-};
-
-static_assert(std::is_trivially_copyable_v<ExternalEffectAuthorization>);
-static_assert(std::is_trivially_copyable_v<ExternalEffectAuthorizationList>);
-static_assert(std::is_trivially_copyable_v<DurableEffectPermit>);
-// The portable permit is bounded to 2.5 conventional 64-byte cache lines.
-// The much larger master list never belongs in a per-frame TX ring entry.
-static_assert(sizeof(DurableEffectPermit) <= 160U);
-
+// Fixed-buffer typed record batch for asynchronous TCA export and deterministic
+// post-crash replay. Carries no per-frame MAC permits or token ceremony.
 class DurableBatch final {
 public:
     explicit DurableBatch(
@@ -147,38 +76,20 @@ public:
     void set_leadership_epoch(std::uint64_t value) noexcept;
     [[nodiscard]] std::uint64_t configuration_generation() const noexcept;
     void set_configuration_generation(std::uint64_t value) noexcept;
-    [[nodiscard]] bool set_authorization_envelope_version(
-        AuthorizationEnvelopeVersion version) noexcept;
-    [[nodiscard]] AuthorizationEnvelopeVersion
-    authorization_envelope_version() const noexcept;
     [[nodiscard]] DispatchAuthorization dispatch_authorization() const noexcept;
     [[nodiscard]] bool set_dispatch_authorization(
         DispatchAuthorization authorization) noexcept;
-    [[nodiscard]] bool try_add_external_effect_authorization(
-        std::uint32_t venue_id,
-        std::uint64_t child_id,
-        std::uint64_t dispatch_attempt_id,
-        std::uint64_t venue_session_id,
-        std::uint64_t venue_session_epoch,
-        std::uint64_t ownership_generation,
-        std::uint8_t dispatch_class,
-        std::span<const std::byte> frame) noexcept;
-    // Adds a caller-prehashed authorization while preserving canonical range,
-    // ordering, and duplicate checks. This is used by qualified hardware
-    // encoders and recovery-integrity fixtures that already own the digest.
-    [[nodiscard]] bool try_add_external_effect_authorization(
-        const ExternalEffectAuthorization& authorization) noexcept;
-    [[nodiscard]] const ExternalEffectAuthorizationList&
-    external_effect_authorizations() const noexcept;
+
     [[nodiscard]] std::size_t record_count() const noexcept;
     [[nodiscard]] std::size_t encoded_size() const noexcept;
     [[nodiscard]] std::span<const std::byte> encoded_bytes() const noexcept;
     [[nodiscard]] std::optional<DurableRecordView> record(
         std::size_t index) const noexcept;
+    [[nodiscard]] std::uint32_t payload_crc32c() const noexcept;
     [[nodiscard]] bool valid() const noexcept;
 
 private:
-    friend class InMemoryMirroredTier0;
+    friend class InMemoryCommitLog;
 
     [[nodiscard]] bool assign_encoded(
         DurabilityLane lane,
@@ -186,8 +97,6 @@ private:
         std::uint64_t leadership_epoch,
         std::uint64_t configuration_generation,
         DispatchAuthorization dispatch_authorization,
-        AuthorizationEnvelopeVersion authorization_envelope_version,
-        ExternalEffectAuthorizationList external_effect_authorizations,
         std::uint16_t record_count,
         std::span<const std::byte> bytes) noexcept;
 
@@ -196,133 +105,60 @@ private:
     std::uint64_t leadership_epoch_{};
     std::uint64_t configuration_generation_{};
     DispatchAuthorization dispatch_authorization_{};
-    AuthorizationEnvelopeVersion authorization_envelope_version_{
-        AuthorizationEnvelopeVersion::ExactEffectsV1};
-    ExternalEffectAuthorizationList external_effect_authorizations_{};
     std::uint16_t record_count_{};
     std::uint32_t encoded_size_{};
     std::array<std::uint32_t, kMaximumDurableRecordsPerBatch> record_offsets_{};
     std::array<std::byte, kMaximumDurableBatchBytes> encoded_{};
 };
 
-struct DurableToken final {
-    std::uint64_t batch_id{};
-    std::uint64_t producer_sequence{};
-    std::uint64_t leadership_epoch{};
-    std::uint64_t configuration_generation{};
-    DispatchAuthorization dispatch_authorization{};
-    AuthorizationEnvelopeVersion authorization_envelope_version{
-        AuthorizationEnvelopeVersion::ExactEffectsV1};
-    ExternalEffectAuthorizationList external_effect_authorizations{};
-    std::uint32_t payload_crc32c{};
-    std::uint32_t payload_size{};
-    DurabilityLane lane{DurabilityLane::Normal};
-    DurabilityDomain domain{DurabilityDomain::VolatileSoftwareReference};
-    HashChainDigest batch_hash{};
-    HashChainDigest previous_hash{};
-    HashChainDigest chain_hash{};
-
-    [[nodiscard]] explicit operator bool() const noexcept {
-        return batch_id != 0U && payload_size != 0U &&
-               leadership_epoch != 0U && configuration_generation != 0U &&
-               dispatch_authorization.valid() &&
-               authorization_envelope_version ==
-                   AuthorizationEnvelopeVersion::ExactEffectsV1 &&
-               external_effect_authorizations.valid(dispatch_authorization);
-    }
-
-    [[nodiscard]] bool authorizes_dispatch(
-        std::uint64_t candidate_child_id,
-        std::uint64_t candidate_attempt_id,
-        std::uint64_t candidate_leadership_epoch,
-        std::uint64_t candidate_configuration_generation) const noexcept;
-
-    [[nodiscard]] bool authorizes_external_effect(
-        std::uint32_t candidate_venue_id,
-        std::uint64_t candidate_child_id,
-        std::uint64_t candidate_attempt_id,
-        std::uint64_t candidate_venue_session_id,
-        std::uint64_t candidate_venue_session_epoch,
-        std::uint64_t candidate_ownership_generation,
-        std::uint8_t candidate_dispatch_class,
-        std::span<const std::byte> candidate_frame) const noexcept;
-    [[nodiscard]] std::optional<DurableEffectPermit> effect_permit(
-        std::size_t ordinal) const noexcept;
-
-    auto operator<=>(const DurableToken&) const = default;
-};
-
-static_assert(std::is_trivially_copyable_v<DurableToken>);
-static_assert(sizeof(DurableToken) <= 3U * 1'024U);
-
-enum class CompletionState : std::uint8_t {
-    Empty,
-    Pending,
-    Committed,
-    Rejected,
-};
-
-enum class CompletionError : std::uint8_t {
-    None,
-    InvalidBatch,
-    CapacityReserved,
-    CapacityExhausted,
-    TornCommit,
-    MirrorMismatch,
-    BackendFailure,
-};
-
-// A caller-owned completion cell. Consumers must obtain their DurableToken
-// through token(); it remains unavailable until the backend publishes
-// Committed with release semantics.
-class CompletionSlot final {
-public:
-    CompletionSlot() noexcept = default;
-    CompletionSlot(const CompletionSlot&) = delete;
-    CompletionSlot& operator=(const CompletionSlot&) = delete;
-
-    [[nodiscard]] CompletionState state() const noexcept;
-    [[nodiscard]] CompletionError error() const noexcept;
-    [[nodiscard]] std::optional<DurableToken> token() const noexcept;
-    [[nodiscard]] bool reset() noexcept;
-
-private:
-    friend class InMemoryMirroredTier0;
-
-    [[nodiscard]] bool try_begin() noexcept;
-    void publish_commit(const DurableToken& token) noexcept;
-    void publish_rejection(CompletionError error) noexcept;
-
-    std::atomic<CompletionState> state_{CompletionState::Empty};
-    std::atomic<CompletionError> error_{CompletionError::None};
-    DurableToken token_{};
-};
-
-enum class AppendStatus : std::uint8_t {
-    Committed,
-    CompletionSlotBusy,
-    InvalidBatch,
+enum class CommitStatus : std::uint8_t {
+    Committed = 0U,
+    InvalidIntent,
+    IntentTooLarge,
     CapacityReserved,
     CapacityExhausted,
     TornCommitRejected,
-    MirrorMismatch,
     BackendFailure,
 };
 
+struct CommitReceipt final {
+    CommitSeq commit_seq{};
+    std::uint64_t producer_sequence{};
+    std::uint64_t leadership_epoch{};
+    std::uint64_t configuration_generation{};
+    std::uint32_t payload_crc32c{};
+    std::uint16_t payload_size{};
+    DurabilityLane lane{DurabilityLane::Normal};
+    HashChainDigest record_hash{};
+    HashChainDigest previous_hash{};
+    HashChainDigest chain_hash{};
+
+    [[nodiscard]] constexpr explicit operator bool() const noexcept {
+        return commit_seq != kInvalidCommitSeq && payload_size != 0U &&
+               leadership_epoch != 0U && configuration_generation != 0U;
+    }
+
+    auto operator<=>(const CommitReceipt&) const = default;
+};
+
+static_assert(std::is_trivially_copyable_v<CommitReceipt>);
+static_assert(sizeof(CommitReceipt) <= 160U);
+
 enum class ReadStatus : std::uint8_t {
-    Ok,
-    InvalidBatchId,
+    Ok = 0U,
+    InvalidCommitSeq,
     NotRetained,
+    BufferTooSmall,
     Corrupt,
 };
 
 struct ReplayRange final {
-    std::uint64_t first_batch_id{};
-    std::uint64_t last_batch_id{};
+    CommitSeq first_commit_seq{};
+    CommitSeq last_commit_seq{};
 };
 
 enum class ReplayStatus : std::uint8_t {
-    Ok,
+    Ok = 0U,
     Empty,
     InvalidRange,
     NotRetained,
@@ -330,224 +166,274 @@ enum class ReplayStatus : std::uint8_t {
     SinkStopped,
 };
 
-class IReplaySink {
+class ICommitReplaySink {
 public:
-    virtual ~IReplaySink() = default;
-    [[nodiscard]] virtual bool on_batch(
-        const DurableToken& token,
-        const DurableBatch& batch) noexcept = 0;
+    virtual ~ICommitReplaySink() = default;
+    [[nodiscard]] virtual bool on_commit(
+        const CommitReceipt& receipt,
+        std::span<const std::byte> intent_bytes) noexcept = 0;
 };
 
 struct RetainedRange final {
     bool empty{true};
-    std::uint64_t first_batch_id{};
-    std::uint64_t last_batch_id{};
+    CommitSeq first_commit_seq{};
+    CommitSeq last_commit_seq{};
 };
 
-struct FlightRecorderMetadata final {
-    std::size_t tier0_capacity{};
+struct CommitLogMetadata final {
+    std::size_t capacity{};
     std::size_t normal_capacity{};
     std::size_t cancel_reserved_capacity{};
     std::size_t reconciliation_reserved_capacity{};
-    std::size_t retained_batches{};
-    std::size_t protected_normal_batches{};
-    std::size_t protected_cancel_batches{};
-    std::size_t protected_reconciliation_batches{};
-    std::uint64_t newest_batch_id{};
-    std::uint64_t acknowledged_through{};
-    std::uint64_t tier1_drained_through{};
-    std::uint64_t overwrite_eligible_through{};
-    std::uint64_t overwritten_batches{};
-    std::uint64_t rejected_appends{};
-    RetainedRange retained;
-    HashChainDigest retained_anchor_hash{};
+    std::size_t retained_records{};
+    std::size_t protected_normal_records{};
+    std::size_t protected_cancel_records{};
+    std::size_t protected_reconciliation_records{};
+    CommitSeq durable_high_water{};
+    CommitSeq acknowledged_through{};
+    std::uint64_t overwritten_records{};
+    std::uint64_t rejected_commits{};
+    RetainedRange retained{};
     HashChainDigest latest_chain_hash{};
-    bool tier1_required_before_overwrite{};
-    DurabilityDomain domain{DurabilityDomain::VolatileSoftwareReference};
 };
 
 enum class AcknowledgeStatus : std::uint8_t {
-    Advanced,
+    Advanced = 0U,
     Unchanged,
-    InvalidBatchId,
+    InvalidCommitSeq,
 };
 
-struct Tier1SegmentMetadata final {
-    std::uint64_t segment_id{};
-    std::uint64_t first_batch_id{};
-    std::uint64_t last_batch_id{};
-    std::uint32_t batch_count{};
-    HashChainDigest previous_hash{};
-    HashChainDigest final_hash{};
-    DurabilityDomain source_domain{DurabilityDomain::VolatileSoftwareReference};
+struct CommitLogConfiguration final {
+    std::size_t capacity{64U};
+    std::size_t cancel_reserved_capacity{4U};
+    std::size_t reconciliation_reserved_capacity{4U};
+    bool capture_tca_batches{true};
 };
 
-// A transactional segment sink. begin/append/commit are allocation-free for
-// the in-memory reference below. A real implementation may map these calls to
-// files, remote storage, or another durable tier.
-class ITier1SegmentSink {
+// Minimal zero-allocation synchronous commit-before-TX interface.
+class ICommitLog {
 public:
-    virtual ~ITier1SegmentSink() = default;
-    [[nodiscard]] virtual bool begin_segment(
-        const Tier1SegmentMetadata& metadata) noexcept = 0;
-    [[nodiscard]] virtual bool append_batch(
-        const DurableToken& token,
-        const DurableBatch& batch) noexcept = 0;
-    [[nodiscard]] virtual bool commit_segment(
-        const Tier1SegmentMetadata& metadata) noexcept = 0;
-    virtual void abort_segment() noexcept = 0;
-};
+    virtual ~ICommitLog() = default;
 
-enum class DrainStatus : std::uint8_t {
-    Ok,
-    Empty,
-    InvalidRange,
-    NotRetained,
-    Corrupt,
-    SinkRejected,
-};
+    [[nodiscard]] virtual CommitStatus try_commit_sync(
+        DurabilityLane lane,
+        std::uint64_t producer_sequence,
+        std::uint64_t leadership_epoch,
+        std::uint64_t configuration_generation,
+        std::span<const std::byte> intent_bytes,
+        CommitReceipt& receipt) noexcept = 0;
 
-class IFlightRecorder {
-public:
-    virtual ~IFlightRecorder() = default;
+    [[nodiscard]] CommitSeq commit_sync(
+        const std::span<const std::byte> intent_bytes,
+        const DurabilityLane lane = DurabilityLane::Normal,
+        const std::uint64_t producer_sequence = 1U,
+        const std::uint64_t leadership_epoch = 1U,
+        const std::uint64_t configuration_generation = 1U) noexcept {
+        CommitReceipt receipt{};
+        const CommitStatus status = try_commit_sync(
+            lane,
+            producer_sequence,
+            leadership_epoch,
+            configuration_generation,
+            intent_bytes,
+            receipt);
+        return status == CommitStatus::Committed ? receipt.commit_seq
+                                                 : kInvalidCommitSeq;
+    }
 
-    [[nodiscard]] virtual AppendStatus try_append(
-        const DurableBatch& batch,
-        CompletionSlot& completion) noexcept = 0;
-    [[nodiscard]] virtual bool authorizes_external_effect(
-        const DurableToken& token,
-        DurabilityDomain required_domain) const noexcept = 0;
-    [[nodiscard]] virtual bool authorizes_external_effect(
-        const DurableEffectPermit& permit,
-        DurabilityDomain required_domain) const noexcept = 0;
-    [[nodiscard]] virtual ReadStatus read(
-        std::uint64_t batch_id,
-        DurableBatch& batch,
-        DurableToken& token) const noexcept = 0;
+    [[nodiscard]] virtual CommitSeq durable_high_water() const noexcept = 0;
+
+    [[nodiscard]] virtual ReadStatus read_intent(
+        CommitSeq seq,
+        std::span<std::byte> destination,
+        std::size_t& actual_size,
+        CommitReceipt& receipt) const noexcept = 0;
+
     [[nodiscard]] virtual ReplayStatus replay(
         ReplayRange range,
-        IReplaySink& sink) const noexcept = 0;
+        ICommitReplaySink& sink) const noexcept = 0;
+
     [[nodiscard]] virtual AcknowledgeStatus acknowledge(
-        std::uint64_t through_batch_id) noexcept = 0;
-    [[nodiscard]] virtual DrainStatus drain_to_tier1(
-        ReplayRange range,
-        ITier1SegmentSink& sink) noexcept = 0;
-    [[nodiscard]] virtual FlightRecorderMetadata metadata() const noexcept = 0;
-    [[nodiscard]] virtual DurabilityDomain durability_domain() const noexcept = 0;
-};
+        CommitSeq through_seq) noexcept = 0;
 
-struct InMemoryTier0Configuration final {
-    std::size_t capacity{};
-    std::size_t cancel_reserved_capacity{};
-    std::size_t reconciliation_reserved_capacity{};
-    // Production semantics: only Tier1 durability advances overwrite
-    // eligibility. Audit acknowledgements remain metadata and never gate it.
-    // false exists only for isolated reference tests without a Tier1 sink.
-    bool require_tier1_before_overwrite{};
-};
+    [[nodiscard]] virtual bool captures_tca_batches() const noexcept {
+        return false;
+    }
 
-enum class ReferenceFaultPoint : std::uint8_t {
-    None,
-    AfterPrimaryWrite,
-    AfterPrimaryCommit,
-};
+    virtual void export_tca_batch(
+        const CommitReceipt& receipt,
+        const DurableBatch& batch) noexcept {
+        static_cast<void>(receipt);
+        static_cast<void>(batch);
+    }
 
-enum class MirrorCopy : std::uint8_t {
-    Primary,
-    Secondary,
-};
-
-// This backend models mirrored Tier0 ordering and validation in ordinary RAM.
-// It is useful as a deterministic reference and fault-injection target, but it
-// provides no survival guarantee across process, OS, or power failure.
-class InMemoryMirroredTier0 final : public IFlightRecorder {
-public:
-    explicit InMemoryMirroredTier0(InMemoryTier0Configuration configuration);
-    ~InMemoryMirroredTier0() override;
-
-    InMemoryMirroredTier0(const InMemoryMirroredTier0&) = delete;
-    InMemoryMirroredTier0& operator=(const InMemoryMirroredTier0&) = delete;
-    InMemoryMirroredTier0(InMemoryMirroredTier0&&) noexcept;
-    InMemoryMirroredTier0& operator=(InMemoryMirroredTier0&&) noexcept;
-
-    [[nodiscard]] AppendStatus try_append(
-        const DurableBatch& batch,
-        CompletionSlot& completion) noexcept override;
-    [[nodiscard]] bool authorizes_external_effect(
-        const DurableToken& token,
-        DurabilityDomain required_domain) const noexcept override;
-    [[nodiscard]] bool authorizes_external_effect(
-        const DurableEffectPermit& permit,
-        DurabilityDomain required_domain) const noexcept override;
-    [[nodiscard]] ReadStatus read(
-        std::uint64_t batch_id,
+    [[nodiscard]] virtual ReadStatus read_tca_batch(
+        const CommitSeq seq,
         DurableBatch& batch,
-        DurableToken& token) const noexcept override;
+        CommitReceipt& receipt) const noexcept {
+        static_cast<void>(seq);
+        static_cast<void>(batch);
+        static_cast<void>(receipt);
+        return ReadStatus::NotRetained;
+    }
+
+    [[nodiscard]] virtual CommitLogMetadata metadata() const noexcept = 0;
+};
+
+// Deterministic pre-allocated RAM commit log for unit tests and replay checks.
+class InMemoryCommitLog final : public ICommitLog {
+public:
+    explicit InMemoryCommitLog(CommitLogConfiguration configuration = {});
+    ~InMemoryCommitLog() override;
+
+    InMemoryCommitLog(const InMemoryCommitLog&) = delete;
+    InMemoryCommitLog& operator=(const InMemoryCommitLog&) = delete;
+    InMemoryCommitLog(InMemoryCommitLog&&) noexcept;
+    InMemoryCommitLog& operator=(InMemoryCommitLog&&) noexcept;
+
+    [[nodiscard]] CommitStatus try_commit_sync(
+        DurabilityLane lane,
+        std::uint64_t producer_sequence,
+        std::uint64_t leadership_epoch,
+        std::uint64_t configuration_generation,
+        std::span<const std::byte> intent_bytes,
+        CommitReceipt& receipt) noexcept override;
+
+    [[nodiscard]] CommitSeq durable_high_water() const noexcept override;
+
+    [[nodiscard]] ReadStatus read_intent(
+        CommitSeq seq,
+        std::span<std::byte> destination,
+        std::size_t& actual_size,
+        CommitReceipt& receipt) const noexcept override;
+
     [[nodiscard]] ReplayStatus replay(
         ReplayRange range,
-        IReplaySink& sink) const noexcept override;
-    [[nodiscard]] AcknowledgeStatus acknowledge(
-        std::uint64_t through_batch_id) noexcept override;
-    [[nodiscard]] DrainStatus drain_to_tier1(
-        ReplayRange range,
-        ITier1SegmentSink& sink) noexcept override;
-    [[nodiscard]] FlightRecorderMetadata metadata() const noexcept override;
-    [[nodiscard]] DurabilityDomain durability_domain() const noexcept override;
+        ICommitReplaySink& sink) const noexcept override;
 
-    void set_next_append_fault_for_testing(ReferenceFaultPoint point) noexcept;
-    [[nodiscard]] bool corrupt_payload_for_testing(
-        std::uint64_t batch_id,
-        MirrorCopy copy,
+    [[nodiscard]] AcknowledgeStatus acknowledge(
+        CommitSeq through_seq) noexcept override;
+
+    [[nodiscard]] bool captures_tca_batches() const noexcept override;
+
+    void export_tca_batch(
+        const CommitReceipt& receipt,
+        const DurableBatch& batch) noexcept override;
+
+    [[nodiscard]] ReadStatus read_tca_batch(
+        CommitSeq seq,
+        DurableBatch& batch,
+        CommitReceipt& receipt) const noexcept override;
+
+    [[nodiscard]] CommitLogMetadata metadata() const noexcept override;
+
+    void set_next_commit_fault_for_testing(CommitStatus fault) noexcept;
+    [[nodiscard]] bool corrupt_intent_for_testing(
+        CommitSeq seq,
         std::size_t byte_offset) noexcept;
-    [[nodiscard]] bool corrupt_external_effect_for_testing(
-        std::uint64_t batch_id,
-        MirrorCopy copy,
-        std::size_t effect_ordinal) noexcept;
-    [[nodiscard]] bool tear_commit_for_testing(
-        std::uint64_t batch_id,
-        MirrorCopy copy) noexcept;
+    [[nodiscard]] bool corrupt_tca_batch_for_testing(
+        CommitSeq seq,
+        std::size_t byte_offset) noexcept;
 
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
 
-// File-free Tier1 transaction target for unit tests. Like the Tier0 reference,
-// this class is volatile software storage and must never be described as MRAM,
-// NVRAM, or power-fail durable.
-class InMemoryTier1Archive final : public ITier1SegmentSink {
+// Fixed-slot (176 B slot / 128 B inline intent payload) circular commit log
+// designed for memory-mapped SPI FRAM or battery-backed SRAM buffers.
+class RingFramCommitLog final : public ICommitLog {
 public:
-    InMemoryTier1Archive(
-        std::size_t batch_capacity,
-        std::size_t segment_capacity);
-    ~InMemoryTier1Archive() override;
+    explicit RingFramCommitLog(CommitLogConfiguration configuration);
+    RingFramCommitLog(
+        std::span<std::byte> external_storage,
+        std::size_t cancel_reserved_capacity,
+        std::size_t reconciliation_reserved_capacity,
+        bool recover_existing = false);
+    ~RingFramCommitLog() override;
 
-    InMemoryTier1Archive(const InMemoryTier1Archive&) = delete;
-    InMemoryTier1Archive& operator=(const InMemoryTier1Archive&) = delete;
-    InMemoryTier1Archive(InMemoryTier1Archive&&) noexcept;
-    InMemoryTier1Archive& operator=(InMemoryTier1Archive&&) noexcept;
+    RingFramCommitLog(const RingFramCommitLog&) = delete;
+    RingFramCommitLog& operator=(const RingFramCommitLog&) = delete;
+    RingFramCommitLog(RingFramCommitLog&&) noexcept;
+    RingFramCommitLog& operator=(RingFramCommitLog&&) noexcept;
 
-    [[nodiscard]] bool begin_segment(
-        const Tier1SegmentMetadata& metadata) noexcept override;
-    [[nodiscard]] bool append_batch(
-        const DurableToken& token,
-        const DurableBatch& batch) noexcept override;
-    [[nodiscard]] bool commit_segment(
-        const Tier1SegmentMetadata& metadata) noexcept override;
-    void abort_segment() noexcept override;
+    [[nodiscard]] CommitStatus try_commit_sync(
+        DurabilityLane lane,
+        std::uint64_t producer_sequence,
+        std::uint64_t leadership_epoch,
+        std::uint64_t configuration_generation,
+        std::span<const std::byte> intent_bytes,
+        CommitReceipt& receipt) noexcept override;
 
-    [[nodiscard]] std::size_t batch_count() const noexcept;
-    [[nodiscard]] std::size_t segment_count() const noexcept;
-    [[nodiscard]] std::optional<Tier1SegmentMetadata> segment(
-        std::size_t index) const noexcept;
-    [[nodiscard]] ReadStatus read(
-        std::uint64_t batch_id,
-        DurableBatch& batch,
-        DurableToken& token) const noexcept;
-    [[nodiscard]] bool corrupt_external_effect_for_testing(
-        std::uint64_t batch_id,
-        std::size_t effect_ordinal) noexcept;
-    [[nodiscard]] DurabilityDomain durability_domain() const noexcept;
+    [[nodiscard]] CommitSeq durable_high_water() const noexcept override;
+
+    [[nodiscard]] ReadStatus read_intent(
+        CommitSeq seq,
+        std::span<std::byte> destination,
+        std::size_t& actual_size,
+        CommitReceipt& receipt) const noexcept override;
+
+    [[nodiscard]] ReplayStatus replay(
+        ReplayRange range,
+        ICommitReplaySink& sink) const noexcept override;
+
+    [[nodiscard]] AcknowledgeStatus acknowledge(
+        CommitSeq through_seq) noexcept override;
+
+    [[nodiscard]] CommitLogMetadata metadata() const noexcept override;
+
+    [[nodiscard]] std::span<const std::byte> raw_storage() const noexcept;
+    [[nodiscard]] bool tear_slot_for_testing(CommitSeq seq) noexcept;
+    [[nodiscard]] bool corrupt_slot_payload_for_testing(
+        CommitSeq seq,
+        std::size_t byte_offset) noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// Synchronous append-only WAL file commit log with pre-allocated slot index and
+// automatic CRC32C recovery scan on reopen.
+class FileCommitLog final : public ICommitLog {
+public:
+    FileCommitLog(
+        const std::filesystem::path& path,
+        CommitLogConfiguration configuration = {},
+        bool sync_on_commit = true);
+    ~FileCommitLog() override;
+
+    FileCommitLog(const FileCommitLog&) = delete;
+    FileCommitLog& operator=(const FileCommitLog&) = delete;
+    FileCommitLog(FileCommitLog&&) noexcept;
+    FileCommitLog& operator=(FileCommitLog&&) noexcept;
+
+    [[nodiscard]] bool is_open() const noexcept;
+
+    [[nodiscard]] CommitStatus try_commit_sync(
+        DurabilityLane lane,
+        std::uint64_t producer_sequence,
+        std::uint64_t leadership_epoch,
+        std::uint64_t configuration_generation,
+        std::span<const std::byte> intent_bytes,
+        CommitReceipt& receipt) noexcept override;
+
+    [[nodiscard]] CommitSeq durable_high_water() const noexcept override;
+
+    [[nodiscard]] ReadStatus read_intent(
+        CommitSeq seq,
+        std::span<std::byte> destination,
+        std::size_t& actual_size,
+        CommitReceipt& receipt) const noexcept override;
+
+    [[nodiscard]] ReplayStatus replay(
+        ReplayRange range,
+        ICommitReplaySink& sink) const noexcept override;
+
+    [[nodiscard]] AcknowledgeStatus acknowledge(
+        CommitSeq through_seq) noexcept override;
+
+    [[nodiscard]] CommitLogMetadata metadata() const noexcept override;
 
 private:
     struct Impl;
@@ -556,12 +442,22 @@ private:
 
 [[nodiscard]] std::uint32_t crc32c(
     std::span<const std::byte> bytes) noexcept;
-// Allocation-free structural and cryptographic consistency check for an
-// exported token/batch pair. It does not prove that a backend still retains
-// the token; dispatch authorization must continue to use
-// IFlightRecorder::authorizes_external_effect().
-[[nodiscard]] bool verify_durable_token(
-    const DurableToken& token,
-    const DurableBatch& batch) noexcept;
+
+[[nodiscard]] HashChainDigest compute_commit_record_hash(
+    CommitSeq commit_seq,
+    DurabilityLane lane,
+    std::uint64_t producer_sequence,
+    std::uint64_t leadership_epoch,
+    std::uint64_t configuration_generation,
+    std::uint32_t payload_crc32c,
+    std::span<const std::byte> intent_bytes) noexcept;
+
+[[nodiscard]] HashChainDigest compute_commit_chain_hash(
+    const HashChainDigest& previous_hash,
+    const HashChainDigest& record_hash) noexcept;
+
+[[nodiscard]] bool verify_commit_receipt(
+    const CommitReceipt& receipt,
+    std::span<const std::byte> intent_bytes) noexcept;
 
 }  // namespace sorx::recorder

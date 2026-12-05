@@ -5,8 +5,33 @@
 #include "sorx/fastpath/contracts.hpp"
 
 #include <array>
+#include <atomic>
 #include <cassert>
+#include <cstdlib>
+#include <new>
 #include <span>
+
+namespace {
+
+std::atomic<std::size_t> allocation_calls{};
+std::atomic<bool> allocation_probe_armed{false};
+
+}  // namespace
+
+void* operator new(const std::size_t size) {
+    if (allocation_probe_armed.load(std::memory_order_relaxed)) {
+        allocation_calls.fetch_add(1U, std::memory_order_relaxed);
+    }
+    if (void* const value = std::malloc(size == 0U ? 1U : size)) {
+        return value;
+    }
+    throw std::bad_alloc{};
+}
+
+void operator delete(void* const value) noexcept { std::free(value); }
+void operator delete(void* const value, const std::size_t) noexcept {
+    std::free(value);
+}
 
 namespace {
 
@@ -30,7 +55,7 @@ public:
 int main() {
     using namespace sorx;
 
-    recorder::InMemoryMirroredTier0 flight_recorder({8U, 1U, 1U, false});
+    recorder::InMemoryCommitLog commit_log({8U, 1U, 1U, false});
     fastpath::EncodedFrame frame;
     frame.venue_id = 9U;
     frame.child_id = 41U;
@@ -44,147 +69,91 @@ int main() {
     frame.storage[0] = std::byte{0x01};
     frame.storage[1] = std::byte{0x02};
 
-    fastpath::EncodedFrame later = frame;
-    later.child_id = 42U;
-    later.dispatch_attempt_id = 102U;
-
-    recorder::DurableBatch batch(recorder::DurabilityLane::Normal, 91U);
-    batch.set_leadership_epoch(7U);
-    batch.set_configuration_generation(13U);
-    assert(batch.set_dispatch_authorization({41U, 101U, 2U}));
-    assert(batch.try_add_external_effect_authorization(
-        frame.venue_id, frame.child_id, frame.dispatch_attempt_id,
-        frame.venue_session_id, frame.venue_session_epoch,
-        frame.ownership_generation,
-        static_cast<std::uint8_t>(frame.dispatch_class), frame.bytes()));
-    assert(batch.try_add_external_effect_authorization(
-        later.venue_id, later.child_id, later.dispatch_attempt_id,
-        later.venue_session_id, later.venue_session_epoch,
-        later.ownership_generation,
-        static_cast<std::uint8_t>(later.dispatch_class), later.bytes()));
-    const std::array payload{std::byte{0x42}, std::byte{0x43}};
-    assert(batch.try_append_record(10U, 1U, payload));
-
-    recorder::CompletionSlot completion;
-    assert(flight_recorder.try_append(batch, completion) ==
-           recorder::AppendStatus::Committed);
-    const auto token = completion.token();
-    assert(token.has_value());
-    const auto first_permit = token->effect_permit(0U);
-    const auto second_permit = token->effect_permit(1U);
-    assert(first_permit.has_value());
-    assert(second_permit.has_value());
-
     CountingTransport transport;
-    fastpath::TokenGatedOrderEntrySession session(
-        {9U, recorder::DurabilityDomain::VolatileSoftwareReference, 55U, 66U},
-        flight_recorder,
+    fastpath::CommitGatedOrderEntrySession session(
+        {9U, 55U, 66U, 7U, 13U},
+        commit_log,
         transport);
 
-    auto wrong_identity = frame;
-    wrong_identity.child_id = 42U;
-    assert(session.try_send(wrong_identity, *first_permit) ==
-           fastpath::SendResult::MissingOrInvalidDurableToken);
+    // Uncommitted or zero CommitSeq must never reach transport.
+    assert(session.try_send(frame, 0U) ==
+           fastpath::SendResult::MissingOrUncommittedSeq);
+    assert(session.try_send(frame, 1U) ==
+           fastpath::SendResult::MissingOrUncommittedSeq);
     assert(transport.calls == 0U);
+
+    const std::array intent_payload{std::byte{0x42}, std::byte{0x43}};
+    const recorder::CommitSeq seq = commit_log.commit_sync(
+        intent_payload, recorder::DurabilityLane::Normal, 91U, 7U, 13U);
+    assert(seq == 1U);
+    assert(commit_log.durable_high_water() == 1U);
+
+    // Future sequence beyond durable_high_water() is rejected.
+    assert(session.try_send(frame, 2U) ==
+           fastpath::SendResult::MissingOrUncommittedSeq);
 
     auto wrong_epoch = frame;
     wrong_epoch.leadership_epoch = 8U;
-    assert(session.try_send(wrong_epoch, *first_permit) ==
-           fastpath::SendResult::MissingOrInvalidDurableToken);
-    assert(transport.calls == 0U);
+    assert(session.try_send(wrong_epoch, seq) ==
+           fastpath::SendResult::MissingOrUncommittedSeq);
 
-    auto changed_bytes = frame;
-    changed_bytes.storage[0] ^= std::byte{0x01U};
-    assert(session.try_send(changed_bytes, *first_permit) ==
-           fastpath::SendResult::MissingOrInvalidDurableToken);
-    auto changed_ownership = frame;
-    ++changed_ownership.ownership_generation;
-    assert(session.try_send(changed_ownership, *first_permit) ==
-           fastpath::SendResult::MissingOrInvalidDurableToken);
+    auto wrong_gen = frame;
+    wrong_gen.configuration_generation = 14U;
+    assert(session.try_send(wrong_gen, seq) ==
+           fastpath::SendResult::MissingOrUncommittedSeq);
+
     auto changed_session = frame;
     ++changed_session.venue_session_epoch;
-    assert(session.try_send(changed_session, *first_permit) ==
+    assert(session.try_send(changed_session, seq) ==
            fastpath::SendResult::WrongVenue);
-    assert(session.try_send(frame, *second_permit) ==
-           fastpath::SendResult::MissingOrInvalidDurableToken);
     assert(transport.calls == 0U);
 
-    assert(session.try_send(frame, *first_permit) == fastpath::SendResult::Sent);
+    // Zero-allocation send once commit_seq <= durable_high_water().
+    allocation_calls.store(0U, std::memory_order_relaxed);
+    allocation_probe_armed.store(true, std::memory_order_relaxed);
+    const fastpath::SendResult sent = session.try_send(frame, seq);
+    allocation_probe_armed.store(false, std::memory_order_relaxed);
+    assert(allocation_calls.load(std::memory_order_relaxed) == 0U);
+    assert(sent == fastpath::SendResult::Sent);
     assert(transport.calls == 1U);
     assert(transport.last_size == 2U);
     assert(session.last_transmitted_attempt_id() == 101U);
     assert(session.highest_transmitted_attempt_id() == 101U);
 
-    assert(session.try_send(frame, *first_permit) ==
+    // Replay window blocks duplicate attempt_id even with valid commit_seq.
+    assert(session.try_send(frame, seq) ==
            fastpath::SendResult::DuplicateOrExpiredAttempt);
     assert(transport.calls == 1U);
 
-    auto tampered = *second_permit;
-    tampered.batch_hash[0] ^= std::byte{0x01U};
-    assert(token->authorizes_dispatch(42U, 102U, 7U, 13U));
-    assert(session.try_send(later, tampered) ==
-           fastpath::SendResult::MissingOrInvalidDurableToken);
-    assert(transport.calls == 1U);
-
-    CountingTransport strict_transport;
-    fastpath::TokenGatedOrderEntrySession production_gate(
-        {9U, recorder::DurabilityDomain::HardwarePersistent, 55U, 66U},
-        flight_recorder,
-        strict_transport);
-    assert(production_gate.try_send(frame, *first_permit) ==
-           fastpath::SendResult::MissingOrInvalidDurableToken);
-    assert(strict_transport.calls == 0U);
-
+    // Unconfigured session policy rejects before transport.
     CountingTransport unconfigured_transport;
-    fastpath::TokenGatedOrderEntrySession unconfigured_gate(
-        {9U, recorder::DurabilityDomain::VolatileSoftwareReference},
-        flight_recorder,
+    fastpath::CommitGatedOrderEntrySession unconfigured_gate(
+        {9U, 0U, 0U},
+        commit_log,
         unconfigured_transport);
-    assert(unconfigured_gate.try_send(later, *second_permit) ==
+    fastpath::EncodedFrame later = frame;
+    later.child_id = 42U;
+    later.dispatch_attempt_id = 102U;
+    assert(unconfigured_gate.try_send(later, seq) ==
            fastpath::SendResult::WrongVenue);
     assert(unconfigured_transport.calls == 0U);
 
-    // Priority scheduling may legitimately send a newer cancellation attempt
-    // before an older queued new order. Both remain unique and authorized.
-    recorder::DurableBatch reordered_batch(
-        recorder::DurabilityLane::Cancel, 92U);
-    reordered_batch.set_leadership_epoch(7U);
-    reordered_batch.set_configuration_generation(13U);
-    assert(reordered_batch.set_dispatch_authorization({100U, 200U, 2U}));
+    // Priority scheduling may send a newer cancellation attempt before an
+    // older queued normal order. Both remain unique and authorized.
+    const recorder::CommitSeq cancel_seq = commit_log.commit_sync(
+        intent_payload, recorder::DurabilityLane::Cancel, 92U, 7U, 13U);
+    assert(cancel_seq == 2U);
     fastpath::EncodedFrame older = frame;
     older.child_id = 100U;
     older.dispatch_attempt_id = 200U;
     fastpath::EncodedFrame newer = frame;
     newer.child_id = 101U;
     newer.dispatch_attempt_id = 201U;
-    assert(reordered_batch.try_add_external_effect_authorization(
-        older.venue_id, older.child_id, older.dispatch_attempt_id,
-        older.venue_session_id, older.venue_session_epoch,
-        older.ownership_generation,
-        static_cast<std::uint8_t>(older.dispatch_class), older.bytes()));
-    assert(reordered_batch.try_add_external_effect_authorization(
-        newer.venue_id, newer.child_id, newer.dispatch_attempt_id,
-        newer.venue_session_id, newer.venue_session_epoch,
-        newer.ownership_generation,
-        static_cast<std::uint8_t>(newer.dispatch_class), newer.bytes()));
-    assert(reordered_batch.try_append_record(11U, 1U, payload));
-    recorder::CompletionSlot reordered_completion;
-    assert(flight_recorder.try_append(
-               reordered_batch, reordered_completion) ==
-           recorder::AppendStatus::Committed);
-    const auto reordered_token = reordered_completion.token();
-    assert(reordered_token.has_value());
-    const auto older_permit = reordered_token->effect_permit(0U);
-    const auto newer_permit = reordered_token->effect_permit(1U);
-    assert(older_permit.has_value());
-    assert(newer_permit.has_value());
-    assert(session.try_send(newer, *newer_permit) ==
-           fastpath::SendResult::Sent);
-    assert(session.try_send(older, *older_permit) ==
-           fastpath::SendResult::Sent);
+    assert(session.try_send(newer, cancel_seq) == fastpath::SendResult::Sent);
+    assert(session.try_send(older, seq) == fastpath::SendResult::Sent);
     assert(session.last_transmitted_attempt_id() == 200U);
     assert(session.highest_transmitted_attempt_id() == 201U);
-    assert(session.try_send(newer, *newer_permit) ==
+    assert(session.try_send(newer, cancel_seq) ==
            fastpath::SendResult::DuplicateOrExpiredAttempt);
 
     return 0;

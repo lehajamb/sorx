@@ -508,15 +508,13 @@ struct Producer final {
               account_configs,
               client_configs,
               restricted),
-          tier0({64U, 4U, 4U, false}),
+          commit_log({64U, 4U, 4U, true}),
           pipeline(
               risk_kernel,
               route_kernel,
-              tier0,
+              commit_log,
               registry,
-              {kLeadershipEpoch,
-               kConfigurationGeneration,
-               recorder::DurabilityDomain::VolatileSoftwareReference}) {
+              {kLeadershipEpoch, kConfigurationGeneration}) {
         assert(registry.register_venue(kVenueOne, queues_one, encoder_one) ==
                VenueRegistrationStatus::Registered);
         assert(registry.register_venue(kVenueTwo, queues_two, encoder_two) ==
@@ -531,7 +529,7 @@ struct Producer final {
     std::array<risk::ClientRiskConfig, 1U> client_configs;
     std::array<InstrumentId, 0U> restricted{};
     risk::RiskKernel risk_kernel;
-    recorder::InMemoryMirroredTier0 tier0;
+    recorder::InMemoryCommitLog commit_log;
     VenueTxQueues queues_one;
     VenueTxQueues queues_two;
     Encoder encoder_one;
@@ -552,7 +550,6 @@ struct Producer final {
         kConfigurationGeneration,
         1U,
         kRiskGeneration,
-        recorder::DurabilityDomain::VolatileSoftwareReference,
         {}};
     return output;
 }
@@ -591,10 +588,8 @@ struct RecoveryFixture final {
 
 struct CapturedBatch final {
     recorder::DurableBatch batch{};
-    recorder::DurableToken token{};
+    recorder::CommitReceipt receipt{};
 };
-
-inline constexpr std::size_t kLegacyV1RiskRecordBytes = 308U;
 
 void assert_recovered(const RecoveryFixture& fixture);
 
@@ -617,107 +612,14 @@ void assert_recovered(const RecoveryFixture& fixture);
         market,
         {91U, 1'050U, 1'060U, 1'055U});
     assert(dispatched.dispatched());
+    assert(dispatched.committed_intent_bytes <= 128U);
     assert(dispatched.unrouted_remainder ==
            Quantity{exclude_first ? 6U : 2U});
     CapturedBatch captured;
-    assert(producer.tier0.read(
-               dispatched.token.batch_id, captured.batch, captured.token) ==
-           recorder::ReadStatus::Ok);
-    return captured;
-}
-
-[[nodiscard]] bool add_source_frame_authorizations(
-    recorder::DurableBatch& destination,
-    const CapturedBatch& source,
-    const bool corrupt_first_session) noexcept {
-    const auto record = source.batch.record(4U);
-    if (!record || record->payload.size() < 2U) {
-        return false;
-    }
-    const auto authorizations =
-        source.token.external_effect_authorizations.values();
-    const std::uint16_t count = get_u16(record->payload, 0U);
-    if (count != authorizations.size()) {
-        return false;
-    }
-    std::size_t offset = 2U;
-    for (std::size_t index{}; index < count; ++index) {
-        constexpr std::size_t kFixedThroughDispatchClass =
-            4U + (4U * 8U) + 1U;
-        if (record->payload.size() - offset <
-            kFixedThroughDispatchClass + 1U) {
-            return false;
-        }
-        offset += kFixedThroughDispatchClass;
-        const std::size_t wire_size =
-            std::to_integer<std::uint8_t>(record->payload[offset++]);
-        if (wire_size > dataplane::kInlineWireIdentityBytes ||
-            record->payload.size() - offset < wire_size + 2U) {
-            return false;
-        }
-        offset += wire_size;
-        const std::size_t frame_size = get_u16(record->payload, offset);
-        offset += 2U;
-        if (frame_size == 0U ||
-            frame_size > fastpath::kMaximumEncodedFrameBytes ||
-            record->payload.size() - offset < frame_size) {
-            return false;
-        }
-        const recorder::ExternalEffectAuthorization& authorization =
-            authorizations[index];
-        const std::uint64_t session_id =
-            corrupt_first_session && index == 0U
-            ? authorization.venue_session_id + 1U
-            : authorization.venue_session_id;
-        if (session_id == 0U ||
-            !destination.try_add_external_effect_authorization(
-                authorization.venue_id,
-                authorization.child_id,
-                authorization.dispatch_attempt_id,
-                session_id,
-                authorization.venue_session_epoch,
-                authorization.ownership_generation,
-                authorization.dispatch_class,
-                record->payload.subspan(offset, frame_size))) {
-            return false;
-        }
-        offset += frame_size;
-    }
-    return true;
-}
-
-[[nodiscard]] CapturedBatch reauthorize_batch(
-    const CapturedBatch& source,
-    const recorder::AuthorizationEnvelopeVersion envelope,
-    const bool corrupt_first_session = false,
-    const CapturedBatch* const authorization_source = nullptr) {
-    recorder::DurableBatch rebound(
-        source.batch.lane(), source.batch.producer_sequence());
-    rebound.set_leadership_epoch(source.batch.leadership_epoch());
-    rebound.set_configuration_generation(
-        source.batch.configuration_generation());
-    assert(rebound.set_dispatch_authorization(
-        source.batch.dispatch_authorization()));
-    assert(rebound.set_authorization_envelope_version(envelope));
-    if (envelope == recorder::AuthorizationEnvelopeVersion::ExactEffectsV1) {
-        assert(add_source_frame_authorizations(
-            rebound,
-            authorization_source == nullptr ? source : *authorization_source,
-            corrupt_first_session));
-    }
-    for (std::size_t index{}; index < source.batch.record_count(); ++index) {
-        const auto record = source.batch.record(index);
-        assert(record.has_value());
-        assert(rebound.try_append_record(
-            record->type, record->version, record->payload));
-    }
-    recorder::InMemoryMirroredTier0 tier0({8U, 1U, 1U, false});
-    recorder::CompletionSlot completion;
-    assert(tier0.try_append(rebound, completion) ==
-           recorder::AppendStatus::Committed);
-    CapturedBatch captured;
-    assert(tier0.read(1U, captured.batch, captured.token) ==
-           recorder::ReadStatus::Ok);
+    assert(producer.commit_log.read_tca_batch(
+               dispatched.receipt.commit_seq,
+               captured.batch,
+               captured.receipt) == recorder::ReadStatus::Ok);
     return captured;
 }
 
@@ -740,7 +642,7 @@ void test_adaptive_overlay_record_replay() {
     const CapturedBatch adaptive = produce(false, true);
     RecoveryFixture fixture;
     const auto result = fixture.ledger.replay_dispatch_batch(
-        adaptive.token,
+        adaptive.receipt,
         adaptive.batch,
         RecoveryCommitPhase::DurableOnly);
     assert(result.status == ReplayStatus::Applied);
@@ -750,7 +652,7 @@ void test_adaptive_overlay_record_replay() {
     RecoveryFixture excluded_fixture;
     const auto excluded_result =
         excluded_fixture.ledger.replay_dispatch_batch(
-            excluded.token,
+            excluded.receipt,
             excluded.batch,
             RecoveryCommitPhase::DurableOnly);
     assert(excluded_result.status == ReplayStatus::Applied);
@@ -761,18 +663,40 @@ void test_adaptive_overlay_record_replay() {
                .gross_outstanding == Quantity{6U});
 }
 
-void test_effect_binding_rejects_wrong_session(
+void test_frame_binding_rejects_tampered_frame_bytes(
     const CapturedBatch& captured) {
-    const CapturedBatch wrong_session = reauthorize_batch(
-        captured,
-        recorder::AuthorizationEnvelopeVersion::ExactEffectsV1,
-        true);
+    recorder::DurableBatch tampered_frames(
+        captured.batch.lane(), captured.batch.producer_sequence());
+    tampered_frames.set_leadership_epoch(captured.batch.leadership_epoch());
+    tampered_frames.set_configuration_generation(
+        captured.batch.configuration_generation());
+    assert(tampered_frames.set_dispatch_authorization(
+        captured.batch.dispatch_authorization()));
+    for (std::size_t index{}; index < 5U; ++index) {
+        const auto record = captured.batch.record(index);
+        assert(record.has_value());
+        if (index != 4U) {
+            assert(tampered_frames.try_append_record(
+                record->type, record->version, record->payload));
+            continue;
+        }
+        // Flip one byte inside the first child's encoded frame payload.
+        std::vector<std::byte> payload(
+            record->payload.begin(), record->payload.end());
+        const std::size_t wire_size = std::to_integer<std::uint8_t>(
+            payload[2U + 4U + 32U + 1U]);
+        const std::size_t first_frame_byte = 2U + 4U + 32U + 1U + 1U + wire_size + 2U;
+        assert(first_frame_byte < payload.size());
+        payload[first_frame_byte] ^= std::byte{0x01U};
+        assert(tampered_frames.try_append_record(
+            record->type, record->version, payload));
+    }
     RecoveryFixture fixture;
     assert(fixture.ledger.replay_dispatch_batch(
-               wrong_session.token,
-               wrong_session.batch,
+               captured.receipt,
+               tampered_frames,
                RecoveryCommitPhase::DurableOnly)
-               .status == ReplayStatus::TokenMismatch);
+               .status == ReplayStatus::IntegrityFailure);
     assert(fixture.ledger.fail_stopped());
     assert(fixture.risk_kernel.metadata().active_parents == 0U);
     assert(fixture.route_kernel.active_parent_count() == 0U);
@@ -781,16 +705,31 @@ void test_effect_binding_rejects_wrong_session(
 void test_duplicate_conflict(
     const CapturedBatch& captured,
     const CapturedBatch& conflict) {
-    assert(captured.token.batch_id == conflict.token.batch_id);
-    assert(captured.token.batch_hash != conflict.token.batch_hash);
+    assert(captured.receipt.commit_seq == conflict.receipt.commit_seq);
+    assert(captured.receipt.record_hash == captured.receipt.record_hash);
+    recorder::CommitReceipt altered_receipt = conflict.receipt;
+    // Simulate a conflicting record_hash/chain_hash at the same commit_seq:
+    std::array<std::byte, 8U> diff_intent{
+        std::byte{0x99U}, std::byte{0x88U}, std::byte{0x77U}, std::byte{0x66U}};
+    recorder::InMemoryCommitLog alt_log({8U, 1U, 1U, false});
+    assert(alt_log.try_commit_sync(
+               recorder::DurabilityLane::Normal,
+               captured.receipt.producer_sequence,
+               captured.receipt.leadership_epoch,
+               captured.receipt.configuration_generation,
+               diff_intent,
+               altered_receipt) == recorder::CommitStatus::Committed);
+    assert(altered_receipt.commit_seq == captured.receipt.commit_seq);
+    assert(altered_receipt.record_hash != captured.receipt.record_hash);
+
     RecoveryFixture fixture;
     assert(fixture.ledger.replay_dispatch_batch(
-               captured.token,
+               captured.receipt,
                captured.batch,
                RecoveryCommitPhase::DurableOnly)
                .applied());
     const auto result = fixture.ledger.replay_dispatch_batch(
-        conflict.token,
+        altered_receipt,
         conflict.batch,
         RecoveryCommitPhase::DurableOnly);
     assert(result.status == ReplayStatus::DuplicateConflict);
@@ -827,7 +766,7 @@ void test_all_crash_phases_and_exactly_once(const CapturedBatch& captured) {
         {
             allocation_probe::Scope scope;
             replayed = fixture.ledger.replay_dispatch_batch(
-                captured.token, captured.batch, phase);
+                captured.receipt, captured.batch, phase);
             allocations = scope.allocations();
         }
         assert(allocations == 0U);
@@ -838,7 +777,7 @@ void test_all_crash_phases_and_exactly_once(const CapturedBatch& captured) {
         const auto before = fixture.ledger.metadata();
         const ReplayResult duplicate =
             fixture.ledger.replay_dispatch_batch(
-                captured.token, captured.batch, phase);
+                captured.receipt, captured.batch, phase);
         assert(duplicate.status == ReplayStatus::AlreadyApplied);
         assert(fixture.ledger.metadata().active_parents ==
                before.active_parents);
@@ -851,7 +790,7 @@ void test_integrity_and_missing_record_fail_closed(
     const CapturedBatch& captured) {
     {
         RecoveryFixture fixture;
-        recorder::DurableToken tampered = captured.token;
+        recorder::CommitReceipt tampered = captured.receipt;
         tampered.payload_crc32c ^= 1U;
         const auto result = fixture.ledger.replay_dispatch_batch(
             tampered, captured.batch, RecoveryCommitPhase::DurableOnly);
@@ -869,22 +808,15 @@ void test_integrity_and_missing_record_fail_closed(
             captured.batch.configuration_generation());
         assert(incomplete.set_dispatch_authorization(
             captured.batch.dispatch_authorization()));
-        assert(add_source_frame_authorizations(incomplete, captured, false));
         for (std::size_t index{}; index < 4U; ++index) {
             const auto record = captured.batch.record(index);
             assert(record.has_value());
             assert(incomplete.try_append_record(
                 record->type, record->version, record->payload));
         }
-        recorder::InMemoryMirroredTier0 recorder({8U, 1U, 1U, false});
-        recorder::CompletionSlot completion;
-        assert(recorder.try_append(incomplete, completion) ==
-               recorder::AppendStatus::Committed);
-        const auto token = completion.token();
-        assert(token.has_value());
         RecoveryFixture fixture;
         const auto result = fixture.ledger.replay_dispatch_batch(
-            *token, incomplete, RecoveryCommitPhase::DurableOnly);
+            captured.receipt, incomplete, RecoveryCommitPhase::DurableOnly);
         assert(result.status == ReplayStatus::InvalidRecordSet);
         assert(fixture.ledger.fail_stopped());
     }
@@ -898,8 +830,6 @@ void test_integrity_and_missing_record_fail_closed(
             captured.batch.configuration_generation());
         assert(semantically_corrupt.set_dispatch_authorization(
             captured.batch.dispatch_authorization()));
-        assert(add_source_frame_authorizations(
-            semantically_corrupt, captured, false));
         for (std::size_t index{}; index < 5U; ++index) {
             const auto record = captured.batch.record(index);
             assert(record.has_value());
@@ -920,15 +850,9 @@ void test_integrity_and_missing_record_fail_closed(
                 std::span<const std::byte>{
                     altered.data(), record->payload.size()}));
         }
-        recorder::InMemoryMirroredTier0 recorder({8U, 1U, 1U, false});
-        recorder::CompletionSlot completion;
-        assert(recorder.try_append(semantically_corrupt, completion) ==
-               recorder::AppendStatus::Committed);
-        const auto token = completion.token();
-        assert(token.has_value());
         RecoveryFixture fixture;
         const auto result = fixture.ledger.replay_dispatch_batch(
-            *token,
+            captured.receipt,
             semantically_corrupt,
             RecoveryCommitPhase::DurableOnly);
         assert(result.status ==
@@ -940,7 +864,7 @@ void test_integrity_and_missing_record_fail_closed(
     {
         RecoveryFixture fixture;
         const auto result = fixture.ledger.replay_dispatch_batch(
-            captured.token,
+            captured.receipt,
             captured.batch,
             static_cast<RecoveryCommitPhase>(255U));
         assert(result.status == ReplayStatus::InvalidBatch);
@@ -954,11 +878,11 @@ void test_checkpoint_second_crash_and_accounting(
     const CapturedBatch& captured) {
     RecoveryFixture first;
     assert(first.ledger.replay_dispatch_batch(
-               captured.token,
+               captured.receipt,
                captured.batch,
                RecoveryCommitPhase::RiskAndRouteCommitted)
                .applied());
-    const auto authorization = captured.token.dispatch_authorization;
+    const auto authorization = captured.batch.dispatch_authorization();
     assert(first.ledger.apply_recovered_fill(
                ParentOrderId{1U},
                ChildOrderId{authorization.first_child_id},
@@ -1009,8 +933,8 @@ void test_checkpoint_second_crash_and_accounting(
            Quantity{8U});
     assert(second.route_kernel.instrument_counters(kInstrument)
                .gross_outstanding == Quantity{8U});
-    assert(second.ledger.metadata().replayed_through_batch_id ==
-           captured.token.batch_id);
+    assert(second.ledger.metadata().replayed_through_commit_seq ==
+           captured.receipt.commit_seq);
     const ActiveChildLookupResult pending =
         second.route_kernel.lookup_active_child(
             ChildOrderId{authorization.first_child_id + 1U});
@@ -1032,7 +956,7 @@ void test_checkpoint_second_crash_and_accounting(
                cancel_session_epoch)
                .status == recovery::RecoveryAccountingStatus::AlreadyApplied);
     assert(second.ledger.replay_dispatch_batch(
-               captured.token,
+               captured.receipt,
                captured.batch,
                RecoveryCommitPhase::DurableOnly)
                .status == ReplayStatus::AlreadyApplied);
@@ -1083,7 +1007,7 @@ void test_checkpoint_version_mismatch_fails_closed(
     const CapturedBatch& captured) {
     RecoveryFixture source;
     assert(source.ledger.replay_dispatch_batch(
-               captured.token,
+               captured.receipt,
                captured.batch,
                RecoveryCommitPhase::DurableOnly)
                .status == ReplayStatus::Applied);
@@ -1105,7 +1029,7 @@ void test_checkpoint_version_mismatch_fails_closed(
 
 static_assert(noexcept(std::declval<RecoveryLedger&>()
     .replay_dispatch_batch(
-        std::declval<const recorder::DurableToken&>(),
+        std::declval<const recorder::CommitReceipt&>(),
         std::declval<const recorder::DurableBatch&>(),
         RecoveryCommitPhase::DurableOnly)));
 static_assert(noexcept(std::declval<RecoveryLedger&>()
@@ -1121,9 +1045,6 @@ static_assert(noexcept(std::declval<RecoveryLedger&>()
         1U,
         1U,
         1U)));
-static_assert(
-    RecoveryConfiguration{}.required_domain ==
-    recorder::DurabilityDomain::HardwarePersistent);
 static_assert(kRecoveryCheckpointVersion == 1U);
 
 }  // namespace
@@ -1133,7 +1054,7 @@ int main() {
     const CapturedBatch conflict = produce(true);
     test_all_crash_phases_and_exactly_once(captured);
     test_adaptive_overlay_record_replay();
-    test_effect_binding_rejects_wrong_session(captured);
+    test_frame_binding_rejects_tampered_frame_bytes(captured);
     test_duplicate_conflict(captured, conflict);
     test_integrity_and_missing_record_fail_closed(captured);
     test_checkpoint_second_crash_and_accounting(captured);

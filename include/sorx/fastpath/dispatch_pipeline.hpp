@@ -32,13 +32,64 @@ enum class DispatchRecordType : std::uint16_t {
 inline constexpr std::uint16_t kDispatchRecordVersion = 1U;
 inline constexpr std::uint32_t kDispatchSchemaMagic = 0x53524450U;  // SRDP
 
+// Compact synchronous pre-TX intent record constants (<= 128 B for 1-2 child
+// decisions and cancels).
+inline constexpr std::uint32_t kCommitIntentMagic = 0x53524349U;  // SRCI
+inline constexpr std::uint8_t kCommitIntentVersion = 1U;
+inline constexpr std::uint8_t kDispatchCommitIntentKind = 1U;
+inline constexpr std::uint8_t kCancelCommitIntentKind = 2U;
+
+inline constexpr std::size_t kDispatchCommitIntentHeaderBytes = 92U;
+inline constexpr std::size_t kDispatchCommitIntentChildBytes = 16U;
+inline constexpr std::size_t kOneChildDispatchIntentBytes =
+    kDispatchCommitIntentHeaderBytes + kDispatchCommitIntentChildBytes;
+inline constexpr std::size_t kTwoChildDispatchIntentBytes =
+    kDispatchCommitIntentHeaderBytes + 2U * kDispatchCommitIntentChildBytes;
+inline constexpr std::size_t kCancelCommitIntentBytes = 88U;
+
+static_assert(
+    kOneChildDispatchIntentBytes <= recorder::kHotPathCommitIntentMaxBytes);
+static_assert(
+    kTwoChildDispatchIntentBytes <= recorder::kHotPathCommitIntentMaxBytes);
+static_assert(kCancelCommitIntentBytes <= recorder::kHotPathCommitIntentMaxBytes);
+
+struct DispatchCommitIntentChild final {
+    std::uint32_t venue_id{};
+    std::uint64_t quantity_units{};
+    std::uint32_t frame_crc32c{};
+};
+
+struct DispatchCommitIntent final {
+    std::uint64_t producer_sequence{};
+    std::uint64_t leadership_epoch{};
+    std::uint64_t configuration_generation{};
+    std::uint64_t parent_order_id{};
+    std::uint64_t account_id{};
+    std::uint64_t client_id{};
+    std::uint32_t instrument_id{};
+    Side side{Side::Buy};
+    RoutingIntent routing_intent{RoutingIntent::AggressiveIOC};
+    std::uint64_t parent_quantity_units{};
+    std::int64_t limit_price_units{};
+    std::uint64_t first_child_id{};
+    std::uint64_t first_attempt_id{};
+    std::uint8_t child_count{};
+    std::array<DispatchCommitIntentChild, dataplane::kMaximumCandidatesPerInstrument>
+        children{};
+};
+
+[[nodiscard]] std::size_t encode_dispatch_commit_intent(
+    const DispatchCommitIntent& intent,
+    std::span<std::byte> destination) noexcept;
+
 struct AuthorizedFrame final {
     EncodedFrame frame{};
-    recorder::DurableEffectPermit permit{};
+    recorder::CommitSeq commit_seq{};
+    recorder::DurabilityLane lane{recorder::DurabilityLane::Normal};
 };
 
 static_assert(std::is_trivially_copyable_v<AuthorizedFrame>);
-static_assert(sizeof(AuthorizedFrame) <= 12U * 64U);
+static_assert(sizeof(AuthorizedFrame) <= 10U * 64U);
 
 // One coordinator is the sole producer and one pinned TxOwner is the sole
 // consumer. Cancellation/reconciliation capacity is physically independent
@@ -48,10 +99,10 @@ class VenueTxQueues final {
 public:
     [[nodiscard]] bool try_enqueue_normal(
         const EncodedFrame& frame,
-        const recorder::DurableEffectPermit& permit) noexcept;
+        recorder::CommitSeq commit_seq) noexcept;
     [[nodiscard]] bool try_enqueue_cancel(
         const EncodedFrame& frame,
-        const recorder::DurableEffectPermit& permit) noexcept;
+        recorder::CommitSeq commit_seq) noexcept;
 
     [[nodiscard]] bool try_pop_normal(AuthorizedFrame& output) noexcept;
     [[nodiscard]] bool try_pop_cancel(AuthorizedFrame& output) noexcept;
@@ -83,9 +134,6 @@ struct FrameEncodeResult final {
     }
 };
 
-// A connector writes only the native venue payload. The pipeline owns and
-// validates the venue, child, attempt, epoch, generation, and dispatch-class
-// envelope so a connector cannot broaden a durable authorization.
 class IChildFrameEncoder {
 public:
     virtual ~IChildFrameEncoder() = default;
@@ -119,8 +167,6 @@ struct VenueLookup final {
     }
 };
 
-// Startup-only registry. Connector code and queue ownership are immutable once
-// seal() succeeds; no dynamic connector replacement is possible while READY.
 class FixedVenueRegistry final {
 public:
     [[nodiscard]] VenueRegistrationStatus register_venue(
@@ -142,8 +188,6 @@ private:
 struct DispatchPipelinePolicy final {
     std::uint64_t leadership_epoch{};
     std::uint64_t configuration_generation{};
-    recorder::DurabilityDomain required_domain{
-        recorder::DurabilityDomain::HardwarePersistent};
 };
 
 struct DispatchRequestMetadata final {
@@ -167,10 +211,9 @@ enum class DispatchPipelineStatus : std::uint8_t {
     NormalQueueCapacityUnavailable,
     FrameEncodingFailed,
     AuthorizationNotContiguous,
-    DurableBatchCapacityExceeded,
-    RecorderAppendRejected,
-    DurableTokenUnavailable,
-    DurableTokenRejected,
+    CommitIntentCapacityExceeded,
+    CommitRejected,
+    CommitReceiptInvalid,
     RiskCommitRejectedFailStop,
     RouteCommitRejectedFailStop,
     QueueOwnershipInvariantFailStop,
@@ -198,13 +241,10 @@ enum class RemainderAccountingStatus : std::uint8_t {
     RecoveryOnly = 8U,
 };
 
-// A non-empty value means the process must remain fenced and restart through
-// durable replay. The batch is the authority: software commits are deliberately
-// not described as transactional and no in-process rollback is attempted.
 struct DispatchRecoveryRequirement final {
     bool required{};
     bool durable_locator_complete{};
-    std::uint64_t durable_batch_id{};
+    recorder::CommitSeq commit_seq{};
     std::uint64_t producer_sequence{};
     RecoveryCommitPhase applied_phase{RecoveryCommitPhase::None};
     risk::RiskCommitStatus risk_commit_status{
@@ -214,7 +254,7 @@ struct DispatchRecoveryRequirement final {
     Quantity unrouted_remainder{};
     RemainderAccountingStatus remainder_accounting_status{
         RemainderAccountingStatus::NotRequired};
-    recorder::HashChainDigest batch_hash{};
+    recorder::HashChainDigest record_hash{};
 
     constexpr auto operator<=>(
         const DispatchRecoveryRequirement&) const noexcept = default;
@@ -232,8 +272,9 @@ struct DispatchPipelineResult final {
     dataplane::CommitStatus route_commit_status{
         dataplane::CommitStatus::InvalidPlan};
     FrameEncodeStatus encode_status{FrameEncodeStatus::Failed};
-    recorder::AppendStatus append_status{recorder::AppendStatus::InvalidBatch};
-    recorder::DurableToken token{};
+    recorder::CommitStatus commit_status{recorder::CommitStatus::InvalidIntent};
+    recorder::CommitReceipt receipt{};
+    std::uint16_t committed_intent_bytes{};
     std::uint16_t child_count{};
     Quantity unrouted_remainder{};
     RemainderAccountingStatus remainder_accounting_status{
@@ -246,15 +287,14 @@ struct DispatchPipelineResult final {
 };
 
 // Single-owner composition of account/client pre-trade risk, route/venue risk
-// reservation, one durable dispatch batch, and native TX queues. All
-// dependencies are fixed before READY. try_dispatch() is bounded, noexcept,
-// and allocation-free in pipeline-owned code.
+// reservation, synchronous compact commit-before-TX, optional TCA batch export,
+// and native TX queues.
 class DispatchPipeline final {
 public:
     DispatchPipeline(
         risk::RiskKernel& account_risk,
         dataplane::RouteKernel& route_kernel,
-        recorder::IFlightRecorder& recorder,
+        recorder::ICommitLog& commit_log,
         const FixedVenueRegistry& venues,
         DispatchPipelinePolicy policy) noexcept;
 
@@ -269,7 +309,7 @@ public:
         const noexcept;
 
 private:
-    [[nodiscard]] bool build_durable_batch(
+    [[nodiscard]] bool build_tca_batch(
         const risk::RiskDelta& risk_delta,
         const dataplane::RoutePlan& route_plan,
         std::span<const dataplane::BookSlotView> pinned_views,
@@ -278,7 +318,7 @@ private:
         recorder::DurableBatch& batch) const noexcept;
 
     void require_recovery(
-        const recorder::DurableToken& token,
+        const recorder::CommitReceipt& receipt,
         std::uint64_t fallback_producer_sequence,
         RecoveryCommitPhase applied_phase,
         risk::RiskCommitStatus risk_status,
@@ -288,10 +328,9 @@ private:
 
     risk::RiskKernel* account_risk_{};
     dataplane::RouteKernel* route_kernel_{};
-    recorder::IFlightRecorder* recorder_{};
+    recorder::ICommitLog* commit_log_{};
     const FixedVenueRegistry* venues_{};
     DispatchPipelinePolicy policy_{};
-    recorder::CompletionSlot completion_{};
     DispatchRecoveryRequirement recovery_{};
 };
 
@@ -309,8 +348,7 @@ struct TxRecoveryRequirement final {
     bool delivery_ambiguous{};
     bool session_fatal{};
     bool cancel_or_reconcile{};
-    std::uint64_t durable_batch_id{};
-    std::uint64_t producer_sequence{};
+    recorder::CommitSeq commit_seq{};
     std::uint64_t leadership_epoch{};
     std::uint64_t configuration_generation{};
     std::uint32_t venue_id{};
@@ -319,13 +357,8 @@ struct TxRecoveryRequirement final {
     std::uint64_t venue_session_id{};
     std::uint64_t venue_session_epoch{};
     std::uint64_t ownership_generation{};
-    std::uint16_t effect_ordinal{};
     recorder::DurabilityLane lane{recorder::DurabilityLane::Normal};
-    recorder::DurabilityDomain domain{
-        recorder::DurabilityDomain::VolatileSoftwareReference};
     SendResult rejection{SendResult::Sent};
-    recorder::HashChainDigest frame_hash{};
-    recorder::HashChainDigest batch_hash{};
 
     constexpr auto operator<=>(
         const TxRecoveryRequirement&) const noexcept = default;
@@ -340,13 +373,13 @@ struct TxOwnerStatistics final {
     SendResult last_rejection{SendResult::Sent};
 };
 
-// Dedicated pinned owner. run_until_stopped() is an intentional busy loop:
-// it never sleeps, waits on a condition variable, or inserts a timer delay.
+// Dedicated pinned owner. Drains the independent cancel ring ahead of normal
+// orders and sends through a commit-gated order-entry session.
 class TxOwner final {
 public:
     TxOwner(
         VenueTxQueues& queues,
-        TokenGatedOrderEntrySession& session) noexcept;
+        IOrderEntrySession& session) noexcept;
 
     [[nodiscard]] TxPollResult poll_once() noexcept;
     void run_until_stopped(
@@ -367,7 +400,7 @@ private:
         bool cancel) noexcept;
 
     VenueTxQueues* queues_{};
-    TokenGatedOrderEntrySession* session_{};
+    IOrderEntrySession* session_{};
     AuthorizedFrame pending_cancel_{};
     AuthorizedFrame pending_normal_{};
     bool has_pending_cancel_{};

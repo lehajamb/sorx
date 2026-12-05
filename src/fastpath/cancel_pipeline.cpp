@@ -1,5 +1,7 @@
 #include "sorx/fastpath/cancel_pipeline.hpp"
 
+#include "sorx/support/endian_io.hpp"
+
 #include <algorithm>
 #include <array>
 #include <limits>
@@ -7,103 +9,73 @@
 namespace sorx::fastpath {
 namespace {
 
-class CanonicalCancelWriter final {
-public:
-    [[nodiscard]] bool put_u8(const std::uint8_t value) noexcept {
-        return put_byte(static_cast<std::byte>(value));
-    }
+using CancelBatchWriter = support::FixedBufferWriter<1'024U>;
 
-    [[nodiscard]] bool put_u16(const std::uint16_t value) noexcept {
-        const std::array bytes{
-            static_cast<std::byte>((value >> 8U) & 0xffU),
-            static_cast<std::byte>(value & 0xffU),
-        };
-        return put_bytes(bytes);
-    }
-
-    [[nodiscard]] bool put_u32(const std::uint32_t value) noexcept {
-        const std::array bytes{
-            static_cast<std::byte>((value >> 24U) & 0xffU),
-            static_cast<std::byte>((value >> 16U) & 0xffU),
-            static_cast<std::byte>((value >> 8U) & 0xffU),
-            static_cast<std::byte>(value & 0xffU),
-        };
-        return put_bytes(bytes);
-    }
-
-    [[nodiscard]] bool put_u64(const std::uint64_t value) noexcept {
-        std::array<std::byte, 8U> bytes{};
-        for (std::size_t index{}; index < bytes.size(); ++index) {
-            const unsigned shift = static_cast<unsigned>((7U - index) * 8U);
-            bytes[index] = static_cast<std::byte>((value >> shift) & 0xffU);
-        }
-        return put_bytes(bytes);
-    }
-
-    [[nodiscard]] bool put_bytes(const std::span<const std::byte> bytes) noexcept {
-        if (!valid_ || bytes.size() > storage_.size() - size_) {
-            valid_ = false;
-            return false;
-        }
-        std::copy(bytes.begin(), bytes.end(), storage_.begin() + size_);
-        size_ += bytes.size();
-        return true;
-    }
-
-    [[nodiscard]] constexpr bool valid() const noexcept { return valid_; }
-
-    [[nodiscard]] std::span<const std::byte> bytes() const noexcept {
-        return {storage_.data(), size_};
-    }
-
-private:
-    [[nodiscard]] bool put_byte(const std::byte value) noexcept {
-        if (!valid_ || size_ == storage_.size()) {
-            valid_ = false;
-            return false;
-        }
-        storage_[size_++] = value;
-        return true;
-    }
-
-    std::array<std::byte, 1'024U> storage_{};
-    std::size_t size_{0U};
-    bool valid_{true};
-};
-
-[[nodiscard]] bool valid_policy(const DispatchPipelinePolicy policy) noexcept {
-    const bool valid_domain =
-        policy.required_domain == recorder::DurabilityDomain::VolatileSoftwareReference ||
-        policy.required_domain == recorder::DurabilityDomain::HardwarePersistent;
+[[nodiscard]] constexpr bool valid_policy(
+    const DispatchPipelinePolicy policy) noexcept {
     return policy.leadership_epoch != 0U &&
-           policy.configuration_generation != 0U && valid_domain;
+           policy.configuration_generation != 0U;
 }
 
 [[nodiscard]] bool ownership_matches(
     const CancelCommand& command,
     const ActiveChildSnapshot& child) noexcept {
-    return child.valid() && child.account_context_id == command.account_context_id &&
+    return child.valid() &&
+           child.account_context_id == command.account_context_id &&
            child.parent_order_id == command.parent_order_id &&
-           child.child_id == command.child_id && child.venue_id == command.venue_id &&
+           child.child_id == command.child_id &&
+           child.venue_id == command.venue_id &&
            child.ownership_generation == command.expected_ownership_generation &&
            child.venue_session_id == command.expected_venue_session_id &&
            child.venue_session_epoch == command.expected_venue_session_epoch;
 }
 
-[[nodiscard]] bool build_cancel_batch(
+[[nodiscard]] std::size_t encode_cancel_commit_intent(
+    const CancelCommand& command,
+    const ActiveChildSnapshot& child,
+    const EncodedFrame& frame,
+    const CancelRequestMetadata metadata,
+    const DispatchPipelinePolicy policy,
+    const std::span<std::byte> destination) noexcept {
+    if (destination.size() < kCancelCommitIntentBytes) {
+        return 0U;
+    }
+    support::SpanWriter writer{destination.first(kCancelCommitIntentBytes)};
+    if (!writer.u32(kCommitIntentMagic) ||
+        !writer.u8(kCommitIntentVersion) ||
+        !writer.u8(kCancelCommitIntentKind) ||
+        !writer.u8(static_cast<std::uint8_t>(command.kind)) ||
+        !writer.u8(0U) ||
+        !writer.u64(metadata.producer_sequence) ||
+        !writer.u64(policy.leadership_epoch) ||
+        !writer.u64(policy.configuration_generation) ||
+        !writer.u64(command.account_context_id) ||
+        !writer.u64(command.parent_order_id.value()) ||
+        !writer.u64(command.child_id.value()) ||
+        !writer.u32(command.venue_id.value()) ||
+        !writer.u64(frame.dispatch_attempt_id) ||
+        !writer.u64(command.client_request_id) ||
+        !writer.u64(child.ownership_generation) ||
+        !writer.u32(recorder::crc32c(frame.bytes()))) {
+        return 0U;
+    }
+    return writer.position() == kCancelCommitIntentBytes ? kCancelCommitIntentBytes
+                                                         : 0U;
+}
+
+[[nodiscard]] bool build_cancel_tca_batch(
     const CancelCommand& command,
     const ActiveChildSnapshot& child,
     const EncodedFrame& frame,
     const CancelRequestMetadata metadata,
     const DispatchPipelinePolicy policy,
     recorder::DurableBatch& batch) noexcept {
-    CanonicalCancelWriter writer;
+    CancelBatchWriter writer;
     if (!writer.put_u32(0x534f5243U) ||  // "SORC"
         !writer.put_u16(kCancelDispatchRecordVersion) ||
         !writer.put_u64(metadata.producer_sequence) ||
         !writer.put_u64(policy.leadership_epoch) ||
         !writer.put_u64(policy.configuration_generation) ||
-        !writer.put_u8(static_cast<std::uint8_t>(policy.required_domain)) ||
         !writer.put_u64(metadata.fence_time_ns) ||
         !writer.put_u64(command.client_request_id) ||
         !writer.put_u64(command.client_sequence) ||
@@ -297,12 +269,12 @@ const CancelVenueBinding* FixedCancelVenueRegistry::find(
 }
 
 CancelPipeline::CancelPipeline(
-    recorder::IFlightRecorder& flight_recorder,
+    recorder::ICommitLog& commit_log,
     IActiveChildOwnership& ownership,
     BoundedDispatchAttemptSource& attempts,
     const FixedCancelVenueRegistry& venues,
     const DispatchPipelinePolicy policy) noexcept
-    : recorder_(&flight_recorder),
+    : commit_log_(&commit_log),
       ownership_(&ownership),
       attempts_(&attempts),
       venues_(&venues),
@@ -320,7 +292,7 @@ CancelRecoveryRequirement CancelPipeline::recovery_requirement()
 void CancelPipeline::require_recovery(
     const CancelCommand& command,
     const std::uint64_t producer_sequence,
-    const recorder::DurableToken* const token,
+    const recorder::CommitReceipt* const receipt,
     const std::uint64_t dispatch_attempt_id,
     const CancelRecoveryPhase applied_phase) noexcept {
     recovery_.required = true;
@@ -328,9 +300,9 @@ void CancelPipeline::require_recovery(
     recovery_.child_id = command.child_id.value();
     recovery_.dispatch_attempt_id = dispatch_attempt_id;
     recovery_.applied_phase = applied_phase;
-    if (token != nullptr) {
-        recovery_.durable_batch_id = token->batch_id;
-        recovery_.batch_hash = token->batch_hash;
+    if (receipt != nullptr) {
+        recovery_.commit_seq = receipt->commit_seq;
+        recovery_.record_hash = receipt->record_hash;
     }
 }
 
@@ -343,7 +315,7 @@ CancelPipelineResult CancelPipeline::try_cancel(
         result.recovery = recovery_;
         return result;
     }
-    if (!command.valid() || !metadata.valid() || recorder_ == nullptr ||
+    if (!command.valid() || !metadata.valid() || commit_log_ == nullptr ||
         ownership_ == nullptr || attempts_ == nullptr || venues_ == nullptr) {
         result.status = CancelPipelineStatus::InvalidCommand;
         return result;
@@ -437,82 +409,63 @@ CancelPipelineResult CancelPipeline::try_cancel(
         return result;
     }
 
-    recorder::DurableBatch batch{
+    recorder::DurableBatch tca_batch{
         recorder::DurabilityLane::Cancel, metadata.producer_sequence};
-    batch.set_leadership_epoch(policy_.leadership_epoch);
-    batch.set_configuration_generation(policy_.configuration_generation);
-    const recorder::DispatchAuthorization expected_authorization{
-        command.child_id.value(), attempt.attempt_id, 1U};
-    if (!batch.set_dispatch_authorization(expected_authorization) ||
-        !batch.try_add_external_effect_authorization(
-            frame.venue_id,
-            frame.child_id,
-            frame.dispatch_attempt_id,
-            frame.venue_session_id,
-            frame.venue_session_epoch,
-            frame.ownership_generation,
-            static_cast<std::uint8_t>(frame.dispatch_class),
-            frame.bytes()) ||
-        !build_cancel_batch(command, child, frame, metadata, policy_, batch)) {
-        result.status = CancelPipelineStatus::RecorderRejected;
-        return result;
+    const bool capture_tca = commit_log_->captures_tca_batches();
+    if (capture_tca) {
+        tca_batch.set_leadership_epoch(policy_.leadership_epoch);
+        tca_batch.set_configuration_generation(policy_.configuration_generation);
+        if (!tca_batch.set_dispatch_authorization(
+                recorder::DispatchAuthorization{
+                    command.child_id.value(), attempt.attempt_id, 1U}) ||
+            !build_cancel_tca_batch(
+                command, child, frame, metadata, policy_, tca_batch)) {
+            result.status = CancelPipelineStatus::CommitRejected;
+            return result;
+        }
     }
 
-    if (!completion_.reset()) {
-        result.status = CancelPipelineStatus::CompletionMissing;
+    std::array<std::byte, kCancelCommitIntentBytes> intent_storage{};
+    const std::size_t intent_size = encode_cancel_commit_intent(
+        command, child, frame, metadata, policy_, intent_storage);
+    if (intent_size != kCancelCommitIntentBytes) {
+        result.status = CancelPipelineStatus::CommitRejected;
         return result;
     }
-    const recorder::AppendStatus appended = recorder_->try_append(batch, completion_);
-    if (appended != recorder::AppendStatus::Committed) {
-        result.status = appended == recorder::AppendStatus::CompletionSlotBusy
-            ? CancelPipelineStatus::RecorderBusy
-            : CancelPipelineStatus::RecorderRejected;
+    result.committed_intent_bytes = static_cast<std::uint16_t>(intent_size);
+    const std::span<const std::byte> intent_bytes{
+        intent_storage.data(), intent_size};
+
+    result.commit_status = commit_log_->try_commit_sync(
+        recorder::DurabilityLane::Cancel,
+        metadata.producer_sequence,
+        policy_.leadership_epoch,
+        policy_.configuration_generation,
+        intent_bytes,
+        result.receipt);
+    if (result.commit_status != recorder::CommitStatus::Committed) {
+        result.status = CancelPipelineStatus::CommitRejected;
         return result;
     }
-    const auto token = completion_.token();
-    if (!token) {
-        result.status = CancelPipelineStatus::CompletionMissing;
+    if (!static_cast<bool>(result.receipt) ||
+        result.receipt.commit_seq > commit_log_->durable_high_water() ||
+        result.receipt.producer_sequence != metadata.producer_sequence ||
+        result.receipt.leadership_epoch != policy_.leadership_epoch ||
+        result.receipt.configuration_generation != policy_.configuration_generation ||
+        result.receipt.lane != recorder::DurabilityLane::Cancel ||
+        !recorder::verify_commit_receipt(result.receipt, intent_bytes)) {
+        result.status = CancelPipelineStatus::CommitReceiptInvalid;
         require_recovery(
             command,
             metadata.producer_sequence,
-            nullptr,
+            &result.receipt,
             attempt.attempt_id,
             CancelRecoveryPhase::DurableOnly);
         result.recovery = recovery_;
         return result;
     }
-    result.token = *token;
-    if (!static_cast<bool>(result.token) ||
-        result.token.producer_sequence != metadata.producer_sequence ||
-        result.token.leadership_epoch != policy_.leadership_epoch ||
-        result.token.configuration_generation != policy_.configuration_generation ||
-        result.token.lane != recorder::DurabilityLane::Cancel ||
-        result.token.dispatch_authorization != expected_authorization ||
-        !result.token.authorizes_dispatch(
-            command.child_id.value(),
-            attempt.attempt_id,
-            policy_.leadership_epoch,
-            policy_.configuration_generation) ||
-        !result.token.authorizes_external_effect(
-            frame.venue_id,
-            frame.child_id,
-            frame.dispatch_attempt_id,
-            frame.venue_session_id,
-            frame.venue_session_epoch,
-            frame.ownership_generation,
-            static_cast<std::uint8_t>(frame.dispatch_class),
-            frame.bytes()) ||
-        !recorder_->authorizes_external_effect(
-            result.token, policy_.required_domain)) {
-        result.status = CancelPipelineStatus::DurableTokenRejected;
-        require_recovery(
-            command,
-            metadata.producer_sequence,
-            &result.token,
-            attempt.attempt_id,
-            CancelRecoveryPhase::DurableOnly);
-        result.recovery = recovery_;
-        return result;
+    if (capture_tca) {
+        commit_log_->export_tca_batch(result.receipt, tca_batch);
     }
 
     const CancelPendingTransition transition{
@@ -521,7 +474,7 @@ CancelPipelineResult CancelPipeline::try_cancel(
         command.client_sequence,
         command.client_session_epoch,
         attempt.attempt_id,
-        result.token.batch_id,
+        result.receipt.commit_seq,
         policy_.leadership_epoch,
         policy_.configuration_generation,
     };
@@ -532,7 +485,7 @@ CancelPipelineResult CancelPipeline::try_cancel(
         require_recovery(
             command,
             metadata.producer_sequence,
-            &result.token,
+            &result.receipt,
             attempt.attempt_id,
             CancelRecoveryPhase::DurableOnly);
         result.recovery = recovery_;
@@ -543,20 +496,19 @@ CancelPipelineResult CancelPipeline::try_cancel(
         require_recovery(
             command,
             metadata.producer_sequence,
-            &result.token,
+            &result.receipt,
             attempt.attempt_id,
             CancelRecoveryPhase::DurableOnly);
         result.recovery = recovery_;
         return result;
     }
-    const auto permit = result.token.effect_permit(0U);
-    if (!permit ||
-        !venue->cancel_queue->try_enqueue_cancel(frame, *permit)) {
+    if (!venue->cancel_queue->try_enqueue_cancel(
+            frame, result.receipt.commit_seq)) {
         result.status = CancelPipelineStatus::QueueInvariantViolation;
         require_recovery(
             command,
             metadata.producer_sequence,
-            &result.token,
+            &result.receipt,
             attempt.attempt_id,
             CancelRecoveryPhase::OwnershipMarked);
         result.recovery = recovery_;

@@ -48,9 +48,16 @@ using Sha256 = support::Sha256;
 using Writer = support::SpanWriter;
 using Reader = support::SpanReader;
 
-[[nodiscard]] bool token_matches_batch(const recorder::DurableToken& token,
+[[nodiscard]] bool envelope_matches_batch(const recorder::CommitReceipt& receipt,
     const recorder::DurableBatch& batch) noexcept {
-    return recorder::verify_durable_token(token, batch);
+    return receipt && batch.valid() &&
+           receipt.producer_sequence == batch.producer_sequence() &&
+           receipt.leadership_epoch == batch.leadership_epoch() &&
+           receipt.configuration_generation == batch.configuration_generation() &&
+           receipt.lane == batch.lane() &&
+           receipt.chain_hash ==
+               recorder::compute_commit_chain_hash(
+                   receipt.previous_hash, receipt.record_hash);
 }
 
 [[nodiscard]] constexpr bool valid_pending_cancel_shape(
@@ -148,8 +155,6 @@ struct DecodedDispatch final {
     std::uint64_t decision_time_ns{};
     std::uint64_t commit_time_ns{};
     std::uint64_t fence_time_ns{};
-    recorder::DurabilityDomain required_domain{
-        recorder::DurabilityDomain::VolatileSoftwareReference};
     std::uint64_t first_child_id{};
     std::uint64_t first_attempt_id{};
 };
@@ -200,13 +205,12 @@ struct DecodedDispatch final {
     Reader reader{record.payload};
     std::uint32_t magic{};
     std::uint16_t payload_version{};
-    std::uint8_t domain{};
     std::uint8_t intent{};
     if (!reader.u32(magic) || !reader.u16(payload_version) ||
         !reader.u64(decoded.producer_sequence) || !reader.u64(decoded.leadership_epoch) ||
         !reader.u64(decoded.configuration_generation) ||
         !reader.u64(decoded.decision_time_ns) || !reader.u64(decoded.commit_time_ns) ||
-        !reader.u64(decoded.fence_time_ns) || !reader.u8(domain) ||
+        !reader.u64(decoded.fence_time_ns) ||
         !read_risk_command(reader, decoded.command) || !reader.u8(intent) || !reader.done()) {
         return false;
     }
@@ -216,12 +220,11 @@ struct DecodedDispatch final {
         decoded.producer_sequence == 0U || decoded.leadership_epoch == 0U ||
         decoded.configuration_generation == 0U || decoded.decision_time_ns == 0U ||
         decoded.commit_time_ns < decoded.decision_time_ns ||
-        decoded.fence_time_ns == 0U || domain > 1U ||
+        decoded.fence_time_ns == 0U ||
         command.kind != risk::RiskCommandKind::NewOrder ||
         !command.quantity || command.limit_price.units <= 0 || !valid_intent_value(intent)) {
         return false;
     }
-    decoded.required_domain = static_cast<recorder::DurabilityDomain>(domain);
     decoded.route.parent = ParentOrder{
         command.parent_order_id, command.instrument, command.side, command.quantity,
         command.limit_price, static_cast<RoutingIntent>(intent)};
@@ -954,25 +957,37 @@ struct DecodedDispatch final {
     return reader.done();
 }
 
-[[nodiscard]] bool validate_external_effect_envelope(const recorder::DurableToken& token,
+[[nodiscard]] bool verify_receipt_binds_decoded_dispatch(
+    const recorder::CommitReceipt& receipt,
     const DecodedDispatch& decoded) noexcept {
-    if (token.authorization_envelope_version !=
-            recorder::AuthorizationEnvelopeVersion::ExactEffectsV1 ||
-        token.external_effect_authorizations.count != decoded.route.child_count) {
-        return false;
-    }
+    fastpath::DispatchCommitIntent intent{};
+    intent.producer_sequence = decoded.producer_sequence;
+    intent.leadership_epoch = decoded.leadership_epoch;
+    intent.configuration_generation = decoded.configuration_generation;
+    intent.parent_order_id = decoded.route.parent.id.value();
+    intent.account_id = decoded.command.account_id;
+    intent.client_id = decoded.command.client_id;
+    intent.instrument_id = decoded.route.parent.instrument.value();
+    intent.side = decoded.route.parent.side;
+    intent.routing_intent = decoded.route.parent.intent;
+    intent.parent_quantity_units = decoded.route.parent.quantity.units;
+    intent.limit_price_units = decoded.route.parent.limit_price.units;
+    intent.first_child_id = decoded.first_child_id;
+    intent.first_attempt_id = decoded.first_attempt_id;
+    intent.child_count = static_cast<std::uint8_t>(decoded.route.child_count);
     for (std::size_t index{}; index < decoded.route.child_count; ++index) {
         const DecodedChild& child = decoded.children[index];
-        const auto permit = token.effect_permit(index);
-        if (!permit || !permit->authorizes_external_effect(child.reservation.venue.value(),
-                child.reservation.child_order_id.value(), child.reservation.dispatch_attempt_id,
-                child.reservation.venue_session_id, child.reservation.venue_session_epoch,
-                child.reservation.ownership_generation, child.dispatch_class,
-                {child.frame.data(), child.frame_size})) {
-            return false;
-        }
+        intent.children[index] = fastpath::DispatchCommitIntentChild{
+            child.reservation.venue.value(),
+            child.reservation.remaining_quantity.units,
+            recorder::crc32c({child.frame.data(), child.frame_size}),
+        };
     }
-    return true;
+    std::array<std::byte, recorder::kMaximumCommitIntentBytes> storage{};
+    const std::size_t size =
+        fastpath::encode_dispatch_commit_intent(intent, storage);
+    return size != 0U &&
+           recorder::verify_commit_receipt(receipt, {storage.data(), size});
 }
 
 enum class DecodeStatus : std::uint8_t {
@@ -1068,16 +1083,13 @@ struct RecoveryLedger::Impl final {
           risk_clients(alloc_array<risk::RecoveredClientRiskState>(supplied.risk_client_capacity)),
           risk_parents(alloc_array<risk::RecoveredParentRiskState>(supplied.active_parent_capacity)),
           risk_dedupe(alloc_array<risk::RecoveredDedupeRiskState>(supplied.risk_dedupe_capacity)), replayed_through_batch_id(
-              supplied.replay_anchor.through_batch_id), producer_sequence_high_water(
+              supplied.replay_anchor.through_commit_seq), producer_sequence_high_water(
               supplied.replay_anchor.producer_sequence_high_water),
           latest_chain_hash(supplied.replay_anchor.chain_hash) {
-        const bool valid_domain = supplied.required_domain ==
-                recorder::DurabilityDomain::VolatileSoftwareReference ||
-            supplied.required_domain == recorder::DurabilityDomain::HardwarePersistent;
-        const bool empty_anchor = supplied.replay_anchor.through_batch_id == 0U &&
+        const bool empty_anchor = supplied.replay_anchor.through_commit_seq == 0U &&
             supplied.replay_anchor.producer_sequence_high_water == 0U &&
             all_zero(supplied.replay_anchor.chain_hash);
-        const bool nonempty_anchor = supplied.replay_anchor.through_batch_id != 0U &&
+        const bool nonempty_anchor = supplied.replay_anchor.through_commit_seq != 0U &&
             supplied.replay_anchor.producer_sequence_high_water != 0U &&
             !all_zero(supplied.replay_anchor.chain_hash);
         const risk::RiskKernelMetadata risk_metadata = account_risk.metadata();
@@ -1087,7 +1099,7 @@ struct RecoveryLedger::Impl final {
             supplied.risk_dedupe_capacity == 0U || supplied.leadership_epoch == 0U ||
             supplied.configuration_generation == 0U ||
             supplied.candidate_table_generation == 0U ||
-            supplied.risk_generation == 0U || !valid_domain ||
+            supplied.risk_generation == 0U ||
             (!empty_anchor && !nonempty_anchor) || routing.candidate_table_generation() !=
                 supplied.candidate_table_generation ||
             routing.risk_generation() != supplied.risk_generation ||
@@ -1177,13 +1189,13 @@ struct RecoveryLedger::Impl final {
         return configuration.replay_dedupe_capacity;
     }
 
-    void remember_replay(const recorder::DurableToken& token) noexcept {
+    void remember_replay(const recorder::CommitReceipt& receipt) noexcept {
         ReplayEntry& entry = replay[replay_next];
         if (!entry.occupied) {
             ++replay_count;
         }
-        entry = ReplayEntry{true, token.batch_id, token.producer_sequence, token.batch_hash,
-                            token.chain_hash};
+        entry = ReplayEntry{true, receipt.commit_seq, receipt.producer_sequence,
+                            receipt.record_hash, receipt.chain_hash};
         replay_next = (replay_next + 1U) %
                       configuration.replay_dedupe_capacity;
     }
@@ -1222,12 +1234,12 @@ bool RecoveryLedger::fail_stopped() const noexcept {
     return !impl_ || impl_->fail_stopped;
 }
 
-ReplayResult RecoveryLedger::replay_dispatch_batch(const recorder::DurableToken& token,
+ReplayResult RecoveryLedger::replay_dispatch_batch(const recorder::CommitReceipt& receipt,
     const recorder::DurableBatch& batch,
     const fastpath::RecoveryCommitPhase observed_crash_phase) noexcept {
     ReplayResult result;
     result.observed_crash_phase = observed_crash_phase;
-    result.batch_id = token.batch_id;
+    result.commit_seq = receipt.commit_seq;
     const auto fail = [&](const ReplayStatus st) noexcept {
         result.status = st;
         impl_->latch_failure();
@@ -1245,37 +1257,36 @@ ReplayResult RecoveryLedger::replay_dispatch_batch(const recorder::DurableToken&
                               RiskAndRemainderReleased)) {
         return fail(ReplayStatus::InvalidBatch);
     }
-    if (!token_matches_batch(token, batch)) {
+    if (!envelope_matches_batch(receipt, batch)) {
         return fail(ReplayStatus::IntegrityFailure);
     }
-    const std::size_t replayed = impl_->replay_index(token.batch_id);
+    const std::size_t replayed = impl_->replay_index(receipt.commit_seq);
     if (replayed != impl_->configuration.replay_dedupe_capacity) {
         const Impl::ReplayEntry& prior = impl_->replay[replayed];
-        if (prior.batch_hash == token.batch_hash && prior.chain_hash == token.chain_hash &&
-            prior.producer_sequence == token.producer_sequence) {
+        if (prior.batch_hash == receipt.record_hash && prior.chain_hash == receipt.chain_hash &&
+            prior.producer_sequence == receipt.producer_sequence) {
             result.status = ReplayStatus::AlreadyApplied;
             return result;
         }
         return fail(ReplayStatus::DuplicateConflict);
     }
-    if (token.batch_id <= impl_->replayed_through_batch_id) {
-        return fail(ReplayStatus::BatchSequenceRegression);
+    if (receipt.commit_seq <= impl_->replayed_through_batch_id) {
+        return fail(ReplayStatus::CommitSequenceRegression);
     }
-    if (token.producer_sequence <= impl_->producer_sequence_high_water) {
+    if (receipt.producer_sequence <= impl_->producer_sequence_high_water) {
         return fail(ReplayStatus::ProducerSequenceRegression);
     }
-    if (token.previous_hash != impl_->latest_chain_hash) {
+    if (receipt.previous_hash != impl_->latest_chain_hash) {
         return fail(ReplayStatus::ChainDiscontinuity);
     }
-    if (token.leadership_epoch != impl_->configuration.leadership_epoch) {
+    if (receipt.leadership_epoch != impl_->configuration.leadership_epoch) {
         return fail(ReplayStatus::LeadershipEpochMismatch);
     }
-    if (token.configuration_generation != impl_->configuration.configuration_generation) {
+    if (receipt.configuration_generation != impl_->configuration.configuration_generation) {
         return fail(ReplayStatus::ConfigurationMismatch);
     }
-    if (token.domain != impl_->configuration.required_domain ||
-        batch.lane() != recorder::DurabilityLane::Normal) {
-        return fail(ReplayStatus::DomainMismatch);
+    if (batch.lane() != recorder::DurabilityLane::Normal) {
+        return fail(ReplayStatus::InvalidBatch);
     }
 
     DecodedDispatch decoded{};
@@ -1285,17 +1296,22 @@ ReplayResult RecoveryLedger::replay_dispatch_batch(const recorder::DurableToken&
                             ? ReplayStatus::InvalidRecordSet
                             : ReplayStatus::CanonicalDecodeFailed);
     }
-    if (!validate_external_effect_envelope(token, decoded)) {
-        return fail(ReplayStatus::TokenMismatch);
+    if (decoded.producer_sequence != receipt.producer_sequence ||
+        decoded.leadership_epoch != receipt.leadership_epoch ||
+        decoded.configuration_generation != receipt.configuration_generation) {
+        return fail(ReplayStatus::ReceiptMismatch);
+    }
+    const recorder::DispatchAuthorization authorization = batch.dispatch_authorization();
+    if (authorization.first_child_id != decoded.first_child_id ||
+        authorization.first_attempt_id != decoded.first_attempt_id ||
+        authorization.dispatch_count != decoded.route.child_count) {
+        return fail(ReplayStatus::ReceiptMismatch);
+    }
+    if (!verify_receipt_binds_decoded_dispatch(receipt, decoded)) {
+        return fail(ReplayStatus::IntegrityFailure);
     }
     result.parent = decoded.route.parent.id;
     result.child_count = decoded.route.child_count;
-    if (decoded.producer_sequence != token.producer_sequence ||
-        decoded.leadership_epoch != token.leadership_epoch ||
-        decoded.configuration_generation != token.configuration_generation ||
-        decoded.required_domain != impl_->configuration.required_domain) {
-        return fail(ReplayStatus::TokenMismatch);
-    }
     if (decoded.route.candidate_table_generation !=
             impl_->configuration.candidate_table_generation ||
         decoded.route.risk_generation != impl_->configuration.risk_generation ||
@@ -1303,12 +1319,6 @@ ReplayResult RecoveryLedger::replay_dispatch_batch(const recorder::DurableToken&
         decoded.risk_delta.configuration_generation !=
             impl_->configuration.configuration_generation) {
         return fail(ReplayStatus::GenerationMismatch);
-    }
-    const recorder::DispatchAuthorization authorization = batch.dispatch_authorization();
-    if (authorization.first_child_id != decoded.first_child_id ||
-        authorization.first_attempt_id != decoded.first_attempt_id ||
-        authorization.dispatch_count != decoded.route.child_count) {
-        return fail(ReplayStatus::TokenMismatch);
     }
     if (impl_->parent_index(decoded.route.parent.id) !=
             impl_->configuration.active_parent_capacity ||
@@ -1405,10 +1415,10 @@ ReplayResult RecoveryLedger::replay_dispatch_batch(const recorder::DurableToken&
     for (std::size_t index{}; index < decoded.route.child_count; ++index) {
         impl_->update_venue_credit(decoded.route.children[index].venue);
     }
-    impl_->remember_replay(token);
-    impl_->replayed_through_batch_id = token.batch_id;
-    impl_->producer_sequence_high_water = token.producer_sequence;
-    impl_->latest_chain_hash = token.chain_hash;
+    impl_->remember_replay(receipt);
+    impl_->replayed_through_batch_id = receipt.commit_seq;
+    impl_->producer_sequence_high_water = receipt.producer_sequence;
+    impl_->latest_chain_hash = receipt.chain_hash;
     result.status = ReplayStatus::Applied;
     return result;
 }
@@ -1613,7 +1623,7 @@ std::size_t RecoveryLedger::checkpoint_size_required()
     if (!risk_export.exported()) {
         return 0U;
     }
-    constexpr std::size_t header_bytes = 174U;
+    constexpr std::size_t header_bytes = 173U;
     constexpr std::size_t parent_bytes = 32U;
     constexpr std::size_t child_bytes_without_wire = 129U;
     constexpr std::size_t venue_bytes = 44U;
@@ -1721,7 +1731,6 @@ RecoveryLedger::encode_checkpoint(const std::span<std::byte> destination) const 
         !writer.u64(impl_->configuration.configuration_generation) ||
         !writer.u64(impl_->configuration.candidate_table_generation) ||
         !writer.u64(impl_->configuration.risk_generation) ||
-        !writer.u8(static_cast<std::uint8_t>(impl_->configuration.required_domain)) ||
         !writer.u64(impl_->route_kernel->state_generation()) ||
         !writer.u64(identifiers.next_child_order_id) ||
         !writer.u64(identifiers.next_dispatch_attempt_id) ||
@@ -1959,7 +1968,6 @@ CheckpointRestoreResult RecoveryLedger::restore_checkpoint(
     std::uint64_t configuration_generation{};
     std::uint64_t candidate_generation{};
     std::uint64_t risk_generation{};
-    std::uint8_t domain{};
     dataplane::RecoveryKernelState route_state{};
     risk::RiskRecoveryKernelState risk_state{};
     std::uint64_t replayed_through{};
@@ -1976,7 +1984,7 @@ CheckpointRestoreResult RecoveryLedger::restore_checkpoint(
     if (!reader.u32(magic) || !reader.u16(version) || !reader.u16(flags) ||
         !reader.u64(leadership_epoch) || !reader.u64(configuration_generation) ||
         !reader.u64(candidate_generation) || !reader.u64(risk_generation) ||
-        !reader.u8(domain) || !reader.u64(route_state.state_generation) ||
+        !reader.u64(route_state.state_generation) ||
         !reader.u64(route_state.identifiers.next_child_order_id) ||
         !reader.u64(route_state.identifiers.next_dispatch_attempt_id) ||
         !reader.u64(risk_state.risk_generation) ||
@@ -1995,8 +2003,7 @@ CheckpointRestoreResult RecoveryLedger::restore_checkpoint(
     }
     std::copy(chain.begin(), chain.end(), checkpoint_chain.begin());
     if (leadership_epoch != impl_->configuration.leadership_epoch || configuration_generation !=
-            impl_->configuration.configuration_generation ||
-        domain != static_cast<std::uint8_t>(impl_->configuration.required_domain)) {
+            impl_->configuration.configuration_generation) {
         return fail(CheckpointRestoreStatus::ConfigurationMismatch);
     }
     if (candidate_generation != impl_->configuration.candidate_table_generation ||
@@ -2354,7 +2361,7 @@ CheckpointRestoreResult RecoveryLedger::restore_checkpoint(
     impl_->latest_chain_hash = checkpoint_chain;
     impl_->checkpoint_restored = true;
     impl_->ready = true;
-    result.replay_through_batch_id = replayed_through;
+    result.replay_through_commit_seq = replayed_through;
     result.restored_parents = parent_count;
     result.restored_risk_clients = client_count;
     result.restored_risk_dedupe_entries = risk_dedupe_count;
@@ -2392,7 +2399,7 @@ RecoveryMetadata RecoveryLedger::metadata()
     result.checkpoint_restored = impl_->checkpoint_restored;
     result.recovery_only = impl_->route_kernel->recovery_only() ||
                            impl_->risk_kernel->recovery_only();
-    result.replayed_through_batch_id = impl_->replayed_through_batch_id;
+    result.replayed_through_commit_seq = impl_->replayed_through_batch_id;
     result.producer_sequence_high_water = impl_->producer_sequence_high_water;
     result.latest_chain_hash = impl_->latest_chain_hash;
     result.active_parents = impl_->active_parents;

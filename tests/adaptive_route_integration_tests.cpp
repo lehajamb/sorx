@@ -547,7 +547,7 @@ void test_dispatch_record_contains_exact_policy_pin_rank_and_score() {
         accounts,
         clients,
         restricted};
-    recorder::InMemoryMirroredTier0 tier0({32U, 4U, 4U, false});
+    recorder::InMemoryCommitLog commit_log({32U, 4U, 4U, true});
     VenueTxQueues venue_one;
     VenueTxQueues venue_two;
     DeterministicEncoder encoder_one;
@@ -561,12 +561,11 @@ void test_dispatch_record_contains_exact_policy_pin_rank_and_score() {
     DispatchPipeline pipeline(
         risk_kernel,
         kernel,
-        tier0,
+        commit_log,
         registry,
         DispatchPipelinePolicy{
             kLeadershipEpoch,
-            kConfigurationGeneration,
-            recorder::DurabilityDomain::VolatileSoftwareReference});
+            kConfigurationGeneration});
     risk::RiskCommand command{};
     command.kind = risk::RiskCommandKind::NewOrder;
     command.request_id = 1U;
@@ -586,8 +585,9 @@ void test_dispatch_record_contains_exact_policy_pin_rank_and_score() {
     assert(dispatched.dispatched());
 
     recorder::DurableBatch batch;
-    recorder::DurableToken token;
-    assert(tier0.read(dispatched.token.batch_id, batch, token) ==
+    recorder::CommitReceipt receipt;
+    assert(commit_log.read_tca_batch(
+               dispatched.receipt.commit_seq, batch, receipt) ==
            recorder::ReadStatus::Ok);
     const auto record = batch.record(2U);
     assert(record.has_value());
