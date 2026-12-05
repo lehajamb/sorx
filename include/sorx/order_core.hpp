@@ -69,12 +69,34 @@ struct InstrumentRiskLimit final {
     std::uint64_t maximum_open_parents{};
     std::uint64_t maximum_open_children{};
     Quantity maximum_gross_outstanding{};
+
+    [[nodiscard]] static constexpr InstrumentRiskLimit permissive(
+        const InstrumentId id) noexcept {
+        return InstrumentRiskLimit{
+            id,
+            true,
+            Quantity{1'000'000'000ULL},
+            Quantity{1'000'000'000ULL},
+            Notional{1'000'000'000'000'000ULL},
+            Notional{1'000'000'000'000'000ULL},
+            Price{1},
+            Price{1'000'000'000'000LL},
+            1'000'000ULL,
+            1'000'000ULL,
+            Quantity{1'000'000'000ULL},
+        };
+    }
 };
 
 struct VenueRiskLimit final {
     VenueId venue{};
     bool allowed{true};
     Quantity maximum_outstanding{};
+
+    [[nodiscard]] static constexpr VenueRiskLimit permissive(
+        const VenueId id) noexcept {
+        return VenueRiskLimit{id, true, Quantity{1'000'000'000ULL}};
+    }
 };
 
 struct RiskConfiguration final {

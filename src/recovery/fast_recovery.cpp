@@ -23,6 +23,12 @@ inline constexpr std::uint16_t kAdaptiveDispatchRecordVersion = 2U;
 
 // Schema coupling is intentional: a future dispatch-record revision must add
 // an explicit decoder branch instead of being interpreted as v1, v2, or v3.
+enum class LegacyRouteOnlyRecordType : std::uint16_t {
+    ParentCommand = 0x1001U,
+    PinnedRoutingInputs = 0x1002U,
+    RouteAndRiskDecision = 0x1003U,
+    ChildDispatches = 0x1004U,
+};
 static_assert(fastpath::kDispatchRecordVersion == 3U);
 
 [[nodiscard]] constexpr bool all_zero(
@@ -1111,13 +1117,13 @@ enum class DecodeStatus : std::uint8_t {
         records[index] = *record;
     }
     if (records[0].type != static_cast<std::uint16_t>(
-            fastpath::DispatchRecordType::ParentCommand) ||
+            LegacyRouteOnlyRecordType::ParentCommand) ||
         records[1].type != static_cast<std::uint16_t>(
-            fastpath::DispatchRecordType::PinnedRoutingInputs) ||
+            LegacyRouteOnlyRecordType::PinnedRoutingInputs) ||
         records[2].type != static_cast<std::uint16_t>(
-            fastpath::DispatchRecordType::RouteAndRiskDecision) ||
+            LegacyRouteOnlyRecordType::RouteAndRiskDecision) ||
         records[3].type != static_cast<std::uint16_t>(
-            fastpath::DispatchRecordType::ChildDispatches)) {
+            LegacyRouteOnlyRecordType::ChildDispatches)) {
         return DecodeStatus::InvalidRecordSet;
     }
     if (!decode_parent_record(records[0], decoded) ||

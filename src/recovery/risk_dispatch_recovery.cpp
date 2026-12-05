@@ -20,7 +20,7 @@ inline constexpr std::uint16_t kAdaptiveRiskDispatchRecordVersion = 2U;
 
 // Schema coupling is intentional: a future durable-record revision must add
 // an explicit decoder branch instead of being interpreted as v1, v2, or v3.
-static_assert(fastpath::kRiskDispatchRecordVersion == 3U);
+static_assert(fastpath::kDispatchRecordVersion == 3U);
 
 [[nodiscard]] constexpr bool all_zero(
     const std::span<const std::byte> bytes) noexcept {
@@ -246,7 +246,7 @@ struct DecodedRiskDispatch final {
         return false;
     }
     const risk::RiskCommand& command = decoded.command;
-    if (magic != fastpath::kRiskDispatchSchemaMagic ||
+    if (magic != fastpath::kDispatchSchemaMagic ||
         payload_version != dispatch_record_version ||
         decoded.producer_sequence == 0U || decoded.leadership_epoch == 0U ||
         decoded.configuration_generation == 0U ||
@@ -423,7 +423,7 @@ struct DecodedRiskDispatch final {
         return true;
     }
     if ((dispatch_record_version != kAdaptiveRiskDispatchRecordVersion &&
-         dispatch_record_version != fastpath::kRiskDispatchRecordVersion) ||
+         dispatch_record_version != fastpath::kDispatchRecordVersion) ||
         !reader.boolean(release_required) || !reader.u64(release_parent) ||
         !reader.u64(decoded.immediate_remainder_release.units) ||
         !reader.u64(release_notional) || !reader.u8(release_status) ||
@@ -1170,7 +1170,7 @@ struct DecodedRiskDispatch final {
         captured.dispatch_class = dispatch_class;
         std::copy(frame.begin(), frame.end(), captured.frame.begin());
     }
-    if (dispatch_record_version != fastpath::kRiskDispatchRecordVersion) {
+    if (dispatch_record_version != fastpath::kDispatchRecordVersion) {
         if (decoded.route.kernel_state_generation ==
             std::numeric_limits<std::uint64_t>::max()) {
             return false;
@@ -1248,7 +1248,7 @@ struct DecodedRiskDispatch final {
     if (token.authorization_envelope_version !=
             recorder::AuthorizationEnvelopeVersion::ExactEffectsV1 ||
         decoded.dispatch_record_version !=
-            fastpath::kRiskDispatchRecordVersion ||
+            fastpath::kDispatchRecordVersion ||
         token.external_effect_authorizations.count !=
             decoded.route.child_count) {
         return false;
@@ -1298,7 +1298,7 @@ enum class DecodeStatus : std::uint8_t {
                 dispatch_record_version !=
                     kAdaptiveRiskDispatchRecordVersion &&
                 dispatch_record_version !=
-                    fastpath::kRiskDispatchRecordVersion) {
+                    fastpath::kDispatchRecordVersion) {
                 return DecodeStatus::InvalidRecordSet;
             }
         } else if (record->version != dispatch_record_version) {
@@ -1307,15 +1307,15 @@ enum class DecodeStatus : std::uint8_t {
         records[index] = *record;
     }
     if (records[0U].type != static_cast<std::uint16_t>(
-            fastpath::RiskDispatchRecordType::ClientAccountCommand) ||
+            fastpath::DispatchRecordType::ClientAccountCommand) ||
         records[1U].type != static_cast<std::uint16_t>(
-            fastpath::RiskDispatchRecordType::AccountClientRiskDelta) ||
+            fastpath::DispatchRecordType::AccountClientRiskDelta) ||
         records[2U].type != static_cast<std::uint16_t>(
-            fastpath::RiskDispatchRecordType::PinnedRouteInputs) ||
+            fastpath::DispatchRecordType::PinnedRouteInputs) ||
         records[3U].type != static_cast<std::uint16_t>(
-            fastpath::RiskDispatchRecordType::RouteDecision) ||
+            fastpath::DispatchRecordType::RouteDecision) ||
         records[4U].type != static_cast<std::uint16_t>(
-            fastpath::RiskDispatchRecordType::ExactChildFrames)) {
+            fastpath::DispatchRecordType::ExactChildFrames)) {
         return DecodeStatus::InvalidRecordSet;
     }
     decoded.dispatch_record_version = dispatch_record_version;

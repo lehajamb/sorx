@@ -75,7 +75,7 @@ file(WRITE "${SORX_TEST_SOURCE}/main.cpp" [=[
 #include <sorx/appliance/device_config.hpp>
 #include <sorx/dataplane/route_kernel.hpp>
 #include <sorx/fastpath/cancel_pipeline.hpp>
-#include <sorx/fastpath/risk_dispatch_pipeline.hpp>
+#include <sorx/fastpath/dispatch_pipeline.hpp>
 #include <sorx/marketdata/fixed_l3_book.hpp>
 #include <sorx/policy/adaptive_policy.hpp>
 #include <sorx/protocol/session_auth.hpp>
@@ -107,7 +107,7 @@ int main() {
     static_assert(sorx::policy::kMaximumAdaptiveCandidates == 32U);
     static_assert(sorx::recorder::kMaximumDurableBatchBytes == 4'096U);
     static_assert(sorx::fastpath::kDispatchRecordVersion == 3U);
-    static_assert(sorx::fastpath::kRiskDispatchRecordVersion == 3U);
+    static_assert(sorx::fastpath::kDispatchSchemaMagic == 0x53524450U);
     static_assert(sorx::recovery::kRecoveryCheckpointVersion == 2U);
     static_assert(
         sorx::recovery::kRiskDispatchRecoveryCheckpointVersion == 2U);
