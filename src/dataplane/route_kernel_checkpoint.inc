@@ -339,7 +339,7 @@ std::size_t RouteKernel::maximum_saved_state_size() const {
 }
 
 template<class Kernel, class Setup>
-void read_kernel_image(Kernel& k, std::span<const std::byte> bytes, Setup* setup, risk::RiskKernel* account) {
+static void read_kernel_image(Kernel& k, std::span<const std::byte> bytes, Setup* setup, risk::RiskKernel* account) {
     KernelImageReader image{support::SpanReader{bytes}};
     std::uint64_t magic{}, version{}, candidates{}, limits{};
     std::size_t venue_count{};
