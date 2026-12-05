@@ -24,8 +24,7 @@ constexpr std::size_t kRecordHeaderBytes = 8U;
 
 [[nodiscard]] constexpr bool valid_authorization_envelope_version(
     const AuthorizationEnvelopeVersion version) noexcept {
-    return version == AuthorizationEnvelopeVersion::LegacyRangeV0 ||
-           version == AuthorizationEnvelopeVersion::ExactEffectsV1;
+    return version == AuthorizationEnvelopeVersion::ExactEffectsV1;
 }
 
 using support::put_be16;
@@ -120,9 +119,6 @@ void update_authorization_envelope(
     Accumulator& accumulator,
     const AuthorizationEnvelopeVersion version,
     const ExternalEffectAuthorizationList& authorizations) noexcept {
-    if (version == AuthorizationEnvelopeVersion::LegacyRangeV0) {
-        return;
-    }
     const std::array<std::byte, 1U> version_byte{
         static_cast<std::byte>(static_cast<std::uint8_t>(version))};
     accumulator.update(version_byte);
@@ -551,11 +547,7 @@ bool DurableBatch::valid() const noexcept {
         !dispatch_authorization_.valid() ||
         !valid_authorization_envelope_version(
             authorization_envelope_version_) ||
-        (authorization_envelope_version_ ==
-                 AuthorizationEnvelopeVersion::LegacyRangeV0
-             ? external_effect_authorizations_.count != 0U
-             : !external_effect_authorizations_.valid(
-                   dispatch_authorization_)) ||
+        !external_effect_authorizations_.valid(dispatch_authorization_) ||
         record_count_ == 0U ||
         record_count_ > kMaximumDurableRecordsPerBatch ||
         encoded_size_ > encoded_.size()) {
@@ -594,11 +586,7 @@ bool DurableBatch::assign_encoded(
         !dispatch_authorization.valid() ||
         !valid_authorization_envelope_version(
             authorization_envelope_version) ||
-        (authorization_envelope_version ==
-                 AuthorizationEnvelopeVersion::LegacyRangeV0
-             ? external_effect_authorizations.count != 0U
-             : !external_effect_authorizations.valid(
-                   dispatch_authorization)) ||
+        !external_effect_authorizations.valid(dispatch_authorization) ||
         record_count == 0U ||
         record_count > kMaximumDurableRecordsPerBatch ||
         bytes.size() > encoded_.size()) {
@@ -919,11 +907,8 @@ struct InMemoryMirroredTier0::Impl final {
             !left.dispatch_authorization.valid() ||
             !valid_authorization_envelope_version(
                 left.authorization_envelope_version) ||
-            (left.authorization_envelope_version ==
-                     AuthorizationEnvelopeVersion::LegacyRangeV0
-                 ? left.external_effect_authorizations.count != 0U
-                 : !left.external_effect_authorizations.valid(
-                       left.dispatch_authorization)) ||
+            !left.external_effect_authorizations.valid(
+                left.dispatch_authorization) ||
             left.record_count == 0U ||
             left.record_count > kMaximumDurableRecordsPerBatch ||
             left.encoded_size == 0U) {

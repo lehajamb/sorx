@@ -2,7 +2,7 @@
 #undef NDEBUG
 #endif
 
-#include "sorx/recovery/risk_dispatch_recovery.hpp"
+#include "sorx/recovery/recovery_ledger.hpp"
 
 #include "sorx/support/sha256.hpp"
 
@@ -459,43 +459,6 @@ void put_u16(
         std::to_integer<std::uint16_t>(input[offset + 1U]));
 }
 
-[[nodiscard]] std::uint32_t get_u32(
-    const std::span<const std::byte> input,
-    const std::size_t offset) noexcept {
-    assert(offset + 4U <= input.size());
-    return (static_cast<std::uint32_t>(
-                std::to_integer<std::uint8_t>(input[offset])) << 24U) |
-           (static_cast<std::uint32_t>(
-                std::to_integer<std::uint8_t>(input[offset + 1U])) << 16U) |
-           (static_cast<std::uint32_t>(
-                std::to_integer<std::uint8_t>(input[offset + 2U])) << 8U) |
-           static_cast<std::uint32_t>(
-               std::to_integer<std::uint8_t>(input[offset + 3U]));
-}
-
-[[nodiscard]] std::uint64_t get_u64(
-    const std::span<const std::byte> input,
-    const std::size_t offset) noexcept {
-    assert(offset + 8U <= input.size());
-    std::uint64_t value{};
-    for (std::size_t index{}; index < 8U; ++index) {
-        value = (value << 8U) |
-            std::to_integer<std::uint8_t>(input[offset + index]);
-    }
-    return value;
-}
-
-void put_u64(
-    std::span<std::byte> output,
-    std::size_t offset,
-    std::uint64_t value) noexcept;
-
-[[nodiscard]] constexpr std::uint32_t rotate_right(
-    const std::uint32_t value,
-    const unsigned amount) noexcept {
-    return (value >> amount) | (value << (32U - amount));
-}
-
 using TestSha256 = sorx::support::Sha256;
 
 void put_u64(
@@ -577,9 +540,9 @@ struct Producer final {
     DispatchPipeline pipeline;
 };
 
-[[nodiscard]] RiskDispatchRecoveryConfiguration recovery_configuration()
+[[nodiscard]] RecoveryConfiguration recovery_configuration()
     noexcept {
-    RiskDispatchRecoveryConfiguration output{
+    RecoveryConfiguration output{
         16U,
         16U,
         4U,
@@ -591,14 +554,12 @@ struct Producer final {
         kRiskGeneration,
         recorder::DurabilityDomain::VolatileSoftwareReference,
         {}};
-    output.checkpoint_trust_policy =
-        RiskDispatchCheckpointTrustPolicy::ReferenceSelfChecked;
     return output;
 }
 
 struct RecoveryFixture final {
     explicit RecoveryFixture(
-        const RiskDispatchRecoveryConfiguration recovery =
+        const RecoveryConfiguration recovery =
             recovery_configuration())
         : candidates(candidate_table()),
           configuration(route_configuration()),
@@ -625,7 +586,7 @@ struct RecoveryFixture final {
     std::array<risk::ClientRiskConfig, 1U> client_configs;
     std::array<InstrumentId, 0U> restricted{};
     risk::RiskKernel risk_kernel;
-    RiskDispatchRecoveryLedger ledger;
+    RecoveryLedger ledger;
 };
 
 struct CapturedBatch final {
@@ -634,106 +595,6 @@ struct CapturedBatch final {
 };
 
 inline constexpr std::size_t kLegacyV1RiskRecordBytes = 308U;
-
-[[nodiscard]] std::size_t legacy_frame_prefix_size(
-    const std::span<const std::byte> payload) noexcept {
-    if (payload.size() < 2U) {
-        return 0U;
-    }
-    const std::uint16_t count = get_u16(payload, 0U);
-    std::size_t offset = 2U;
-    for (std::size_t index{}; index < count; ++index) {
-        constexpr std::size_t kFixedThroughDispatchClass =
-            4U + (4U * 8U) + 1U;
-        if (payload.size() - offset < kFixedThroughDispatchClass + 1U) {
-            return 0U;
-        }
-        offset += kFixedThroughDispatchClass;
-        const std::size_t wire_size =
-            std::to_integer<std::uint8_t>(payload[offset++]);
-        if (wire_size > dataplane::kInlineWireIdentityBytes ||
-            payload.size() - offset < wire_size + 2U) {
-            return 0U;
-        }
-        offset += wire_size;
-        const std::size_t frame_size = get_u16(payload, offset);
-        offset += 2U;
-        if (frame_size == 0U ||
-            frame_size > fastpath::kMaximumEncodedFrameBytes ||
-            payload.size() - offset < frame_size) {
-            return 0U;
-        }
-        offset += frame_size;
-    }
-    return offset;
-}
-
-[[nodiscard]] bool make_legacy_unapplied_pinned_payload(
-    const std::span<const std::byte> input,
-    const std::span<std::byte> output,
-    std::size_t& output_size) noexcept {
-    std::size_t source_offset{};
-    std::size_t destination_offset{};
-    const auto copy_bytes = [&](const std::size_t count) noexcept {
-        if (count > input.size() - source_offset ||
-            count > output.size() - destination_offset) {
-            return false;
-        }
-        std::copy_n(
-            input.begin() + source_offset,
-            count,
-            output.begin() + destination_offset);
-        source_offset += count;
-        destination_offset += count;
-        return true;
-    };
-    if (input.size() < 2U) {
-        return false;
-    }
-    const std::uint16_t pin_count = get_u16(input, 0U);
-    if (pin_count == 0U || !copy_bytes(2U)) {
-        return false;
-    }
-    for (std::size_t index{}; index < pin_count; ++index) {
-        if (!copy_bytes(12U) || source_offset >= input.size()) {
-            return false;
-        }
-        const std::uint8_t has_version =
-            std::to_integer<std::uint8_t>(input[source_offset]);
-        if (has_version > 1U || !copy_bytes(1U) ||
-            (has_version != 0U && !copy_bytes(48U)) ||
-            !copy_bytes(44U) || source_offset >= input.size() ||
-            input[source_offset] != std::byte{}) {
-            return false;
-        }
-        ++source_offset;  // v1 had no adaptive-overlay byte.
-        if (source_offset >= input.size()) {
-            return false;
-        }
-        const std::uint8_t view_present =
-            std::to_integer<std::uint8_t>(input[source_offset]);
-        if (view_present > 1U || !copy_bytes(1U)) {
-            return false;
-        }
-        if (view_present == 0U) {
-            continue;
-        }
-        if (input.size() - source_offset < 92U) {
-            return false;
-        }
-        const std::uint8_t has_book =
-            std::to_integer<std::uint8_t>(input[source_offset + 88U]);
-        if (has_book > 1U || !copy_bytes(92U) ||
-            (has_book != 0U && !copy_bytes(83U))) {
-            return false;
-        }
-    }
-    if (!copy_bytes(input.size() - source_offset)) {
-        return false;
-    }
-    output_size = destination_offset;
-    return true;
-}
 
 void assert_recovered(const RecoveryFixture& fixture);
 
@@ -762,63 +623,6 @@ void assert_recovered(const RecoveryFixture& fixture);
     assert(producer.tier0.read(
                dispatched.token.batch_id, captured.batch, captured.token) ==
            recorder::ReadStatus::Ok);
-    return captured;
-}
-
-[[nodiscard]] CapturedBatch make_legacy_batch(
-    const CapturedBatch& source,
-    const std::uint16_t version) {
-    assert(version == 1U || version == 2U);
-    recorder::DurableBatch legacy(
-        source.batch.lane(), source.batch.producer_sequence());
-    legacy.set_leadership_epoch(source.batch.leadership_epoch());
-    legacy.set_configuration_generation(
-        source.batch.configuration_generation());
-    assert(legacy.set_dispatch_authorization(
-        source.batch.dispatch_authorization()));
-    assert(legacy.set_authorization_envelope_version(
-        recorder::AuthorizationEnvelopeVersion::LegacyRangeV0));
-
-    std::array<std::byte, recorder::kMaximumDurableBatchBytes> command_bytes{};
-    std::array<std::byte, recorder::kMaximumDurableBatchBytes> pinned_bytes{};
-    std::size_t pinned_size{};
-    for (std::size_t index{}; index < source.batch.record_count(); ++index) {
-        const auto record = source.batch.record(index);
-        assert(record.has_value());
-        std::span<const std::byte> payload = record->payload;
-        if (index == 0U) {
-            assert(payload.size() <= command_bytes.size() &&
-                   payload.size() >= 6U);
-            std::copy(payload.begin(), payload.end(), command_bytes.begin());
-            put_u16(
-                command_bytes,
-                4U,
-                version);
-            payload = {command_bytes.data(), payload.size()};
-        } else if (index == 1U && version == 1U) {
-            assert(payload.size() > kLegacyV1RiskRecordBytes);
-            payload = payload.first(kLegacyV1RiskRecordBytes);
-        } else if (index == 2U && version == 1U) {
-            assert(make_legacy_unapplied_pinned_payload(
-                payload, pinned_bytes, pinned_size));
-            assert(pinned_size + 2U == payload.size());
-            payload = {pinned_bytes.data(), pinned_size};
-        } else if (index == 4U) {
-            const std::size_t prefix = legacy_frame_prefix_size(payload);
-            assert(prefix != 0U && prefix < payload.size());
-            payload = payload.first(prefix);
-        }
-        assert(legacy.try_append_record(record->type, version, payload));
-    }
-    recorder::InMemoryMirroredTier0 tier0({8U, 1U, 1U, false});
-    recorder::CompletionSlot completion;
-    assert(tier0.try_append(legacy, completion) ==
-           recorder::AppendStatus::Committed);
-    CapturedBatch captured;
-    assert(tier0.read(1U, captured.batch, captured.token) ==
-           recorder::ReadStatus::Ok);
-    assert(captured.token.authorization_envelope_version ==
-           recorder::AuthorizationEnvelopeVersion::LegacyRangeV0);
     return captured;
 }
 
@@ -932,156 +736,6 @@ void finalize_checkpoint(std::vector<std::byte>& checkpoint) noexcept {
         recorder::crc32c({checkpoint.data(), crc_offset}));
 }
 
-class PinnedCheckpointProvenanceVerifier final
-    : public IRiskDispatchCheckpointProvenanceVerifier {
-public:
-    explicit PinnedCheckpointProvenanceVerifier(
-        const std::span<const std::byte> checkpoint) noexcept
-        : encoded_size_(checkpoint.size()),
-          crc32c_(get_u32(checkpoint, checkpoint.size() - 4U)) {
-        constexpr std::size_t kCheckpointHashBytes = 32U;
-        constexpr std::size_t kCheckpointFooterBytes = 36U;
-        assert(checkpoint.size() >= kCheckpointFooterBytes);
-        std::copy_n(
-            checkpoint.end() - kCheckpointFooterBytes,
-            kCheckpointHashBytes,
-            checkpoint_hash_.begin());
-    }
-
-    [[nodiscard]] bool verify_checkpoint(
-        const std::span<const std::byte> encoded_checkpoint,
-        const RiskDispatchCheckpointProvenanceContext& context)
-        const noexcept override {
-        return encoded_checkpoint.size() == encoded_size_ &&
-               get_u32(encoded_checkpoint, encoded_checkpoint.size() - 4U) ==
-                   crc32c_ &&
-               context.checkpoint_hash == checkpoint_hash_ &&
-               context.expected_leadership_epoch == kLeadershipEpoch &&
-               context.expected_configuration_generation ==
-                   kConfigurationGeneration &&
-               context.expected_domain ==
-                   recorder::DurabilityDomain::
-                       VolatileSoftwareReference;
-    }
-
-private:
-    std::size_t encoded_size_{};
-    std::uint32_t crc32c_{};
-    recorder::HashChainDigest checkpoint_hash_{};
-};
-
-[[nodiscard]] std::vector<std::byte> make_legacy_checkpoint_v1(
-    const std::span<const std::byte> current,
-    const bool force_cancel_pending = false) {
-    constexpr std::size_t kHeaderBytes = 174U;
-    constexpr std::size_t kFooterBytes = 36U;
-    constexpr std::size_t kParentBytes = 32U;
-    constexpr std::size_t kLegacyChildBytes = 64U;
-    assert(current.size() >= kHeaderBytes + kFooterBytes);
-    assert(get_u16(current, 4U) ==
-           kRiskDispatchRecoveryCheckpointVersion);
-    const std::size_t current_hash_offset = current.size() - kFooterBytes;
-    {
-        TestSha256 current_sha;
-        current_sha.update(current.first(current_hash_offset));
-        const recorder::HashChainDigest expected = current_sha.finish();
-        assert(std::equal(
-            expected.begin(),
-            expected.end(),
-            current.begin() + current_hash_offset));
-        assert(recorder::crc32c(current.first(current.size() - 4U)) ==
-               get_u32(current, current.size() - 4U));
-    }
-    const std::uint32_t parent_count = get_u32(current, 146U);
-    std::vector<std::byte> legacy(current.size());
-    std::copy_n(current.begin(), kHeaderBytes, legacy.begin());
-    put_u16(
-        legacy,
-        4U,
-        kRiskDispatchRecoveryMinimumCheckpointVersion);
-    std::size_t source_offset = kHeaderBytes;
-    std::size_t destination_offset = kHeaderBytes;
-    for (std::size_t parent_index{}; parent_index < parent_count;
-         ++parent_index) {
-        assert(current_hash_offset - source_offset >= kParentBytes);
-        const std::uint16_t child_count =
-            get_u16(current, source_offset + 14U);
-        assert(child_count != 0U);
-        std::copy_n(
-            current.begin() + source_offset,
-            kParentBytes,
-            legacy.begin() + destination_offset);
-        source_offset += kParentBytes;
-        destination_offset += kParentBytes;
-        for (std::size_t child_index{}; child_index < child_count;
-             ++child_index) {
-            assert(current_hash_offset - source_offset >= 130U);
-            const std::uint64_t child = get_u64(current, source_offset);
-            const std::uint64_t attempt = get_u64(current, source_offset + 8U);
-            const std::uint64_t last = get_u64(current, source_offset + 16U);
-            const std::uint32_t venue = get_u32(current, source_offset + 24U);
-            const std::uint64_t session = get_u64(current, source_offset + 28U);
-            const std::uint64_t session_epoch =
-                get_u64(current, source_offset + 36U);
-            const std::uint64_t ownership =
-                get_u64(current, source_offset + 44U);
-            const std::size_t wire_size =
-                std::to_integer<std::uint8_t>(current[source_offset + 52U]);
-            assert(child != 0U && attempt != 0U && last == attempt &&
-                   venue != 0U && session != 0U && session_epoch != 0U &&
-                   ownership != 0U && wire_size != 0U &&
-                   wire_size <= dataplane::kInlineWireIdentityBytes);
-            const std::size_t accounting_offset =
-                source_offset + 53U + wire_size;
-            constexpr std::size_t kAccountingAndFlagsBytes = 44U;
-            constexpr std::size_t kPendingTupleBytes = 32U;
-            assert(current_hash_offset - accounting_offset >=
-                   kAccountingAndFlagsBytes + kPendingTupleBytes);
-            assert(current[accounting_offset +
-                           kAccountingAndFlagsBytes - 1U] == std::byte{});
-            put_u64(legacy, destination_offset, child);
-            put_u64(legacy, destination_offset + 8U, attempt);
-            put_u32(legacy, destination_offset + 16U, venue);
-            std::copy_n(
-                current.begin() + accounting_offset,
-                kAccountingAndFlagsBytes,
-                legacy.begin() + destination_offset + 20U);
-            if (force_cancel_pending && parent_index == 0U &&
-                child_index == 0U) {
-                legacy[destination_offset + kLegacyChildBytes - 1U] =
-                    std::byte{1U};
-            }
-            destination_offset += kLegacyChildBytes;
-            source_offset = accounting_offset +
-                kAccountingAndFlagsBytes + kPendingTupleBytes;
-        }
-    }
-    assert(source_offset <= current_hash_offset);
-    const std::size_t tail_size = current_hash_offset - source_offset;
-    std::copy_n(
-        current.begin() + source_offset,
-        tail_size,
-        legacy.begin() + destination_offset);
-    destination_offset += tail_size;
-    legacy.resize(destination_offset + kFooterBytes);
-    finalize_checkpoint(legacy);
-    {
-        const std::size_t legacy_hash_offset = legacy.size() - kFooterBytes;
-        TestSha256 legacy_sha;
-        legacy_sha.update(
-            {legacy.data(), legacy_hash_offset});
-        const recorder::HashChainDigest expected = legacy_sha.finish();
-        assert(std::equal(
-            expected.begin(),
-            expected.end(),
-            legacy.begin() + legacy_hash_offset));
-        assert(recorder::crc32c(
-                   {legacy.data(), legacy.size() - 4U}) ==
-               get_u32(legacy, legacy.size() - 4U));
-    }
-    return legacy;
-}
-
 void test_adaptive_overlay_record_replay() {
     const CapturedBatch adaptive = produce(false, true);
     RecoveryFixture fixture;
@@ -1089,7 +743,7 @@ void test_adaptive_overlay_record_replay() {
         adaptive.token,
         adaptive.batch,
         RecoveryCommitPhase::DurableOnly);
-    assert(result.status == RiskDispatchReplayStatus::Applied);
+    assert(result.status == ReplayStatus::Applied);
     assert_recovered(fixture);
 
     const CapturedBatch excluded = produce(false, true, true);
@@ -1099,7 +753,7 @@ void test_adaptive_overlay_record_replay() {
             excluded.token,
             excluded.batch,
             RecoveryCommitPhase::DurableOnly);
-    assert(excluded_result.status == RiskDispatchReplayStatus::Applied);
+    assert(excluded_result.status == ReplayStatus::Applied);
     assert(excluded_result.child_count == 1U);
     assert(excluded_fixture.risk_kernel.client_counters(kClient)
                .open_quantity == Quantity{6U});
@@ -1107,115 +761,21 @@ void test_adaptive_overlay_record_replay() {
                .gross_outstanding == Quantity{6U});
 }
 
-void test_legacy_record_migration_and_effect_binding(
+void test_effect_binding_rejects_wrong_session(
     const CapturedBatch& captured) {
-    const CapturedBatch legacy_v1 = make_legacy_batch(captured, 1U);
-    const std::array phases{
-        RecoveryCommitPhase::DurableOnly,
-        RecoveryCommitPhase::RiskCommitted,
-        RecoveryCommitPhase::RiskAndRouteCommitted};
-    for (const RecoveryCommitPhase phase : phases) {
-        RecoveryFixture fixture;
-        std::size_t allocations{};
-        RiskDispatchReplayResult result;
-        {
-            allocation_probe::Scope scope;
-            result = fixture.ledger.replay_dispatch_batch(
-                legacy_v1.token, legacy_v1.batch, phase);
-            allocations = scope.allocations();
-        }
-        assert(allocations == 0U);
-        assert(result.status == RiskDispatchReplayStatus::Applied);
-        // v1 durably reserved all 12 units but did not describe the release.
-        // Migration derives the authenticated IOC remainder from 0x1204 and
-        // repairs the historical two-unit phantom reservation.
-        assert_recovered(fixture);
-    }
-
-    {
-        RecoveryFixture fixture;
-        assert(fixture.ledger.replay_dispatch_batch(
-                   legacy_v1.token,
-                   legacy_v1.batch,
-                   RecoveryCommitPhase::DurableOnly)
-                   .status == RiskDispatchReplayStatus::Applied);
-        const auto authorization = legacy_v1.token.dispatch_authorization;
-        assert(fixture.ledger.apply_recovered_fill(
-                   ParentOrderId{1U},
-                   ChildOrderId{authorization.first_child_id},
-                   authorization.first_attempt_id,
-                   Quantity{4U})
-                   .status == RiskDispatchAccountingStatus::Applied);
-        assert(fixture.ledger.apply_recovered_fill(
-                   ParentOrderId{1U},
-                   ChildOrderId{authorization.first_child_id + 1U},
-                   authorization.first_attempt_id + 1U,
-                   Quantity{6U})
-                   .status == RiskDispatchAccountingStatus::Applied);
-        assert(fixture.risk_kernel.metadata().active_parents == 0U);
-        assert(fixture.route_kernel.active_parent_count() == 0U);
-        assert(fixture.risk_kernel.client_counters(kClient).open_quantity ==
-               Quantity{});
-        assert(fixture.route_kernel.instrument_counters(kInstrument)
-                   .gross_outstanding == Quantity{});
-    }
-
-    const CapturedBatch adaptive = produce(false, true);
-    const CapturedBatch legacy_v2 = make_legacy_batch(adaptive, 2U);
-    {
-        RecoveryFixture fixture;
-        assert(fixture.ledger.replay_dispatch_batch(
-                   legacy_v2.token,
-                   legacy_v2.batch,
-                   RecoveryCommitPhase::DurableOnly)
-                   .status == RiskDispatchReplayStatus::Applied);
-        assert_recovered(fixture);
-    }
-
     const CapturedBatch wrong_session = reauthorize_batch(
         captured,
         recorder::AuthorizationEnvelopeVersion::ExactEffectsV1,
         true);
-    {
-        RecoveryFixture fixture;
-        assert(fixture.ledger.replay_dispatch_batch(
-                   wrong_session.token,
-                   wrong_session.batch,
-                   RecoveryCommitPhase::DurableOnly)
-                   .status == RiskDispatchReplayStatus::TokenMismatch);
-        assert(fixture.ledger.fail_stopped());
-        assert(fixture.risk_kernel.metadata().active_parents == 0U);
-        assert(fixture.route_kernel.active_parent_count() == 0U);
-    }
-
-    const CapturedBatch legacy_envelope_v3 = reauthorize_batch(
-        captured, recorder::AuthorizationEnvelopeVersion::LegacyRangeV0);
-    {
-        RecoveryFixture fixture;
-        assert(fixture.ledger.replay_dispatch_batch(
-                   legacy_envelope_v3.token,
-                   legacy_envelope_v3.batch,
-                   RecoveryCommitPhase::DurableOnly)
-                   .status == RiskDispatchReplayStatus::TokenMismatch);
-        assert(fixture.risk_kernel.metadata().active_parents == 0U);
-        assert(fixture.route_kernel.active_parent_count() == 0U);
-    }
-
-    const CapturedBatch exact_envelope_v1 = reauthorize_batch(
-        legacy_v1,
-        recorder::AuthorizationEnvelopeVersion::ExactEffectsV1,
-        false,
-        &captured);
-    {
-        RecoveryFixture fixture;
-        assert(fixture.ledger.replay_dispatch_batch(
-                   exact_envelope_v1.token,
-                   exact_envelope_v1.batch,
-                   RecoveryCommitPhase::DurableOnly)
-                   .status == RiskDispatchReplayStatus::TokenMismatch);
-        assert(fixture.risk_kernel.metadata().active_parents == 0U);
-        assert(fixture.route_kernel.active_parent_count() == 0U);
-    }
+    RecoveryFixture fixture;
+    assert(fixture.ledger.replay_dispatch_batch(
+               wrong_session.token,
+               wrong_session.batch,
+               RecoveryCommitPhase::DurableOnly)
+               .status == ReplayStatus::TokenMismatch);
+    assert(fixture.ledger.fail_stopped());
+    assert(fixture.risk_kernel.metadata().active_parents == 0U);
+    assert(fixture.route_kernel.active_parent_count() == 0U);
 }
 
 void test_duplicate_conflict(
@@ -1233,7 +793,7 @@ void test_duplicate_conflict(
         conflict.token,
         conflict.batch,
         RecoveryCommitPhase::DurableOnly);
-    assert(result.status == RiskDispatchReplayStatus::DuplicateConflict);
+    assert(result.status == ReplayStatus::DuplicateConflict);
     assert(fixture.ledger.fail_stopped());
     assert(fixture.risk_kernel.client_counters(kClient).open_quantity ==
            Quantity{10U});
@@ -1263,7 +823,7 @@ void test_all_crash_phases_and_exactly_once(const CapturedBatch& captured) {
     for (const RecoveryCommitPhase phase : phases) {
         RecoveryFixture fixture;
         std::size_t allocations{};
-        RiskDispatchReplayResult replayed;
+        ReplayResult replayed;
         {
             allocation_probe::Scope scope;
             replayed = fixture.ledger.replay_dispatch_batch(
@@ -1271,15 +831,15 @@ void test_all_crash_phases_and_exactly_once(const CapturedBatch& captured) {
             allocations = scope.allocations();
         }
         assert(allocations == 0U);
-        assert(replayed.status == RiskDispatchReplayStatus::Applied);
+        assert(replayed.status == ReplayStatus::Applied);
         assert(replayed.observed_crash_phase == phase);
         assert(replayed.child_count == 2U);
         assert_recovered(fixture);
         const auto before = fixture.ledger.metadata();
-        const RiskDispatchReplayResult duplicate =
+        const ReplayResult duplicate =
             fixture.ledger.replay_dispatch_batch(
                 captured.token, captured.batch, phase);
-        assert(duplicate.status == RiskDispatchReplayStatus::AlreadyApplied);
+        assert(duplicate.status == ReplayStatus::AlreadyApplied);
         assert(fixture.ledger.metadata().active_parents ==
                before.active_parents);
         assert(fixture.risk_kernel.client_counters(kClient).open_quantity ==
@@ -1295,7 +855,7 @@ void test_integrity_and_missing_record_fail_closed(
         tampered.payload_crc32c ^= 1U;
         const auto result = fixture.ledger.replay_dispatch_batch(
             tampered, captured.batch, RecoveryCommitPhase::DurableOnly);
-        assert(result.status == RiskDispatchReplayStatus::IntegrityFailure);
+        assert(result.status == ReplayStatus::IntegrityFailure);
         assert(fixture.ledger.fail_stopped());
         assert(fixture.risk_kernel.metadata().active_parents == 0U);
         assert(fixture.route_kernel.active_parent_count() == 0U);
@@ -1309,8 +869,7 @@ void test_integrity_and_missing_record_fail_closed(
             captured.batch.configuration_generation());
         assert(incomplete.set_dispatch_authorization(
             captured.batch.dispatch_authorization()));
-        assert(incomplete.set_authorization_envelope_version(
-            recorder::AuthorizationEnvelopeVersion::LegacyRangeV0));
+        assert(add_source_frame_authorizations(incomplete, captured, false));
         for (std::size_t index{}; index < 4U; ++index) {
             const auto record = captured.batch.record(index);
             assert(record.has_value());
@@ -1326,7 +885,7 @@ void test_integrity_and_missing_record_fail_closed(
         RecoveryFixture fixture;
         const auto result = fixture.ledger.replay_dispatch_batch(
             *token, incomplete, RecoveryCommitPhase::DurableOnly);
-        assert(result.status == RiskDispatchReplayStatus::InvalidRecordSet);
+        assert(result.status == ReplayStatus::InvalidRecordSet);
         assert(fixture.ledger.fail_stopped());
     }
     {
@@ -1339,8 +898,8 @@ void test_integrity_and_missing_record_fail_closed(
             captured.batch.configuration_generation());
         assert(semantically_corrupt.set_dispatch_authorization(
             captured.batch.dispatch_authorization()));
-        assert(semantically_corrupt.set_authorization_envelope_version(
-            recorder::AuthorizationEnvelopeVersion::LegacyRangeV0));
+        assert(add_source_frame_authorizations(
+            semantically_corrupt, captured, false));
         for (std::size_t index{}; index < 5U; ++index) {
             const auto record = captured.batch.record(index);
             assert(record.has_value());
@@ -1373,7 +932,7 @@ void test_integrity_and_missing_record_fail_closed(
             semantically_corrupt,
             RecoveryCommitPhase::DurableOnly);
         assert(result.status ==
-               RiskDispatchReplayStatus::CanonicalDecodeFailed);
+               ReplayStatus::CanonicalDecodeFailed);
         assert(fixture.ledger.fail_stopped());
         assert(fixture.risk_kernel.metadata().active_parents == 0U);
         assert(fixture.route_kernel.active_parent_count() == 0U);
@@ -1384,7 +943,7 @@ void test_integrity_and_missing_record_fail_closed(
             captured.token,
             captured.batch,
             static_cast<RecoveryCommitPhase>(255U));
-        assert(result.status == RiskDispatchReplayStatus::InvalidBatch);
+        assert(result.status == ReplayStatus::InvalidBatch);
         assert(fixture.ledger.fail_stopped());
         assert(fixture.risk_kernel.metadata().active_parents == 0U);
         assert(fixture.route_kernel.active_parent_count() == 0U);
@@ -1405,7 +964,7 @@ void test_checkpoint_second_crash_and_accounting(
                ChildOrderId{authorization.first_child_id},
                authorization.first_attempt_id,
                Quantity{2U})
-               .status == RiskDispatchAccountingStatus::Applied);
+               .status == recovery::RecoveryAccountingStatus::Applied);
     assert(first.risk_kernel.client_counters(kClient).open_quantity ==
            Quantity{8U});
     constexpr std::uint64_t cancel_attempt_id = 1'000U;
@@ -1420,31 +979,31 @@ void test_checkpoint_second_crash_and_accounting(
                cancel_request_id,
                cancel_client_sequence,
                cancel_session_epoch)
-               .status == RiskDispatchAccountingStatus::Applied);
+               .status == recovery::RecoveryAccountingStatus::Applied);
 
     const std::size_t required = first.ledger.checkpoint_size_required();
     assert(required != 0U);
     std::vector<std::byte> checkpoint(required);
     std::size_t allocations{};
-    RiskDispatchCheckpointEncodeResult encoded;
+    CheckpointEncodeResult encoded;
     {
         allocation_probe::Scope scope;
         encoded = first.ledger.encode_checkpoint(checkpoint);
         allocations = scope.allocations();
     }
     assert(allocations == 0U);
-    assert(encoded.status == RiskDispatchCheckpointEncodeStatus::Encoded);
+    assert(encoded.status == CheckpointEncodeStatus::Encoded);
     assert(encoded.encoded_size == checkpoint.size());
 
     RecoveryFixture second;
-    RiskDispatchCheckpointRestoreResult restored;
+    CheckpointRestoreResult restored;
     {
         allocation_probe::Scope scope;
         restored = second.ledger.restore_checkpoint(checkpoint);
         allocations = scope.allocations();
     }
     assert(allocations == 0U);
-    assert(restored.status == RiskDispatchCheckpointRestoreStatus::Restored);
+    assert(restored.status == CheckpointRestoreStatus::Restored);
     assert(restored.restored_parents == 1U);
     assert(second.risk_kernel.client_counters(kClient).open_quantity ==
            Quantity{8U});
@@ -1471,15 +1030,15 @@ void test_checkpoint_second_crash_and_accounting(
                cancel_request_id,
                cancel_client_sequence,
                cancel_session_epoch)
-               .status == RiskDispatchAccountingStatus::AlreadyApplied);
+               .status == recovery::RecoveryAccountingStatus::AlreadyApplied);
     assert(second.ledger.replay_dispatch_batch(
                captured.token,
                captured.batch,
                RecoveryCommitPhase::DurableOnly)
-               .status == RiskDispatchReplayStatus::AlreadyApplied);
+               .status == ReplayStatus::AlreadyApplied);
 
-    RiskDispatchAccountingResult filled;
-    RiskDispatchAccountingResult reconciled;
+    RecoveryAccountingResult filled;
+    RecoveryAccountingResult reconciled;
     {
         allocation_probe::Scope scope;
         filled = second.ledger.apply_recovered_fill(
@@ -1495,8 +1054,8 @@ void test_checkpoint_second_crash_and_accounting(
         allocations = scope.allocations();
     }
     assert(allocations == 0U);
-    assert(filled.status == RiskDispatchAccountingStatus::Applied);
-    assert(reconciled.status == RiskDispatchAccountingStatus::Applied);
+    assert(filled.status == recovery::RecoveryAccountingStatus::Applied);
+    assert(reconciled.status == recovery::RecoveryAccountingStatus::Applied);
     assert(second.ledger.metadata().unreconciled_children == 0U);
     assert(second.ledger.complete_reconciliation());
     assert(!second.risk_kernel.recovery_only());
@@ -1516,169 +1075,44 @@ void test_checkpoint_second_crash_and_accounting(
     corrupt[20U] ^= std::byte{1U};
     RecoveryFixture corrupt_target;
     assert(corrupt_target.ledger.restore_checkpoint(corrupt).status ==
-           RiskDispatchCheckpointRestoreStatus::IntegrityFailure);
+           CheckpointRestoreStatus::IntegrityFailure);
     assert(corrupt_target.ledger.fail_stopped());
 }
 
-void test_checkpoint_external_provenance_gate(
+void test_checkpoint_version_mismatch_fails_closed(
     const CapturedBatch& captured) {
     RecoveryFixture source;
     assert(source.ledger.replay_dispatch_batch(
                captured.token,
                captured.batch,
                RecoveryCommitPhase::DurableOnly)
-               .status == RiskDispatchReplayStatus::Applied);
+               .status == ReplayStatus::Applied);
     std::vector<std::byte> checkpoint(
         source.ledger.checkpoint_size_required());
     assert(source.ledger.encode_checkpoint(checkpoint).status ==
-           RiskDispatchCheckpointEncodeStatus::Encoded);
+           CheckpointEncodeStatus::Encoded);
+    assert(get_u16(checkpoint, 4U) == kRecoveryCheckpointVersion);
 
-    const PinnedCheckpointProvenanceVerifier verifier(checkpoint);
-    RiskDispatchRecoveryConfiguration verified_configuration =
-        recovery_configuration();
-    verified_configuration.checkpoint_trust_policy =
-        RiskDispatchCheckpointTrustPolicy::RequireExternalProvenance;
-    verified_configuration.checkpoint_provenance_verifier = &verifier;
-    RecoveryFixture verified(verified_configuration);
-    std::size_t allocations{};
-    RiskDispatchCheckpointRestoreResult result;
-    {
-        allocation_probe::Scope scope;
-        result = verified.ledger.restore_checkpoint(checkpoint);
-        allocations = scope.allocations();
-    }
-    assert(allocations == 0U);
-    assert(result.status == RiskDispatchCheckpointRestoreStatus::Restored);
-
-    RiskDispatchRecoveryConfiguration missing_configuration =
-        verified_configuration;
-    missing_configuration.checkpoint_provenance_verifier = nullptr;
-    RecoveryFixture missing(missing_configuration);
-    assert(missing.ledger.restore_checkpoint(checkpoint).status ==
-           RiskDispatchCheckpointRestoreStatus::ProvenanceRequired);
-    assert(missing.ledger.fail_stopped());
-    assert(missing.risk_kernel.metadata().active_parents == 0U);
-    assert(missing.route_kernel.active_parent_count() == 0U);
-
-    // An attacker can recompute the unkeyed inner SHA-256 and CRC after
-    // changing a valid field. The externally pinned checkpoint root remains
-    // different, so the production restore capability rejects before import.
-    constexpr std::size_t kRiskKillSwitchOffset = 97U;
-    std::vector<std::byte> forged = checkpoint;
-    assert(forged[kRiskKillSwitchOffset] == std::byte{});
-    forged[kRiskKillSwitchOffset] = std::byte{1U};
-    finalize_checkpoint(forged);
-    RecoveryFixture rejected(verified_configuration);
-    {
-        allocation_probe::Scope scope;
-        result = rejected.ledger.restore_checkpoint(forged);
-        allocations = scope.allocations();
-    }
-    assert(allocations == 0U);
-    assert(result.status ==
-           RiskDispatchCheckpointRestoreStatus::ProvenanceRejected);
-    assert(rejected.ledger.fail_stopped());
-    assert(rejected.risk_kernel.metadata().active_parents == 0U);
-    assert(rejected.route_kernel.active_parent_count() == 0U);
-}
-
-void test_legacy_checkpoint_v1_forward_migration(
-    const CapturedBatch& captured) {
-    const CapturedBatch legacy_batch = make_legacy_batch(captured, 1U);
-    RecoveryFixture source;
-    assert(source.ledger.replay_dispatch_batch(
-               legacy_batch.token,
-               legacy_batch.batch,
-               RecoveryCommitPhase::DurableOnly)
-               .status == RiskDispatchReplayStatus::Applied);
-    std::vector<std::byte> current_checkpoint(
-        source.ledger.checkpoint_size_required());
-    assert(source.ledger.encode_checkpoint(current_checkpoint).status ==
-           RiskDispatchCheckpointEncodeStatus::Encoded);
-    const std::vector<std::byte> legacy_checkpoint =
-        make_legacy_checkpoint_v1(current_checkpoint);
-
-    RecoveryFixture first_restart;
-    RiskDispatchCheckpointRestoreResult restored;
-    std::size_t allocations{};
-    {
-        allocation_probe::Scope scope;
-        restored = first_restart.ledger.restore_checkpoint(legacy_checkpoint);
-        allocations = scope.allocations();
-    }
-    assert(allocations == 0U);
-    assert(restored.status == RiskDispatchCheckpointRestoreStatus::Restored);
-    assert_recovered(first_restart);
-    const auto authorization = legacy_batch.token.dispatch_authorization;
-    const ActiveChildLookupResult migrated =
-        first_restart.route_kernel.lookup_active_child(
-            ChildOrderId{authorization.first_child_id});
-    assert(migrated.status == ActiveChildLookupStatus::Found);
-    assert(migrated.snapshot.venue_session_id == 1U);
-    assert(migrated.snapshot.venue_session_epoch == 1U);
-    assert(migrated.snapshot.ownership_generation != 0U);
-    assert(migrated.snapshot.last_dispatch_attempt_id ==
-           authorization.first_attempt_id);
-    assert(migrated.snapshot.wire_identity.size ==
-           dataplane::kInlineWireIdentityBytes);
-    assert(migrated.snapshot.wire_identity.bytes[0U] == std::byte{'S'});
-    assert(migrated.snapshot.wire_identity.bytes[1U] == std::byte{'R'});
-    assert(migrated.snapshot.wire_identity.bytes[2U] == std::byte{'X'});
-    assert(migrated.snapshot.wire_identity.bytes[3U] == std::byte{1U});
-
-    // A checkpoint emitted after the v1 restore is always current v2. Restore
-    // it again to model a second crash after the forward migration.
-    std::vector<std::byte> migrated_checkpoint(
-        first_restart.ledger.checkpoint_size_required());
-    assert(first_restart.ledger.encode_checkpoint(migrated_checkpoint).status ==
-           RiskDispatchCheckpointEncodeStatus::Encoded);
-    assert(get_u16(migrated_checkpoint, 4U) ==
-           kRiskDispatchRecoveryCheckpointVersion);
-    RecoveryFixture second_restart;
-    {
-        allocation_probe::Scope scope;
-        restored = second_restart.ledger.restore_checkpoint(migrated_checkpoint);
-        allocations = scope.allocations();
-    }
-    assert(allocations == 0U);
-    assert(restored.status == RiskDispatchCheckpointRestoreStatus::Restored);
-    assert(second_restart.ledger.apply_recovered_fill(
-               ParentOrderId{1U},
-               ChildOrderId{authorization.first_child_id},
-               authorization.first_attempt_id,
-               Quantity{4U})
-               .status == RiskDispatchAccountingStatus::Applied);
-    assert(second_restart.ledger.apply_recovered_fill(
-               ParentOrderId{1U},
-               ChildOrderId{authorization.first_child_id + 1U},
-               authorization.first_attempt_id + 1U,
-               Quantity{6U})
-               .status == RiskDispatchAccountingStatus::Applied);
-    assert(second_restart.risk_kernel.metadata().active_parents == 0U);
-    assert(second_restart.route_kernel.active_parent_count() == 0U);
-
-    // A v1 row cannot faithfully identify an in-flight cancel retry. Reject
-    // it instead of inventing the missing client/session/attempt tuple.
-    const std::vector<std::byte> ambiguous_pending =
-        make_legacy_checkpoint_v1(current_checkpoint, true);
+    put_u16(checkpoint, 4U, 99U);
+    finalize_checkpoint(checkpoint);
     RecoveryFixture rejected;
-    assert(rejected.ledger.restore_checkpoint(ambiguous_pending).status ==
-           RiskDispatchCheckpointRestoreStatus::InvalidEncoding);
+    assert(rejected.ledger.restore_checkpoint(checkpoint).status ==
+           CheckpointRestoreStatus::InvalidEncoding);
     assert(rejected.ledger.fail_stopped());
     assert(rejected.risk_kernel.metadata().active_parents == 0U);
     assert(rejected.route_kernel.active_parent_count() == 0U);
 }
 
-static_assert(noexcept(std::declval<RiskDispatchRecoveryLedger&>()
+static_assert(noexcept(std::declval<RecoveryLedger&>()
     .replay_dispatch_batch(
         std::declval<const recorder::DurableToken&>(),
         std::declval<const recorder::DurableBatch&>(),
         RecoveryCommitPhase::DurableOnly)));
-static_assert(noexcept(std::declval<RiskDispatchRecoveryLedger&>()
+static_assert(noexcept(std::declval<RecoveryLedger&>()
     .restore_checkpoint(std::declval<std::span<const std::byte>>())));
-static_assert(noexcept(std::declval<const RiskDispatchRecoveryLedger&>()
+static_assert(noexcept(std::declval<const RecoveryLedger&>()
     .encode_checkpoint(std::declval<std::span<std::byte>>())));
-static_assert(noexcept(std::declval<RiskDispatchRecoveryLedger&>()
+static_assert(noexcept(std::declval<RecoveryLedger&>()
     .note_recovered_cancel(
         ParentOrderId{1U},
         ChildOrderId{1U},
@@ -1688,19 +1122,9 @@ static_assert(noexcept(std::declval<RiskDispatchRecoveryLedger&>()
         1U,
         1U)));
 static_assert(
-    RiskDispatchRecoveryConfiguration{}.required_domain ==
+    RecoveryConfiguration{}.required_domain ==
     recorder::DurabilityDomain::HardwarePersistent);
-static_assert(
-    RiskDispatchRecoveryConfiguration{}.checkpoint_trust_policy ==
-    RiskDispatchCheckpointTrustPolicy::RequireExternalProvenance);
-static_assert(noexcept(std::declval<
-    const IRiskDispatchCheckpointProvenanceVerifier&>()
-    .verify_checkpoint(
-        std::declval<std::span<const std::byte>>(),
-        std::declval<
-            const RiskDispatchCheckpointProvenanceContext&>())));
-static_assert(kRiskDispatchRecoveryMinimumCheckpointVersion == 1U);
-static_assert(kRiskDispatchRecoveryCheckpointVersion == 2U);
+static_assert(kRecoveryCheckpointVersion == 1U);
 
 }  // namespace
 
@@ -1709,11 +1133,10 @@ int main() {
     const CapturedBatch conflict = produce(true);
     test_all_crash_phases_and_exactly_once(captured);
     test_adaptive_overlay_record_replay();
-    test_legacy_record_migration_and_effect_binding(captured);
+    test_effect_binding_rejects_wrong_session(captured);
     test_duplicate_conflict(captured, conflict);
     test_integrity_and_missing_record_fail_closed(captured);
     test_checkpoint_second_crash_and_accounting(captured);
-    test_checkpoint_external_provenance_gate(captured);
-    test_legacy_checkpoint_v1_forward_migration(captured);
+    test_checkpoint_version_mismatch_fails_closed(captured);
     return 0;
 }

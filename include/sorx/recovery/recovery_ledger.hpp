@@ -1,9 +1,10 @@
 #pragma once
 
 #include "sorx/dataplane/route_kernel.hpp"
+#include "sorx/fastpath/dispatch_pipeline.hpp"
 #include "sorx/recorder/flight_recorder.hpp"
+#include "sorx/risk/risk_kernel.hpp"
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -11,13 +12,9 @@
 
 namespace sorx::recovery {
 
-inline constexpr std::uint16_t kRecoveryCheckpointVersion = 2U;
-inline constexpr std::size_t kRecoveryRequestDigestBytes = 16U;
+inline constexpr std::uint16_t kRecoveryCheckpointVersion = 1U;
 
-using RecoveryRequestDigest =
-    std::array<std::byte, kRecoveryRequestDigestBytes>;
-
-struct RecoveryReplayAnchor final {
+struct ReplayAnchor final {
     std::uint64_t through_batch_id{};
     std::uint64_t producer_sequence_high_water{};
     recorder::HashChainDigest chain_hash{};
@@ -25,20 +22,24 @@ struct RecoveryReplayAnchor final {
 
 struct RecoveryConfiguration final {
     std::size_t active_parent_capacity{};
-    std::size_t client_capacity{};
-    std::size_t client_dedupe_capacity{};
     std::size_t replay_dedupe_capacity{};
+    std::size_t risk_account_capacity{};
+    std::size_t risk_client_capacity{};
+    std::size_t risk_dedupe_capacity{};
     std::uint64_t leadership_epoch{};
     std::uint64_t configuration_generation{};
     std::uint64_t candidate_table_generation{};
     std::uint64_t risk_generation{};
-    RecoveryReplayAnchor replay_anchor{};
+    recorder::DurabilityDomain required_domain{
+        recorder::DurabilityDomain::HardwarePersistent};
+    ReplayAnchor replay_anchor{};
 };
 
-enum class DispatchReplayStatus : std::uint8_t {
+enum class ReplayStatus : std::uint8_t {
     Applied,
     AlreadyApplied,
     NotReady,
+    FailStopped,
     InvalidBatch,
     InvalidRecordSet,
     CanonicalDecodeFailed,
@@ -50,74 +51,51 @@ enum class DispatchReplayStatus : std::uint8_t {
     LeadershipEpochMismatch,
     ConfigurationMismatch,
     GenerationMismatch,
+    DomainMismatch,
     CapacityExceeded,
+    DuplicateConflict,
+    RiskKernelRejected,
     RouteKernelRejected,
+    PartialStateFailStop,
 };
 
-struct DispatchReplayResult final {
-    DispatchReplayStatus status{DispatchReplayStatus::NotReady};
-    dataplane::RecoveryImportStatus import_status{
+struct ReplayResult final {
+    ReplayStatus status{ReplayStatus::NotReady};
+    risk::RiskRecoveryImportStatus risk_import_status{
+        risk::RiskRecoveryImportStatus::InvalidState};
+    dataplane::RecoveryImportStatus route_import_status{
         dataplane::RecoveryImportStatus::InvalidReservation};
+    fastpath::RecoveryCommitPhase observed_crash_phase{
+        fastpath::RecoveryCommitPhase::None};
     std::uint64_t batch_id{};
     ParentOrderId parent{};
     std::uint16_t child_count{};
 
     [[nodiscard]] constexpr bool applied() const noexcept {
-        return status == DispatchReplayStatus::Applied ||
-               status == DispatchReplayStatus::AlreadyApplied;
+        return status == ReplayStatus::Applied ||
+               status == ReplayStatus::AlreadyApplied;
     }
 };
 
-enum class RecoveryRecordType : std::uint8_t {
-    Fill,
-    CancelIntent,
-    Terminal,
-    ReconcileWorking,
-    ReconcileTerminal,
-};
-
-// source_sequence is the monotonically increasing sequence in the durable
-// source stream. client_id/client_sequence/request_digest provide a bounded
-// duplicate-command window: equal payload replays are idempotent, while a
-// changed payload at the same client sequence fails closed.
-struct RecoveryRecord final {
-    RecoveryRecordType type{RecoveryRecordType::Fill};
-    std::uint64_t source_sequence{};
-    std::uint64_t client_id{};
-    std::uint64_t client_sequence{};
-    RecoveryRequestDigest request_digest{};
-    ParentOrderId parent{};
-    ChildOrderId child{};
-    std::uint64_t dispatch_attempt_id{};
-    Quantity quantity{};
-    std::uint64_t prior_dispatch_attempt_id{};
-    std::uint64_t client_request_id{};
-    std::uint64_t client_session_epoch{};
-};
-
-enum class RecoveryRecordStatus : std::uint8_t {
+enum class RecoveryAccountingStatus : std::uint8_t {
     Applied,
-    DuplicateReplay,
-    DuplicateConflict,
-    TooOld,
+    AlreadyApplied,
     NotReady,
-    InvalidRecord,
-    CapacityExceeded,
     ParentNotFound,
     ChildNotFound,
     AttemptMismatch,
-    InvariantViolation,
+    InvalidQuantity,
+    RiskKernelRejected,
+    RouteKernelRejected,
+    PartialStateFailStop,
 };
 
-struct RecoveryRecordResult final {
-    RecoveryRecordStatus status{RecoveryRecordStatus::NotReady};
-    dataplane::RecoveryAccountingStatus accounting_status{
+struct RecoveryAccountingResult final {
+    RecoveryAccountingStatus status{RecoveryAccountingStatus::NotReady};
+    risk::RiskAccountingStatus risk_status{
+        risk::RiskAccountingStatus::InvariantViolation};
+    dataplane::RecoveryAccountingStatus route_status{
         dataplane::RecoveryAccountingStatus::InvariantViolation};
-
-    [[nodiscard]] constexpr bool applied() const noexcept {
-        return status == RecoveryRecordStatus::Applied ||
-               status == RecoveryRecordStatus::DuplicateReplay;
-    }
 };
 
 enum class CheckpointEncodeStatus : std::uint8_t {
@@ -144,41 +122,43 @@ enum class CheckpointRestoreStatus : std::uint8_t {
     ConfigurationMismatch,
     GenerationMismatch,
     CapacityExceeded,
+    RiskKernelRejected,
     RouteKernelRejected,
+    PartialStateFailStop,
 };
 
 struct CheckpointRestoreResult final {
     CheckpointRestoreStatus status{CheckpointRestoreStatus::NotReady};
     std::uint64_t replay_through_batch_id{};
     std::size_t restored_parents{};
-    std::size_t restored_clients{};
-    std::size_t restored_dedupe_entries{};
+    std::size_t restored_risk_clients{};
+    std::size_t restored_risk_dedupe_entries{};
 };
 
 struct RecoveryMetadata final {
     bool ready{};
+    bool fail_stopped{};
     bool checkpoint_restored{};
     bool recovery_only{};
     std::uint64_t replayed_through_batch_id{};
     std::uint64_t producer_sequence_high_water{};
-    std::uint64_t recovery_source_sequence_high_water{};
     recorder::HashChainDigest latest_chain_hash{};
     std::size_t active_parents{};
     std::size_t active_children{};
     std::size_t unreconciled_children{};
-    std::size_t clients{};
-    std::size_t client_dedupe_entries{};
+    std::size_t replay_dedupe_entries{};
     dataplane::RecoveryIdentifierState identifiers{};
+    risk::RiskKernelMetadata risk{};
 };
 
-// Fixed-capacity recovery state machine. Construction is a cold operation and
-// preallocates every table. replay_dispatch_batch(), apply_record(), and
-// checkpoint encoding are noexcept and perform no heap allocation. The class
-// has no transport/queue dependency and therefore cannot emit or authorize TX.
+// Unified v1 recovery coordinator for canonical DispatchPipeline batches and
+// binary checkpoints. Replay reconstructs risk and route state without any
+// venue encoder, queue, or transmit capability.
 class RecoveryLedger final {
 public:
     RecoveryLedger(
-        dataplane::RouteKernel& kernel,
+        risk::RiskKernel& account_risk,
+        dataplane::RouteKernel& route_kernel,
         RecoveryConfiguration configuration);
     ~RecoveryLedger();
 
@@ -188,13 +168,31 @@ public:
     RecoveryLedger& operator=(RecoveryLedger&&) noexcept;
 
     [[nodiscard]] bool ready() const noexcept;
+    [[nodiscard]] bool fail_stopped() const noexcept;
 
-    [[nodiscard]] DispatchReplayResult replay_dispatch_batch(
+    [[nodiscard]] ReplayResult replay_dispatch_batch(
         const recorder::DurableToken& token,
-        const recorder::DurableBatch& batch) noexcept;
+        const recorder::DurableBatch& batch,
+        fastpath::RecoveryCommitPhase observed_crash_phase) noexcept;
 
-    [[nodiscard]] RecoveryRecordResult apply_record(
-        const RecoveryRecord& record) noexcept;
+    [[nodiscard]] RecoveryAccountingResult apply_recovered_fill(
+        ParentOrderId parent,
+        ChildOrderId child,
+        std::uint64_t dispatch_attempt_id,
+        Quantity filled_quantity) noexcept;
+    [[nodiscard]] RecoveryAccountingResult note_recovered_cancel(
+        ParentOrderId parent,
+        ChildOrderId child,
+        std::uint64_t prior_dispatch_attempt_id,
+        std::uint64_t cancel_dispatch_attempt_id,
+        std::uint64_t client_request_id,
+        std::uint64_t client_sequence,
+        std::uint64_t client_session_epoch) noexcept;
+    [[nodiscard]] RecoveryAccountingResult reconcile_recovered_child(
+        ParentOrderId parent,
+        ChildOrderId child,
+        std::uint64_t dispatch_attempt_id,
+        dataplane::RecoveredChildDisposition disposition) noexcept;
 
     [[nodiscard]] std::size_t checkpoint_size_required() const noexcept;
     [[nodiscard]] CheckpointEncodeResult encode_checkpoint(
@@ -202,15 +200,8 @@ public:
     [[nodiscard]] CheckpointRestoreResult restore_checkpoint(
         std::span<const std::byte> encoded) noexcept;
 
-    // Succeeds only when every still-active recovered child has an explicit
-    // ReconcileWorking record. Terminal children are retired. Even on success,
-    // RouteKernel remains killed and routing-disabled until the caller performs
-    // its separate live-market/session readiness transition.
     [[nodiscard]] bool complete_reconciliation() noexcept;
-
     [[nodiscard]] RecoveryMetadata metadata() const noexcept;
-    [[nodiscard]] std::uint64_t client_sequence_high_water(
-        std::uint64_t client_id) const noexcept;
 
 private:
     struct Impl;

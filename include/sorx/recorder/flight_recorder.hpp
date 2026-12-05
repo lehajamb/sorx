@@ -34,9 +34,6 @@ enum class DurabilityDomain : std::uint8_t {
 };
 
 enum class AuthorizationEnvelopeVersion : std::uint8_t {
-    // Historical range-only envelope. It remains replayable but can never
-    // authorize transmission or issue a per-frame permit.
-    LegacyRangeV0 = 0U,
     ExactEffectsV1 = 1U,
 };
 
@@ -229,13 +226,9 @@ struct DurableToken final {
         return batch_id != 0U && payload_size != 0U &&
                leadership_epoch != 0U && configuration_generation != 0U &&
                dispatch_authorization.valid() &&
-               ((authorization_envelope_version ==
-                     AuthorizationEnvelopeVersion::LegacyRangeV0 &&
-                 external_effect_authorizations.count == 0U) ||
-                (authorization_envelope_version ==
-                     AuthorizationEnvelopeVersion::ExactEffectsV1 &&
-                 external_effect_authorizations.valid(
-                     dispatch_authorization)));
+               authorization_envelope_version ==
+                   AuthorizationEnvelopeVersion::ExactEffectsV1 &&
+               external_effect_authorizations.valid(dispatch_authorization);
     }
 
     [[nodiscard]] bool authorizes_dispatch(
