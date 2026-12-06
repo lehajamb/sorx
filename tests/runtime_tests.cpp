@@ -7,6 +7,7 @@
 #include "sorx/persistence/journal.hpp"
 #include "sorx/recorder/flight_recorder.hpp"
 
+#include <atomic>
 #include <filesystem>
 #include <string>
 #include <utility>
