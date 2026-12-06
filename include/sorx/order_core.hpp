@@ -348,6 +348,10 @@ struct SorSnapshot final {
     bool routing_enabled{};
     std::vector<ParentSnapshot> parents;
     std::vector<ChildSnapshot> children;
+    std::size_t execution_dedup_capacity{};
+    std::size_t execution_dedup_occupied{};
+    std::size_t execution_dedup_reserved{};
+    std::uint64_t execution_capacity_refusals{};
 };
 
 struct RouteTrace final {

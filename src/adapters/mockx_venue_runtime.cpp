@@ -388,19 +388,35 @@ struct MockXVenueRuntime::Impl final {
                 book.reset();
             }
         } else {
+            const bool already_degraded =
+                current_order_entry == OrderEntryState::Degraded;
             current_market_data = MarketDataState::Failed;
             current_order_entry = OrderEntryState::Degraded;
             for (auto& [instrument, book] : books) {
                 static_cast<void>(instrument);
                 book.reset();
             }
-            static_cast<void>(publish_runtime(OrderEntrySessionEvent{
-                venue(),
-                config.order_entry.session_epoch,
-                OrderEntryState::Degraded,
-            }));
+            if (!already_degraded) {
+                if (!publish_runtime(OrderEntrySessionEvent{
+                        venue(),
+                        config.order_entry.session_epoch,
+                        OrderEntryState::Degraded,
+                    })) {
+                    set_error_detail(
+                        "SorRuntime rejected failure-invalidation session event");
+                }
+            }
         }
-        static_cast<void>(publish_adjacency(true));
+        if (!publish_adjacency(true)) {
+            if (last_error_code.load(std::memory_order_acquire) ==
+                MockXVenueRuntimeError::None) {
+                last_error_code.store(
+                    MockXVenueRuntimeError::RuntimePublicationRejected,
+                    std::memory_order_release);
+            }
+            set_error_detail(
+                "SorRuntime rejected failure-invalidation adjacency event");
+        }
     }
 
     void handle_callback_losses() noexcept {
