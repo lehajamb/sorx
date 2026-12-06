@@ -84,6 +84,7 @@ struct WireIdentityPlanRequest final {
     ParentOrderId parent{};
     std::uint64_t parent_revision{1};
     const void* context{};
+    std::uint64_t cancel_attempt_ordinal{1};
 };
 
 using WireIdentityPlanner = WireIdentityPlanStatus (*)(
@@ -186,6 +187,7 @@ struct PlanResult final {
     CommandError hard_error{CommandError::None};
     WireIdentityPlanStatus wire_identity_status{
         WireIdentityPlanStatus::NotAttempted};
+    bool execution_capacity_exceeded{};
     RoutePlan plan{};
 
     [[nodiscard]] constexpr bool accepted() const noexcept {
@@ -455,6 +457,10 @@ struct LiveChild {
     bool dispatch_pending{};
     bool has_dispatched{};
     adapters::DispatchAttemptKind dispatch_kind{adapters::DispatchAttemptKind::New};
+    std::uint64_t cancel_attempt_ordinal{};
+    std::uint64_t settled_new_attempt_id{};
+    std::uint64_t settled_cancel_attempt_id{};
+    bool venue_acknowledged{};
 };
 
 enum class RequestStatus : std::uint8_t { New, Replay, Conflict };
@@ -516,9 +522,11 @@ public:
                                                std::uint64_t expected_attempt = 0) noexcept;
     [[nodiscard]] std::optional<LiveParent> parent(ParentOrderId) const noexcept;
     [[nodiscard]] std::optional<LiveChild> child(ChildOrderId) const noexcept;
+    [[nodiscard]] std::size_t pending_replacements(std::span<ParentOrder> output) const noexcept;
     [[nodiscard]] SorSnapshot inspect() const;
     [[nodiscard]] bool bind_session(VenueId, std::uint64_t session_id, std::uint64_t epoch) noexcept;
     void replacement_rejected(ParentOrderId) noexcept;
+    void record_execution_capacity_refusal() noexcept;
 
     [[nodiscard]] ReleaseStatus release_child(
         ParentOrderId parent,

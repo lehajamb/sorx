@@ -59,7 +59,9 @@ public:
         if (request.profile != profiles_.front() ||
             !request.child || !request.parent ||
             request.parent_revision == 0U ||
-            request.session_epoch == 0U) {
+            request.session_epoch == 0U ||
+            (request.kind == DispatchAttemptKind::Cancel &&
+             request.cancel_attempt_ordinal == 0U)) {
             return result;
         }
         result.wire_order_id =
@@ -69,6 +71,11 @@ public:
             std::to_string(request.session_epoch) + "-" +
             std::to_string(request.parent_revision) + "-" +
             std::to_string(request.child.value());
+        if (request.kind == DispatchAttemptKind::Cancel &&
+            request.cancel_attempt_ordinal > 1U) {
+            result.wire_order_id +=
+                "-" + std::to_string(request.cancel_attempt_ordinal);
+        }
         result.ok = true;
         return result;
     }
@@ -716,11 +723,27 @@ void crash_during_replace_and_replay_ids(
             std::nullopt,
             Quantity{})}));
 
+        // Before the public recovery gate opens, the saved replacement stays
+        // held in Routing and cannot emit a new child to egress.
+        assert(recovered.recovery_pending());
+        assert(!recovered.poll_egress(venue).has_value());
+        const SorSnapshot held = recovered.inspect();
+        const ParentSnapshot& held_parent = parent_for(
+            held, ParentOrderId{50U});
+        assert(held_parent.revision == 2U);
+        assert(held_parent.state == ParentState::Routing);
+        assert(held.children.size() == 1U);
+
+        // Only the public recovery gate releases the saved replacement, once.
+        assert(recovered.complete_recovery());
+        assert(recovered.complete_recovery());
+
         const SorSnapshot planned = recovered.inspect();
         const ParentSnapshot& parent = parent_for(
             planned, ParentOrderId{50U});
         assert(parent.revision == 2U);
         assert(parent.requested_total == Quantity{8U});
+        assert(planned.children.size() == 2U);
         const ChildSnapshot& replacement = child_for(
             planned, ParentOrderId{50U}, 1U);
         replacement_id = replacement.id;
@@ -729,6 +752,7 @@ void crash_during_replace_and_replay_ids(
 
         const NewOrderIntent replacement_wire = poll_new(recovered);
         assert(replacement_wire.child == replacement_id);
+        assert(!recovered.poll_egress(venue).has_value());
         dispatch_result(recovered, replacement_wire);
         assert(recovered.publish(ExecutionReportEvent{report(
             replacement,
@@ -738,7 +762,6 @@ void crash_during_replace_and_replay_ids(
             replacement.ordered,
             replacement.ordered,
             Quantity{})}));
-        assert(recovered.complete_recovery());
     }
 
     std::vector<ChildOrderId> first_replay_ids;

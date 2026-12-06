@@ -13,8 +13,8 @@ namespace sorx::adapters::mockx {
 namespace {
 
 std::size_t write_wire_id(ChildOrderId child, std::uint64_t revision, std::uint64_t epoch,
-                          bool cancel, std::span<char> output) noexcept {
-    if (output.size() < 3) return 0;
+                          bool cancel, std::uint64_t cancel_ordinal, std::span<char> output) noexcept {
+    if (output.size() < 3 || (cancel && cancel_ordinal == 0U)) return 0;
     char* cursor = output.data();
     char* end = cursor + std::min<std::size_t>(32U, output.size());
     *cursor++ = 'S';
@@ -27,6 +27,13 @@ std::size_t write_wire_id(ChildOrderId child, std::uint64_t revision, std::uint6
             *cursor++ = '-';
         }
         const auto result = std::to_chars(cursor, end, parts[i]);
+        if (result.ec != std::errc{}) return 0;
+        cursor = result.ptr;
+    }
+    if (cancel && cancel_ordinal > 1U) {
+        if (cursor == end) return 0;
+        *cursor++ = '-';
+        const auto result = std::to_chars(cursor, end, cancel_ordinal);
         if (result.ec != std::errc{}) return 0;
         cursor = result.ptr;
     }
@@ -318,6 +325,8 @@ WireIdentityResult MockXFix44WireIdentityFactory::make(
     if (!request.child || !request.parent ||
         request.parent_revision == 0U ||
         request.session_epoch == 0U ||
+        (request.kind == DispatchAttemptKind::Cancel &&
+         request.cancel_attempt_ordinal == 0U) ||
         (request.kind != DispatchAttemptKind::New &&
          request.kind != DispatchAttemptKind::Cancel)) {
         return result;
@@ -336,7 +345,8 @@ WireIdentityResult MockXFix44WireIdentityFactory::make(
             request.child,
             request.parent_revision,
             request.session_epoch,
-            request.kind == DispatchAttemptKind::Cancel);
+            request.kind == DispatchAttemptKind::Cancel,
+            request.cancel_attempt_ordinal);
     } catch (const std::exception&) {
         result.wire_order_id.clear();
         return result;
@@ -351,11 +361,20 @@ WireIdentityResult MockXFix44WireIdentityFactory::make(
 std::size_t MockXFix44WireIdentityFactory::write(
     const WireProfileIdentity& identity, DispatchAttemptKind kind, ChildOrderId child,
     ParentOrderId parent, std::uint64_t revision, std::uint64_t epoch, std::span<char> output) const {
+    return write_attempt(identity, kind, child, parent, revision, epoch, 1U, output);
+}
+
+std::size_t MockXFix44WireIdentityFactory::write_attempt(
+    const WireProfileIdentity& identity, DispatchAttemptKind kind, ChildOrderId child,
+    ParentOrderId parent, std::uint64_t revision, std::uint64_t epoch,
+    std::uint64_t cancel_attempt_ordinal, std::span<char> output) const {
     if (!child || !parent || !revision || !epoch || output.size() < 3 ||
+        (kind == DispatchAttemptKind::Cancel && cancel_attempt_ordinal == 0U) ||
         (kind != DispatchAttemptKind::New && kind != DispatchAttemptKind::Cancel) ||
         std::find(impl_->identities.begin(), impl_->identities.end(), identity) == impl_->identities.end())
         return 0;
-    return write_wire_id(child, revision, epoch, kind == DispatchAttemptKind::Cancel, output);
+    return write_wire_id(
+        child, revision, epoch, kind == DispatchAttemptKind::Cancel, cancel_attempt_ordinal, output);
 }
 
 MockXFix44Profile::MockXFix44Profile(MockXFix44Config config)
@@ -374,9 +393,11 @@ std::string MockXFix44Profile::make_wire_order_id(
     const ChildOrderId child,
     const std::uint64_t parent_revision,
     const std::uint64_t session_epoch,
-    const bool cancel) const {
+    const bool cancel,
+    const std::uint64_t cancel_attempt_ordinal) const {
     char output[32];
-    const auto length = write_wire_id(child, parent_revision, session_epoch, cancel, output);
+    const auto length = write_wire_id(
+        child, parent_revision, session_epoch, cancel, cancel_attempt_ordinal, output);
     if (!length) {
         throw std::length_error("generated ClOrdID exceeds venue contract");
     }
@@ -525,6 +546,7 @@ NormalizeResult MockXFix44Profile::normalize_cancel_reject(
     report.venue = venue;
     report.session_epoch = session_epoch;
     report.wire_order_id = *original_wire_id;
+    report.cancel_wire_order_id = *cancel_wire_id;
     report.durable_report_key =
         "CXLREJ-" + std::to_string(session_epoch) + "-" +
         std::to_string(inbound_session_sequence);

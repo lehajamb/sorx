@@ -260,29 +260,56 @@ void aggressive_batch_and_ambiguity_test() {
 
 void execution_capacity_suspension_is_durable() {
     auto config = configuration(1U);
-    config.capacities.executions = 1;
+    config.capacities.executions = 8;
     detail::EmbeddedForwarder core(config, make_table(1U));
     std::uint64_t sequence{};
     publish_view(core, sequence, runtime_view(book(1U, 99, 100, 10U)));
-    const ParentOrder order{ParentOrderId{30}, InstrumentId{7}, Side::Buy,
-                            Quantity{10}, Price{100}, RoutingIntent::AggressiveIOC};
-    assert(core.apply({++sequence, ParentSubmitEvent{order}}).command_accepted);
+
+    // 10-lot child needs 10 + 2 = 12 keys > 8: refused cleanly before egress.
+    const ParentOrder oversized{ParentOrderId{29}, InstrumentId{7}, Side::Buy,
+                                Quantity{10}, Price{100}, RoutingIntent::AggressiveIOC};
+    const auto refused = core.apply({++sequence, ParentSubmitEvent{oversized}});
+    assert(!refused.command_accepted && refused.command_error == CommandError::IngressSaturated);
+    assert(core.snapshot().children.empty());
+    assert(core.snapshot().execution_capacity_refusals == 1U);
+
+    // 5-lot child needs 5 + 2 = 7 keys <= 8: admitted, survives repeat Working statuses,
+    // persists reservations across save/restore, and settles to zero risk.
+    const ParentOrder admitted{ParentOrderId{30}, InstrumentId{7}, Side::Buy,
+                               Quantity{5}, Price{100}, RoutingIntent::AggressiveIOC};
+    assert(core.apply({++sequence, ParentSubmitEvent{admitted}}).command_accepted);
+    assert(core.snapshot().execution_dedup_reserved == 7U);
+
+    const ParentOrder second{ParentOrderId{31}, InstrumentId{7}, Side::Buy,
+                             Quantity{2}, Price{100}, RoutingIntent::AggressiveIOC};
+    assert(!core.apply({++sequence, ParentSubmitEvent{second}}).command_accepted);
+    assert(core.snapshot().execution_capacity_refusals == 2U);
+
     const auto child = core.snapshot().children.front();
-    auto ack = report(child, "ACK", adapters::ExecutionKind::Acknowledged,
-                      adapters::NormalizedOrderStatus::Working, 0, 0, 10);
-    assert(core.apply({++sequence, ExecutionReportEvent{ack}}).command_accepted);
-    auto fill = report(child, "TRADE", adapters::ExecutionKind::Trade,
-                       adapters::NormalizedOrderStatus::Filled, 10, 10, 0);
-    const auto observed = core.apply_borrowed({++sequence, ExecutionReportEvent{fill}});
-    assert(observed.command_accepted && observed.records.size() == 1 && observed.effects.empty());
-    assert(observed.records.front().kind == DeterministicRecordKind::ExecutionReportObserved);
-    assert(observed.reports.size() == 1 && observed.reports.front().state == ParentState::Suspended);
+    for (int i = 0; i < 4; ++i) {
+        auto ack = report(child, "ACK-" + std::to_string(i), adapters::ExecutionKind::Acknowledged,
+                          adapters::NormalizedOrderStatus::Working, 0, 0, 5);
+        assert(core.apply({++sequence, ExecutionReportEvent{ack}}).command_accepted);
+    }
+    auto partial = report(child, "TRADE-1", adapters::ExecutionKind::Trade,
+                          adapters::NormalizedOrderStatus::PartiallyFilled, 2, 2, 3);
+    assert(core.apply({++sequence, ExecutionReportEvent{partial}}).command_accepted);
+
     detail::EmbeddedForwarder restored(config, make_table(1U));
     restored.restore_state(core.save_state());
-    const auto state = restored.snapshot();
-    assert(state.children.front().state == ChildState::Ambiguous);
-    assert(state.children.front().risk_reservation == Quantity{10});
-    assert(state.parents.front().cumulative_filled == Quantity{});
+    auto state = restored.snapshot();
+    sequence = state.last_ingress_sequence;
+    assert(state.execution_dedup_capacity == 8U);
+    assert(state.execution_dedup_reserved == 4U);  // 3 remaining fill + 1 terminal
+    assert(state.children.front().risk_reservation == Quantity{3});
+
+    auto final_fill = report(child, "TRADE-2", adapters::ExecutionKind::Trade,
+                             adapters::NormalizedOrderStatus::Filled, 3, 5, 0);
+    assert(restored.apply({++sequence, ExecutionReportEvent{final_fill}}).command_accepted);
+    state = restored.snapshot();
+    assert(state.children.front().state == ChildState::Filled);
+    assert(state.children.front().risk_reservation == Quantity{});
+    assert(state.execution_dedup_reserved == 0U);
 }
 
 void reordered_and_duplicate_execution_test() {

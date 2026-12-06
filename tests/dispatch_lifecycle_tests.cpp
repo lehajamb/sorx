@@ -1204,6 +1204,139 @@ void trade_protection_and_conservation_test() {
         Quantity{3U});
 }
 
+void venue_ack_settles_new_and_blocks_late_unsent_or_replace_test() {
+    detail::EmbeddedForwarder core(configuration(), make_table());
+    std::uint64_t sequence = 0U;
+    publish_ready(core, sequence);
+
+    ParentOrder resting{
+        ParentOrderId{901U},
+        kInstrument,
+        Side::Buy,
+        Quantity{5U},
+        Price{98},
+        RoutingIntent::PassiveGTC,
+    };
+    const SubmittedChild submitted = submit_child(core, sequence, resting);
+    const auto started = started_event(
+        submitted.child,
+        adapters::DispatchAttemptKind::New,
+        1U,
+        submitted.child.wire_order_id);
+    assert(apply_event(core, sequence, started).command_accepted);
+
+    const auto ack = execution_report(
+        submitted.child,
+        "ACK-FAST-1",
+        adapters::ExecutionKind::Acknowledged,
+        adapters::NormalizedOrderStatus::Working,
+        0U,
+        0U);
+    const auto acked = apply_event(core, sequence, ExecutionReportEvent{ack});
+    assert(acked.command_accepted);
+    assert(acked.effects.empty());
+    assert(!find_child(core.snapshot(), submitted.child.id)
+                .active_dispatch_attempt.has_value());
+
+    const auto canceled = apply_event(
+        core, sequence, ParentCancelEvent{resting.id});
+    assert(canceled.command_accepted);
+    assert(canceled.effects.size() == 1U);
+    const auto cancel_one = std::get<DispatchCancelEffect>(
+        canceled.effects.front()).intent;
+
+    // A fresh replace after cancel must be rejected rather than resurrecting routing.
+    const auto blocked_replace = apply_event(
+        core,
+        sequence,
+        ParentReplaceEvent{ParentReplace{resting.id, Quantity{6U}, Price{98}}});
+    assert(!blocked_replace.command_accepted);
+    assert(blocked_replace.command_error == CommandError::InvalidCommand);
+
+    // Late local DefinitelyUnsent for the already-acknowledged NEW must not
+    // release exposure or emit a duplicate cancel.
+    const auto late_unsent = apply_event(
+        core,
+        sequence,
+        LocalDispatchEvent{dispatch_result(
+            started,
+            adapters::LocalDispatchState::DefinitelyUnsent)});
+    assert(late_unsent.command_accepted);
+    assert(late_unsent.effects.empty());
+    auto state = core.snapshot();
+    assert(find_child(state, submitted.child.id).state ==
+           ChildState::CancelPending);
+    assert(find_child(state, submitted.child.id).risk_reservation ==
+           Quantity{5U});
+
+    // Cancel reject #1 clears active cancel; cancel #2 gets a distinct ordinal ID;
+    // delayed reject #1 is ignored without wiping out cancel #2.
+    const auto cancel_one_started = started_event(
+        submitted.child,
+        adapters::DispatchAttemptKind::Cancel,
+        2U,
+        cancel_one.cancel_wire_order_id);
+    assert(apply_event(core, sequence, cancel_one_started).command_accepted);
+    assert(apply_event(
+               core,
+               sequence,
+               LocalDispatchEvent{dispatch_result(
+                   cancel_one_started,
+                   adapters::LocalDispatchState::AcceptedLocally)})
+               .command_accepted);
+
+    adapters::NormalizedExecutionReport reject_one;
+    reject_one.venue = submitted.child.venue;
+    reject_one.session_epoch = submitted.child.session_epoch;
+    reject_one.wire_order_id = submitted.child.wire_order_id;
+    reject_one.cancel_wire_order_id = cancel_one.cancel_wire_order_id;
+    reject_one.durable_report_key = "CXLREJ-9-1";
+    reject_one.kind = adapters::ExecutionKind::CancelRejected;
+    reject_one.status = adapters::NormalizedOrderStatus::Working;
+    reject_one.value_domain = adapters::ExecutionValueDomain::Canonical;
+    assert(apply_event(core, sequence, ExecutionReportEvent{reject_one})
+               .command_accepted);
+    state = core.snapshot();
+    assert(find_child(state, submitted.child.id).state == ChildState::Working);
+    assert(find_child(state, submitted.child.id).risk_reservation == Quantity{5U});
+
+    const auto canceled_again = apply_event(
+        core, sequence, ParentCancelEvent{resting.id});
+    assert(canceled_again.command_accepted);
+    assert(canceled_again.effects.size() == 1U);
+    const auto cancel_two = std::get<DispatchCancelEffect>(
+        canceled_again.effects.front()).intent;
+    assert(cancel_two.cancel_wire_order_id != cancel_one.cancel_wire_order_id);
+
+    auto delayed_old_reject = reject_one;
+    delayed_old_reject.durable_report_key = "CXLREJ-9-2";
+    const auto ignored_old = apply_event(
+        core, sequence, ExecutionReportEvent{delayed_old_reject});
+    assert(ignored_old.command_accepted);
+    assert(ignored_old.effects.empty());
+    state = core.snapshot();
+    assert(find_child(state, submitted.child.id).state ==
+           ChildState::CancelPending);
+    assert(find_child(state, submitted.child.id).cancel_wire_order_id ==
+           cancel_two.cancel_wire_order_id);
+    assert(find_child(state, submitted.child.id).risk_reservation ==
+           Quantity{5U});
+
+    const auto terminal_cancel = execution_report(
+        submitted.child,
+        "CXL-DONE-901",
+        adapters::ExecutionKind::Canceled,
+        adapters::NormalizedOrderStatus::Canceled,
+        0U,
+        0U);
+    assert(apply_event(core, sequence, ExecutionReportEvent{terminal_cancel})
+               .command_accepted);
+    state = core.snapshot();
+    assert(find_child(state, submitted.child.id).state == ChildState::Canceled);
+    assert(find_child(state, submitted.child.id).risk_reservation == Quantity{});
+    assert(find_parent(state, resting.id).state == ParentState::Canceled);
+}
+
 }  // namespace
 
 int main() {
@@ -1215,6 +1348,7 @@ int main() {
     fail_closed_public_enum_test();
     reordered_trade_persistence_test();
     trade_protection_and_conservation_test();
+    venue_ack_settles_new_and_blocks_late_unsent_or_replace_test();
     return 0;
 }
 
