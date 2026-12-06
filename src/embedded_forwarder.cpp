@@ -59,8 +59,10 @@ public:
         adapters::WireIdentityResult result;
         result.profile = request.profile;
         std::array<char, adapters::kMaximumWireOrderIdLength> bytes;
-        const auto n = write(request.profile, request.kind, request.child, request.parent,
-                             request.parent_revision, request.session_epoch, bytes);
+        const auto n = write_attempt(
+            request.profile, request.kind, request.child, request.parent,
+            request.parent_revision, request.session_epoch,
+            request.cancel_attempt_ordinal, bytes);
         result.ok = n != 0;
         result.wire_order_id.assign(bytes.data(), n);
         return result;
@@ -69,8 +71,17 @@ public:
     std::size_t write(const WireProfileIdentity& profile, DispatchAttemptKind kind, ChildOrderId child,
                       ParentOrderId parent, std::uint64_t revision, std::uint64_t epoch,
                       std::span<char> output) const override {
+        return write_attempt(profile, kind, child, parent, revision, epoch, 1U, output);
+    }
+
+    std::size_t write_attempt(const WireProfileIdentity& profile, DispatchAttemptKind kind,
+                              ChildOrderId child, ParentOrderId parent,
+                              std::uint64_t revision, std::uint64_t epoch,
+                              std::uint64_t cancel_ordinal,
+                              std::span<char> output) const override {
         if (std::find(profiles_.begin(), profiles_.end(), profile) == profiles_.end() ||
             !child || !parent || !revision || !epoch || output.empty() ||
+            (kind == DispatchAttemptKind::Cancel && cancel_ordinal == 0U) ||
             (kind != DispatchAttemptKind::New && kind != DispatchAttemptKind::Cancel)) return 0;
         char* next = output.data();
         char* const end = next + output.size();
@@ -81,6 +92,13 @@ public:
                 *next++ = '-';
             }
             const auto digits = std::to_chars(next, end, number);
+            if (digits.ec != std::errc{}) return 0;
+            next = digits.ptr;
+        }
+        if (kind == DispatchAttemptKind::Cancel && cancel_ordinal > 1U) {
+            if (next == end) return 0;
+            *next++ = '-';
+            const auto digits = std::to_chars(next, end, cancel_ordinal);
             if (digits.ec != std::errc{}) return 0;
             next = digits.ptr;
         }
@@ -111,8 +129,9 @@ WireIdentityPlanStatus wire_id(const WireIdentityPlanRequest& request,
                                InlineWireIdentity& id, DispatchAttemptKind kind) noexcept {
     const auto& venue = *static_cast<const VenueConnection*>(request.context);
     try {
-        const auto size = venue.factory->write(*venue.profile, kind, request.child_order_id,
+        const auto size = venue.factory->write_attempt(*venue.profile, kind, request.child_order_id,
             request.parent, request.parent_revision, request.venue_session_epoch,
+            request.cancel_attempt_ordinal,
             {reinterpret_cast<char*>(id.bytes.data()), id.bytes.size()});
         if (size == 0 || size > id.bytes.size()) return WireIdentityPlanStatus::InvalidOutput;
         id.size = static_cast<std::uint8_t>(size);
@@ -166,6 +185,7 @@ ParentReportKind report_kind(const LiveParent& p) {
 struct InstrumentControl {
     std::vector<CandidateRuntimeView> publications;
     std::vector<BookSlotView> views;
+    std::vector<bool> session_intervened;
 };
 
 using Bytes = std::vector<std::byte>;
@@ -246,6 +266,7 @@ struct EmbeddedForwarder::Impl {
             auto& instrument = control[entry.instrument];
             instrument.views.reserve(entry.candidates.size());
             instrument.publications.reserve(entry.candidates.size());
+            instrument.session_intervened.reserve(entry.candidates.size());
             for (const auto& route : entry.candidates) {
                 if (!connections.contains(route.venue))
                     throw std::invalid_argument("route has no order-entry binding");
@@ -308,23 +329,43 @@ struct EmbeddedForwarder::Impl {
             !configured(event.instrument, view.venue) || !view.adjacency_generation) return rejected();
         view.order_entry_state = session->second.state;
         const auto cap = std::numeric_limits<std::uint32_t>::max();
+        auto& current = inst->second;
+        for (std::size_t i = 0; i < current.views.size(); ++i) {
+            const auto& prev = current.publications[i];
+            if (prev.venue != view.venue) continue;
+            const bool stale_publisher = current.session_intervened[i]
+                ? (view.adjacency_generation <= prev.adjacency_generation)
+                : (view.adjacency_generation < prev.adjacency_generation);
+            if (stale_publisher ||
+                (view.book && prev.book && view.book->version() < prev.book->version())) return rejected();
+            const bool advance_slot =
+                current.session_intervened[i] || view.adjacency_generation > prev.adjacency_generation;
+            if (advance_slot &&
+                current.views[i].adjacency_generation == std::numeric_limits<std::uint64_t>::max()) {
+                return rejected();
+            }
+            const std::uint64_t slot_gen = advance_slot
+                ? std::max(current.views[i].adjacency_generation + 1U, view.adjacency_generation)
+                : std::max(current.views[i].adjacency_generation, view.adjacency_generation);
+            auto slot = make_book_slot_view(
+                event.instrument, view, view.maximum_quote_age_ns, slot_gen,
+                view.feed_sufficiently_fresh && view.book.has_value(),
+                session->second.credit_generation, session->second.normal_credits,
+                session->second.cancel_credits, slot_gen, cap);
+            if (!slot.valid()) return rejected();
+            current.views[i] = slot;
+            current.publications[i] = std::move(view);
+            current.session_intervened[i] = false;
+            return {};
+        }
         auto slot = make_book_slot_view(event.instrument, view, view.maximum_quote_age_ns,
             view.adjacency_generation, view.feed_sufficiently_fresh && view.book.has_value(),
             session->second.credit_generation, session->second.normal_credits, session->second.cancel_credits,
             view.adjacency_generation, cap);
         if (!slot.valid()) return rejected();
-        auto& current = inst->second;
-        for (std::size_t i = 0; i < current.views.size(); ++i) {
-            const auto& prev = current.publications[i];
-            if (prev.venue != view.venue) continue;
-            if (view.adjacency_generation < prev.adjacency_generation ||
-                (view.book && prev.book && view.book->version() < prev.book->version())) return rejected();
-            current.views[i] = slot;
-            current.publications[i] = std::move(view);
-            return {};
-        }
         current.publications.push_back(std::move(view));
         current.views.push_back(slot);
+        current.session_intervened.push_back(false);
         return {};
     }
 
@@ -346,9 +387,10 @@ struct EmbeddedForwarder::Impl {
             for (std::size_t i = 0; i < books.views.size(); ++i) {
                 if (books.views[i].venue == event.venue) {
                     ++books.views[i].adjacency_generation;
-                    ++books.publications[i].adjacency_generation;
+                    ++books.views[i].source_health_generation;
                     books.views[i].order_entry_state = event.state;
                     books.publications[i].order_entry_state = event.state;
+                    books.session_intervened[i] = true;
                 }
             }
         }
@@ -388,11 +430,15 @@ struct EmbeddedForwarder::Impl {
         const auto timestamp = now(books);
         const auto planned = kernel->plan(order, books, timestamp);
         if (!planned.accepted()) {
-            if (replacement) kernel->replacement_rejected(order.id);
+            if (planned.execution_capacity_exceeded) kernel->record_execution_capacity_refusal();
+            if (replacement && planned.status != PlanStatus::CapacityExceeded)
+                kernel->replacement_rejected(order.id);
             if (planned.status == PlanStatus::RouteRejected && planned.hard_error == CommandError::None) {
                 if (!replacement) return transition(kernel->reject_parent(order, planned.plan.remainder_reason));
                 AppliedTransaction result;
-                report(*kernel->parent(order.id));
+                const auto rejected_parent = kernel->parent(order.id);
+                if (!rejected_parent) throw std::logic_error("rejected replacement parent absent from forwarding owner");
+                report(*rejected_parent);
                 return result;
             }
             auto error = planned.hard_error;
@@ -425,8 +471,58 @@ struct EmbeddedForwarder::Impl {
             prepared.insert(prepared.end(), live->wire_identity.value().begin(), live->wire_identity.value().end());
             new_effect(*live, order);
         }
-        report(*kernel->parent(order.id));
+        const auto committed_parent = kernel->parent(order.id);
+        if (!committed_parent) throw std::logic_error("committed parent absent from forwarding owner");
+        report(*committed_parent);
         return result;
+    }
+
+    bool release_saved_replacement(const ParentOrder& order) {
+        const auto books = views(order.instrument);
+        const auto timestamp = now(books);
+        const auto planned = kernel->plan(order, books, timestamp);
+        if (!planned.accepted()) {
+            if (planned.execution_capacity_exceeded) kernel->record_execution_capacity_refusal();
+            if (planned.status == PlanStatus::CapacityExceeded) return false;
+            kernel->replacement_rejected(order.id);
+            const auto parent = kernel->parent(order.id);
+            if (!parent) throw std::logic_error("saved replacement parent absent from forwarding owner");
+            report(*parent);
+            return true;
+        }
+        const auto& plan = planned.plan;
+        if (outbound_count + plan.allocation_count > outbound.size() ||
+            audit_count + 1U + 2U * plan.allocation_count > audit.size()) {
+            return false;
+        }
+        if (!kernel->commit(plan, books, timestamp).committed()) {
+            return false;
+        }
+        auto& decision = record(DeterministicRecordKind::RouteDecision);
+        append_u64(decision, order.id.value());
+        append_u64(decision, plan.candidate_table_generation);
+        append_u64(decision, plan.allocated.units);
+        append_u64(decision, plan.remainder.units);
+        for (std::size_t i = 0; i < plan.allocation_count; ++i) {
+            const auto& a = plan.allocations[i];
+            const auto& child = plan.planned_children[i];
+            const auto live = kernel->child(child.child_order_id);
+            if (!live) throw std::logic_error("committed replacement child absent from forwarding owner");
+            auto& reservation = record(DeterministicRecordKind::RiskReservationCreated);
+            append_u64(reservation, order.id.value());
+            append_u64(reservation, live->child.value());
+            append_u64(reservation, a.venue.value());
+            append_u64(reservation, a.quantity.units);
+            auto& prepared = record(DeterministicRecordKind::ChildPrepared);
+            prepared.assign(reservation.begin(), reservation.end());
+            append_u64(prepared, live->venue_session_epoch);
+            prepared.insert(prepared.end(), live->wire_identity.value().begin(), live->wire_identity.value().end());
+            new_effect(*live, order);
+        }
+        const auto committed_parent = kernel->parent(order.id);
+        if (!committed_parent) throw std::logic_error("committed replacement parent absent from forwarding owner");
+        report(*committed_parent);
+        return true;
     }
 
     AppliedTransaction execution(const adapters::NormalizedExecutionReport& event) {
@@ -434,7 +530,9 @@ struct EmbeddedForwarder::Impl {
         if (applied.status == LiveStatus::CapacityExceeded) {
             // The execution-id table is full. The kernel suspended the child with
             // all exposure reserved. Commit this observation and suspension together.
-            report(*kernel->parent(applied.parent));
+            const auto suspended = kernel->parent(applied.parent);
+            if (!suspended) throw std::logic_error("suspended parent absent from forwarding owner");
+            report(*suspended);
             return {};
         }
         auto result = transition(applied, event.venue);
@@ -464,29 +562,45 @@ struct EmbeddedForwarder::Impl {
         AppliedTransaction result;
         if (next.status == LiveStatus::Ignored || next.status == LiveStatus::Duplicate) return result;
         if (next.replacement) {
-            if (kernel->recovery_only() && recovery_consistent() && kernel->complete_recovery())
-                static_cast<void>(kernel->set_routing_enabled(true));
+            if (kernel->recovery_only() || !kernel->routing_enabled()) {
+                const auto held_parent = kernel->parent(next.parent);
+                if (!held_parent) throw std::logic_error("held replacement parent absent from forwarding owner");
+                report(*held_parent);
+                return result;
+            }
             result = submit(*next.replacement, true);
             if (result.command_accepted) return result;
-            // Terminal ownership of the old children is already established,
-            // even if the new revision fails its admission check.
+            // Terminal ownership of the old children is established. If the new
+            // revision hits transient saturation, preserve capacity backpressure;
+            // otherwise mark the replacement rejected.
+            if (result.command_error == CommandError::IngressSaturated) return result;
             kernel->replacement_rejected(next.parent);
             result = {};
-            report(*kernel->parent(next.parent));
+            const auto rejected_parent = kernel->parent(next.parent);
+            if (!rejected_parent) throw std::logic_error("rejected replacement parent absent from forwarding owner");
+            report(*rejected_parent);
             return result;
         }
         const auto parent = kernel->parent(next.parent);
         if (!parent) return result;
-        if (next.retry_new)
-            new_effect(*kernel->child(*next.retry_new), parent->original);
+        if (next.retry_new) {
+            const auto retry_child = kernel->child(*next.retry_new);
+            if (!retry_child) throw std::logic_error("retry target missing from forwarding owner");
+            new_effect(*retry_child, parent->original);
+        }
         for (std::size_t i = 0; i < next.cancel_count; ++i) {
             const auto c = kernel->child(next.cancel_children[i]);
             if (!c) throw std::logic_error("cancel target missing from forwarding owner");
             const auto& venue = connections.at(c->venue);
             InlineWireIdentity cancel = c->cancel_wire;
             if (!cancel.size) {
-                const WireIdentityPlanRequest request{c->venue, c->child, 0, c->venue_session_id,
-                    c->venue_session_epoch, c->parent, c->parent_revision, &venue};
+                if (c->cancel_attempt_ordinal == std::numeric_limits<std::uint64_t>::max()) {
+                    return rejected();
+                }
+                const WireIdentityPlanRequest request{
+                    c->venue, c->child, 0, c->venue_session_id,
+                    c->venue_session_epoch, c->parent, c->parent_revision,
+                    &venue, c->cancel_attempt_ordinal + 1U};
                 if (wire_id(request, cancel, DispatchAttemptKind::Cancel) != WireIdentityPlanStatus::Planned ||
                     !kernel->set_cancel_wire(c->child, cancel)) return rejected();
             }
@@ -560,9 +674,20 @@ struct EmbeddedForwarder::Impl {
                 return {};
             } else {
                 static_assert(std::is_same_v<T, RoutingGateEvent>);
-                if (p.enabled && kernel->recovery_only() && !kernel->complete_recovery())
+                const bool was_recovery_only = kernel->recovery_only();
+                if (p.enabled && was_recovery_only && !kernel->complete_recovery())
                     return rejected(CommandError::RecoveryInProgress);
                 static_cast<void>(kernel->set_routing_enabled(p.enabled));
+                if (p.enabled && was_recovery_only) {
+                    std::array<ParentOrder, kMaximumActiveParents> saved{};
+                    const std::size_t saved_count = kernel->pending_replacements(saved);
+                    if (saved_count > saved.size()) return rejected(CommandError::IngressSaturated);
+                    for (std::size_t i = 0; i < saved_count; ++i) {
+                        if (!release_saved_replacement(saved[i])) {
+                            return rejected(CommandError::IngressSaturated);
+                        }
+                    }
+                }
                 return {};
             }
         }, event.payload);
@@ -623,15 +748,15 @@ struct EmbeddedForwarder::Impl {
     }
 
     std::size_t maximum_saved_state_size() const {
-        std::size_t control_bound = 1024 + connections.size() * 256;
+        std::size_t control_bound = 1024 + connections.size() * 256 + control.size() * 32;
         for (const auto& entry : candidates->entries())
-            control_bound += entry.candidates.size() * (sizeof(BookSlotView) + 512);
+            control_bound += entry.candidates.size() * (sizeof(BookSlotView) + 576);
         return control_bound + kernel->maximum_saved_state_size();
     }
 
     void save_state_into(Bytes& image) const {
         refresh_control_image();
-        append_u64(image, 0x315244574653ULL);
+        append_u64(image, 0x325244574653ULL);
         append_u64(image, sequence);
         append_u64(image, last_dispatch);
         append_u64(image, connections.size());
@@ -643,12 +768,22 @@ struct EmbeddedForwarder::Impl {
         }
         append_u64(image, control_image.size());
         image.insert(image.end(), control_image.begin(), control_image.end());
+        append_u64(image, control.size());
+        for (const auto& [inst_id, books] : control) {
+            append_u64(image, inst_id.value());
+            append_u64(image, books.views.size());
+            for (std::size_t i = 0; i < books.views.size(); ++i) {
+                append_u64(image, books.views[i].venue.value());
+                append_u64(image, books.views[i].adjacency_generation);
+                append_u64(image, books.session_intervened[i] ? 1U : 0U);
+            }
+        }
         kernel->save_state_into(image);
     }
 
     void restore_state(std::span<const std::byte> bytes, bool forwarding_only = false) {
         if (!forwarding_only) control_changed = true;
-        if (take_u64(bytes) != 0x315244574653ULL) throw std::invalid_argument("invalid forwarding checkpoint");
+        if (take_u64(bytes) != 0x325244574653ULL) throw std::invalid_argument("invalid forwarding checkpoint");
         auto saved_sequence = take_u64(bytes);
         auto saved_dispatch = take_u64(bytes);
         if (take_u64(bytes) != connections.size()) throw std::invalid_argument("changed venue bindings");
@@ -675,16 +810,35 @@ struct EmbeddedForwarder::Impl {
         }
         auto length = take_u64(bytes);
         if (length > bytes.size()) throw std::invalid_argument("invalid forwarding control image");
+        const auto control_payload = bytes.first(static_cast<std::size_t>(length));
+        bytes = bytes.subspan(static_cast<std::size_t>(length));
         if (forwarding_only) {
-            kernel->restore_committed_state(bytes.subspan(static_cast<std::size_t>(length)));
+            if (take_u64(bytes) != control.size())
+                throw std::invalid_argument("changed instrument control bindings");
+            for (const auto& [expected_inst, _] : control) {
+                if (take_u64(bytes) != expected_inst.value())
+                    throw std::invalid_argument("changed instrument control id");
+                const auto slot_count = take_u64(bytes);
+                if (slot_count > kMaximumCandidatesPerInstrument)
+                    throw std::invalid_argument("invalid restored slot count");
+                for (std::size_t i = 0; i < slot_count; ++i) {
+                    const VenueId venue{static_cast<std::uint32_t>(take_u64(bytes))};
+                    const auto slot_gen = take_u64(bytes);
+                    const auto intervened = take_u64(bytes);
+                    if (!venue || !slot_gen || intervened > 1U)
+                        throw std::invalid_argument("invalid restored slot pin");
+                }
+            }
+            kernel->restore_committed_state(bytes);
             sequence = saved_sequence;
             last_dispatch = saved_dispatch;
             return;
         }
-        auto events = CoreEventTranscriptCodec::decode(bytes.first(static_cast<std::size_t>(length)));
+        auto events = CoreEventTranscriptCodec::decode(control_payload);
         for (auto& [_, instrument] : control) {
             instrument.views.clear();
             instrument.publications.clear();
+            instrument.session_intervened.clear();
         }
         for (auto& [_, c] : connections) { c.published = false; c.epoch = 1; c.state = OrderEntryState::Disconnected; }
         for (const auto& e : events) {
@@ -694,7 +848,27 @@ struct EmbeddedForwarder::Impl {
             else throw std::invalid_argument("unexpected forwarding control record");
             if (!restored.command_accepted) throw std::invalid_argument("invalid forwarding control record");
         }
-        kernel->restore_state(bytes.subspan(static_cast<std::size_t>(length)));
+        if (take_u64(bytes) != control.size()) throw std::invalid_argument("changed instrument control bindings");
+        for (auto& [inst_id, books] : control) {
+            if (take_u64(bytes) != inst_id.value())
+                throw std::invalid_argument("changed instrument control id");
+            if (take_u64(bytes) != books.views.size())
+                throw std::invalid_argument("restored slot count mismatch");
+            for (std::size_t i = 0; i < books.views.size(); ++i) {
+                const VenueId venue{static_cast<std::uint32_t>(take_u64(bytes))};
+                const auto slot_gen = take_u64(bytes);
+                const auto intervened = take_u64(bytes);
+                if (venue != books.views[i].venue ||
+                    slot_gen < books.publications[i].adjacency_generation ||
+                    intervened > 1U) {
+                    throw std::invalid_argument("restored slot pin mismatch");
+                }
+                books.views[i].adjacency_generation = slot_gen;
+                books.views[i].source_health_generation = slot_gen;
+                books.session_intervened[i] = intervened != 0U;
+            }
+        }
+        kernel->restore_state(bytes);
         sequence = saved_sequence;
         last_dispatch = saved_dispatch;
     }
@@ -706,6 +880,7 @@ struct EmbeddedForwarder::Impl {
         for (auto& [_, instrument] : control) {
             instrument.views.clear();
             instrument.publications.clear();
+            instrument.session_intervened.clear();
         }
     }
 

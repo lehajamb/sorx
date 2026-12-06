@@ -62,6 +62,10 @@ public:
     [[nodiscard]] std::size_t write(
         const WireProfileIdentity&, DispatchAttemptKind, ChildOrderId, ParentOrderId,
         std::uint64_t revision, std::uint64_t epoch, std::span<char> output) const override;
+    [[nodiscard]] std::size_t write_attempt(
+        const WireProfileIdentity&, DispatchAttemptKind, ChildOrderId, ParentOrderId,
+        std::uint64_t revision, std::uint64_t epoch, std::uint64_t cancel_attempt_ordinal,
+        std::span<char> output) const override;
 
 private:
     struct Impl;
@@ -78,7 +82,8 @@ public:
         ChildOrderId child,
         std::uint64_t parent_revision,
         std::uint64_t session_epoch,
-        bool cancel) const;
+        bool cancel,
+        std::uint64_t cancel_attempt_ordinal = 1U) const;
 
     [[nodiscard]] bool valid_wire_order_id(std::string_view value) const noexcept;
 

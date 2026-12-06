@@ -126,7 +126,21 @@ int main() {
         profile.normalize_cancel_reject(VenueId{1U}, 4U, 88U, reject);
     assert(normalized_reject.ok);
     assert(normalized_reject.report.execution_id.empty());
+    assert(normalized_reject.report.wire_order_id == wire_id);
+    assert(normalized_reject.report.cancel_wire_order_id == cancel.cancel_wire_order_id);
     assert(normalized_reject.report.durable_report_key == "CXLREJ-4-88");
+
+    const std::string cancel_ord_1 =
+        profile.make_wire_order_id(order.child, 2U, 4U, true, 1U);
+    const std::string cancel_ord_2 =
+        profile.make_wire_order_id(order.child, 2U, 4U, true, 2U);
+    const std::string cancel_ord_3 =
+        profile.make_wire_order_id(order.child, 2U, 4U, true, 3U);
+    assert(cancel_ord_1 == "SXC4-2-9");
+    assert(cancel_ord_2 == "SXC4-2-9-2");
+    assert(cancel_ord_3 == "SXC4-2-9-3");
+    assert(profile.valid_wire_order_id(cancel_ord_2));
+    assert(profile.valid_wire_order_id(cancel_ord_3));
 
     return 0;
 }

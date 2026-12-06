@@ -161,7 +161,7 @@ inline constexpr persistence::RecordType runtime_state_record_type = 2'000U;
 inline constexpr persistence::RecordType runtime_delta_record_type = 2'001U;
 inline constexpr persistence::RecordType runtime_packed_base_record_type = 2'002U;
 inline constexpr std::uint32_t runtime_state_magic = 0x53585253U;
-inline constexpr std::uint16_t runtime_state_version = 1U;
+inline constexpr std::uint16_t runtime_state_version = 2U;
 
 void put_u8(std::vector<std::byte>& output, const std::uint8_t value) {
     output.push_back(static_cast<std::byte>(value));
@@ -291,7 +291,7 @@ SavedRuntimeState decode_runtime_state(const std::span<const std::byte> bytes) {
     RuntimeStateReader reader(bytes);
     if (reader.u32() != runtime_state_magic ||
         reader.u16() != runtime_state_version) {
-        throw std::runtime_error("incompatible runtime state image");
+        throw persistence::IncompatibleJournal("incompatible runtime state image");
     }
     SavedRuntimeState output;
     output.rib_revision = reader.u64();
@@ -781,22 +781,108 @@ struct SorRuntime::Impl final {
         }
     }
 
+    bool reopen_committed_bytes(
+        std::shared_ptr<const CandidateTable> fallback_candidates,
+        const std::uint64_t fallback_sequence) noexcept {
+        require_coordinator();
+        try {
+            const auto replay = journal.replay();
+            std::uint64_t restored_record_id = 0U;
+            std::vector<std::byte> image;
+            const auto checkpoint = checkpoint_path.empty() ? std::nullopt :
+                persistence::CheckpointStore::read(checkpoint_path, journal.header());
+            if (checkpoint.has_value() &&
+                checkpoint->last_record_id <= replay.last_record_id &&
+                checkpoint->last_batch_id <= replay.last_batch_id) {
+                image = checkpoint->payload;
+                restored_record_id = checkpoint->last_record_id;
+            }
+            for (const auto& record : replay.records) {
+                if (record.record_id <= restored_record_id) continue;
+                if (record.type != runtime_state_record_type &&
+                    record.type != runtime_delta_record_type &&
+                    record.type != runtime_packed_base_record_type) continue;
+                if (record.version != runtime_state_version) return false;
+                if (record.type == runtime_state_record_type) {
+                    image = record.payload;
+                } else if (record.type == runtime_packed_base_record_type) {
+                    if (!persistence::decode_state_base(record.payload, image)) return false;
+                } else if (image.empty() ||
+                           !persistence::apply_state_delta(image, record.payload, image)) {
+                    return false;
+                }
+                restored_record_id = record.record_id;
+            }
+            if (image.empty()) {
+                if (!replay.records.empty()) return false;
+                candidates = std::move(fallback_candidates);
+                image_fib_generation = 0U;
+                core = std::make_unique<detail::EmbeddedForwarder>(
+                    core_configuration, candidates, wire_identity_factory);
+                core->begin_recovery();
+                committed_image.clear();
+                committed_core_offset = 0U;
+                has_durable_base = false;
+                next_ingress_sequence = fallback_sequence;
+                return true;
+            }
+            if (restored_record_id != replay.last_record_id) return false;
+            const SavedRuntimeState saved = decode_runtime_state(image);
+            for (const auto& [venue, state] : saved.venue_admin) {
+                if (!rib.set_admin(venue, state)) return false;
+            }
+            if (!rib.restore_revision(saved.rib_revision)) return false;
+            candidates = compiler.compile_at_generation(rib, saved.candidate_generation);
+            image_fib_generation = 0U;
+            const bool was_recovering = recovery_is_pending;
+            core = std::make_unique<detail::EmbeddedForwarder>(
+                core_configuration, candidates, wire_identity_factory);
+            core->restore_state(saved.core_state);
+            if (was_recovering && core->snapshot().routing_enabled == false) {
+                // Keep recovery state consistent with durable image.
+            }
+            committed_core_offset = image.size() - saved.core_state.size();
+            committed_image = std::move(image);
+            has_durable_base = true;
+            next_ingress_sequence = core->snapshot().last_ingress_sequence + 1U;
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
     void rollback_core(
         std::shared_ptr<const CandidateTable> previous_candidates,
-        const std::uint64_t sequence, const CoreEventPayload& payload) {
+        const std::uint64_t sequence, const CoreEventPayload& payload) noexcept {
         require_coordinator();
-        const auto bytes = std::span{committed_image}.subspan(committed_core_offset);
-        if (std::holds_alternative<RuntimeViewPublishedEvent>(payload) ||
-            std::holds_alternative<OrderEntrySessionEvent>(payload) ||
-            std::holds_alternative<CandidateTablePublishedEvent>(payload)) {
-            candidates = std::move(previous_candidates);
-            image_fib_generation = 0;
-            core = std::make_unique<detail::EmbeddedForwarder>(core_configuration, candidates, wire_identity_factory);
-            core->restore_state(bytes);
-        } else {
-            core->restore_committed_forwarding(bytes);
+        try {
+            if (!has_durable_base) {
+                candidates = std::move(previous_candidates);
+                image_fib_generation = 0;
+                core = std::make_unique<detail::EmbeddedForwarder>(
+                    core_configuration, candidates, wire_identity_factory);
+                core->begin_recovery();
+                core->save_state_into(committed_image);
+                next_ingress_sequence = sequence;
+                return;
+            }
+            const auto bytes = std::span{committed_image}.subspan(committed_core_offset);
+            if (std::holds_alternative<RuntimeViewPublishedEvent>(payload) ||
+                std::holds_alternative<OrderEntrySessionEvent>(payload) ||
+                std::holds_alternative<CandidateTablePublishedEvent>(payload)) {
+                candidates = std::move(previous_candidates);
+                image_fib_generation = 0;
+                core = std::make_unique<detail::EmbeddedForwarder>(
+                    core_configuration, candidates, wire_identity_factory);
+                core->restore_state(bytes);
+            } else {
+                core->restore_committed_forwarding(bytes);
+            }
+            next_ingress_sequence = sequence;
+        } catch (...) {
+            fail_stopped = true;
+            next_ingress_sequence = sequence;
         }
-        next_ingress_sequence = sequence;
     }
 
     void publish_credits() {
@@ -848,11 +934,6 @@ struct SorRuntime::Impl final {
         }
         const auto previous_candidates = candidates;
         const auto rollback = [&] { rollback_core(previous_candidates, sequence, payload); };
-        if (const auto* published =
-                std::get_if<CandidateTablePublishedEvent>(&payload);
-            published != nullptr && published->table) {
-            candidates = published->table;
-        }
         auto lane = recorder::DurabilityLane::Normal;
         const auto* started = std::get_if<DispatchStartedEvent>(&payload);
         const auto* dispatched = std::get_if<LocalDispatchEvent>(&payload);
@@ -868,79 +949,92 @@ struct SorRuntime::Impl final {
             lane = recorder::DurabilityLane::Reconciliation;
         }
         event.ingress_sequence = sequence;
-        const auto growth_before = journal.bounded() ? core->completion_image_growth_bound() : 0;
-        const auto applied = core->apply_borrowed(event);
-        processed.receipt.ingress_sequence = sequence;
-        processed.receipt.error = applied.command_error;
-        processed.receipt.idempotent_replay = applied.idempotent_replay;
-        if (!applied.command_accepted) {
-            if (applied.rejected_before_mutation) next_ingress_sequence = sequence;
-            else rollback();
-            processed.receipt.ingress_sequence = 0U;
-            return processed;
-        }
 
         std::array<HeldNormalReservation, dataplane::kMaximumCandidatesPerInstrument> reservations;
         std::size_t normal_count{};
-        for (std::size_t index = 0U; index < applied.effects.size(); ++index) {
-            const CoreEffect& effect = applied.effects[index];
-            if (index >= prepared_egress.size() || !prepared_egress[index].assign(effect, wire_symbols)) {
-                rollback();
-                fail_stopped = true;
-                processed.receipt.ingress_sequence = 0U;
-                processed.receipt.error = CommandError::JournalFailure;
-                return processed;
-            }
-            if (is_cancel_effect(effect)) {
-                continue;
-            }
-            const VenueId venue = effect_venue(effect);
-            const auto queue = egress.find(venue);
-            if (queue == egress.end()) {
-                rollback();
-                fail_stopped = true;
-                processed.receipt.ingress_sequence = 0U;
-                processed.receipt.error = CommandError::JournalFailure;
-                return processed;
-            }
-            auto reservation = queue->second->try_reserve_normal();
-            if (!reservation.has_value()) {
-                rollback();
-                processed.receipt.ingress_sequence = 0U;
-                processed.receipt.error = CommandError::IngressSaturated;
-                return processed;
-            }
-            reservations.at(normal_count++) = HeldNormalReservation{
-                queue->second.get(), std::move(*reservation), index};
-        }
-
-        for (auto& [_, count] : cancel_counts) count = 0;
-        for (const auto& effect : applied.effects) {
-            if (!is_cancel_effect(effect)) {
-                continue;
-            }
-            const VenueId venue = effect_venue(effect);
-            const auto queue = egress.find(venue);
-            if (queue == egress.end()) {
-                rollback();
-                fail_stopped = true;
-                processed.receipt.ingress_sequence = 0U;
-                processed.receipt.error = CommandError::JournalFailure;
-                return processed;
-            }
-            ++cancel_counts.at(venue);
-        }
-        for (const auto& [venue, required] : cancel_counts) {
-            if (required && !egress.at(venue)->cancel_has_capacity(required)) {
-                rollback();
-                processed.receipt.ingress_sequence = 0U;
-                processed.receipt.error = CommandError::IngressSaturated;
-                return processed;
-            }
-        }
-
+        detail::AppliedTransaction applied;
         persistence::BatchCommit commit;
+        bool append_attempted = false;
         try {
+            if (const auto* published =
+                    std::get_if<CandidateTablePublishedEvent>(&payload);
+                published != nullptr && published->table) {
+                candidates = published->table;
+            }
+            const auto growth_before = journal.bounded() ? core->completion_image_growth_bound() : 0;
+            applied = core->apply_borrowed(event);
+            processed.receipt.ingress_sequence = sequence;
+            processed.receipt.error = applied.command_error;
+            processed.receipt.idempotent_replay = applied.idempotent_replay;
+            if (!applied.command_accepted) {
+                if (applied.rejected_before_mutation) next_ingress_sequence = sequence;
+                else rollback();
+                if (fail_stopped) processed.receipt.error = CommandError::JournalFailure;
+                processed.receipt.ingress_sequence = 0U;
+                return processed;
+            }
+
+            for (std::size_t index = 0U; index < applied.effects.size(); ++index) {
+                const CoreEffect& effect = applied.effects[index];
+                if (index >= prepared_egress.size() || !prepared_egress[index].assign(effect, wire_symbols)) {
+                    rollback();
+                    fail_stopped = true;
+                    processed.receipt.ingress_sequence = 0U;
+                    processed.receipt.error = CommandError::JournalFailure;
+                    return processed;
+                }
+                if (is_cancel_effect(effect)) {
+                    continue;
+                }
+                const VenueId venue = effect_venue(effect);
+                const auto queue = egress.find(venue);
+                if (queue == egress.end()) {
+                    rollback();
+                    fail_stopped = true;
+                    processed.receipt.ingress_sequence = 0U;
+                    processed.receipt.error = CommandError::JournalFailure;
+                    return processed;
+                }
+                auto reservation = queue->second->try_reserve_normal();
+                if (!reservation.has_value()) {
+                    rollback();
+                    processed.receipt.ingress_sequence = 0U;
+                    processed.receipt.error = fail_stopped
+                        ? CommandError::JournalFailure
+                        : CommandError::IngressSaturated;
+                    return processed;
+                }
+                reservations.at(normal_count++) = HeldNormalReservation{
+                    queue->second.get(), std::move(*reservation), index};
+            }
+
+            for (auto& [_, count] : cancel_counts) count = 0;
+            for (const auto& effect : applied.effects) {
+                if (!is_cancel_effect(effect)) {
+                    continue;
+                }
+                const VenueId venue = effect_venue(effect);
+                const auto queue = egress.find(venue);
+                if (queue == egress.end()) {
+                    rollback();
+                    fail_stopped = true;
+                    processed.receipt.ingress_sequence = 0U;
+                    processed.receipt.error = CommandError::JournalFailure;
+                    return processed;
+                }
+                ++cancel_counts.at(venue);
+            }
+            for (const auto& [venue, required] : cancel_counts) {
+                if (required && !egress.at(venue)->cancel_has_capacity(required)) {
+                    rollback();
+                    processed.receipt.ingress_sequence = 0U;
+                    processed.receipt.error = fail_stopped
+                        ? CommandError::JournalFailure
+                        : CommandError::IngressSaturated;
+                    return processed;
+                }
+            }
+
             if (image_fib_generation != candidates->generation()) {
                 image_prefix = runtime_state_prefix(rib, *candidates);
                 image_fib_generation = candidates->generation();
@@ -978,9 +1072,6 @@ struct SorRuntime::Impl final {
             const auto growth = journal.bounded() ? core->completion_image_growth_bound() : 0;
             std::size_t lifecycle = growth;
             if (growth) {
-                // A terminal can release the old reservation and prepare a replacement
-                // in the same commit. Budget the largest configured input and its audit
-                // records, discounting the audit bytes already counted in this batch.
                 const auto max_audit = core_configuration.capacities.audit_payload_bytes +
                     160 + 232 * core_configuration.maximum_aggressive_venues;
                 std::size_t audit_bytes{};
@@ -990,11 +1081,11 @@ struct SorRuntime::Impl final {
             }
             const bool admits_history = std::holds_alternative<ParentSubmitEvent>(payload) ||
                 std::holds_alternative<ParentReplaceEvent>(payload) ||
+                normal_count != 0U ||
                 (growth && lane == recorder::DurabilityLane::Normal && !starts_new) ||
                 (growth && growth >= growth_before && std::holds_alternative<ExecutionReportEvent>(payload));
             const bool admission_fits = !journal.bounded() || !admits_history ||
                 journal.can_admit_new(full, held, lifecycle, prior_held);
-            // A new child owns enough normal capacity for its bounded dispatch record.
             bool use_base = !encoded || delta_bytes.size() >= full.back().payload.size() ||
                             journal.should_refresh_base(full, delta, lane, held, prior_held, lifecycle);
             if (starts_new && encoded && !journal.can_append(full, lane, held, true, prior_held)) use_base = false;
@@ -1002,25 +1093,62 @@ struct SorRuntime::Impl final {
             if (!admission_fits || !journal.can_append(chosen, lane, held, use_base, prior_held)) {
                 rollback();
                 processed.receipt.ingress_sequence = 0;
-                processed.receipt.error = CommandError::IngressSaturated;
+                processed.receipt.error = fail_stopped
+                    ? CommandError::JournalFailure
+                    : CommandError::IngressSaturated;
                 return processed;
             }
+            append_attempted = true;
             commit = journal.append_batch(chosen, lane, use_base);
             has_durable_base = true;
             pending_normal_dispatches = pending;
             committed_image.swap(state_image);
             committed_core_offset = start;
         } catch (const persistence::TransitionCapacityExceeded&) {
-            rollback();
+            if (append_attempted) {
+                if (!reopen_committed_bytes(previous_candidates, sequence) ||
+                    next_ingress_sequence != sequence) {
+                    fail_stopped = true;
+                }
+            } else {
+                rollback();
+            }
             processed.receipt.ingress_sequence = 0U;
-            processed.receipt.error = CommandError::IngressSaturated;
+            processed.receipt.error = fail_stopped
+                ? CommandError::JournalFailure
+                : CommandError::IngressSaturated;
             return processed;
         } catch (const std::exception&) {
-            rollback();
+            if (append_attempted) {
+                static_cast<void>(reopen_committed_bytes(previous_candidates, sequence));
+            } else {
+                rollback();
+            }
             fail_stopped = true;
             processed.receipt.ingress_sequence = 0U;
             processed.receipt.error = CommandError::JournalFailure;
             return processed;
+        } catch (...) {
+            if (append_attempted) {
+                static_cast<void>(reopen_committed_bytes(previous_candidates, sequence));
+            } else {
+                rollback();
+            }
+            fail_stopped = true;
+            processed.receipt.ingress_sequence = 0U;
+            processed.receipt.error = CommandError::JournalFailure;
+            return processed;
+        }
+
+        if (!recovery_unreconciled.empty()) {
+            if (const auto* reconciliation = std::get_if<ReconciliationEvent>(&payload)) {
+                recovery_unreconciled.erase(reconciliation->child);
+            }
+            std::erase_if(
+                recovery_unreconciled,
+                [this](const ChildOrderId child_id) {
+                    return core->child_terminal(child_id);
+                });
         }
         processed.receipt.journal_record_id = commit.last_record_id;
         ++batches_since_checkpoint;

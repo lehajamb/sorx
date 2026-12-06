@@ -2111,13 +2111,26 @@ void completed_history_recycles_active_slots_without_forgetting_nonmonotone_ids(
 void configured_lifecycle_capacity_preserves_ownership() {
     auto config = make_route_configuration();
     config.capacities.parents = 1;
-    config.capacities.executions = 1;
+    config.capacities.executions = 6;
     config.capacities.archived_children = 0;
     RouteKernel kernel(config, *candidate_table(), WireIdentityMode::ReferenceGeneric);
     auto views = live_views();
+
+    // 5-lot IOC at 101 splits 4 + 1 -> needs (4+2) + (1+2) = 9 > 6: refused pre-commit with zero allocations.
+    const auto oversized = make_parent(99, 5, Price{101});
     const auto request = make_parent(1, 4, Price{100});
-    const auto plan = kernel.plan(request, views, 1'050);
-    assert(plan.accepted() && kernel.commit(plan.plan, views, 1'051).committed());
+    PlanResult plan;
+    {
+        allocation_probe::Scope plan_probe;
+        const auto refused = kernel.plan(oversized, views, 1'049);
+        assert(refused.status == PlanStatus::CapacityExceeded);
+        assert(refused.execution_capacity_exceeded);
+
+        // 4-lot child needs 4 + 2 = 6 == 6: admitted cleanly.
+        plan = kernel.plan(request, views, 1'050);
+        assert(plan.accepted() && kernel.commit(plan.plan, views, 1'051).committed());
+        assert(plan_probe.allocations() == 0);
+    }
     const auto child = *kernel.child(plan.plan.planned_children[0].child_order_id);
     adapters::NormalizedExecutionReport ack;
     ack.venue = child.venue;
@@ -2125,14 +2138,16 @@ void configured_lifecycle_capacity_preserves_ownership() {
     ack.wire_order_id.assign(reinterpret_cast<const char*>(child.wire_identity.bytes.data()), child.wire_identity.size);
     ack.execution_id = "ONE";
     ack.status = NormalizedOrderStatus::Working;
-    auto exhausted = ack;
-    exhausted.execution_id = "TWO";
+    auto repeat_status = ack;
+    repeat_status.execution_id = "TWO";
     allocation_probe::Scope probe;
     assert(kernel.execution(ack).status == LiveStatus::Applied);
     assert(kernel.execution(ack).status == LiveStatus::Duplicate);
-    assert(kernel.execution(exhausted).status == LiveStatus::CapacityExceeded);
-    assert(kernel.child(child.child)->state == ChildState::Ambiguous);
+    // Repeated non-advancing status is harmless and preserves fill/terminal credits.
+    assert(kernel.execution(repeat_status).status == LiveStatus::Applied);
+    assert(kernel.child(child.child)->state == ChildState::Working);
     assert(kernel.child(child.child)->quantity == Quantity{4});
+    // archived_children == 0 still blocks replace cleanly with CapacityExceeded.
     assert(kernel.replace({request.id, Quantity{3}, Price{100}}).status == LiveStatus::CapacityExceeded);
     assert(kernel.plan(make_parent(2, 1), views, 1'052).status == PlanStatus::CapacityExceeded);
     assert(kernel.instrument_counters(kInstrument).gross_outstanding == Quantity{4});

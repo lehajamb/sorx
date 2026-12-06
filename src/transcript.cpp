@@ -20,7 +20,7 @@ using Bytes = std::vector<std::byte>;
 
 constexpr std::array<std::byte, 4U> magic{
     std::byte{'S'}, std::byte{'X'}, std::byte{'T'}, std::byte{'R'}};
-constexpr std::uint16_t schema_version = 2U;
+constexpr std::uint16_t schema_version = 3U;
 constexpr std::size_t transcript_header_size = 10U;
 constexpr std::size_t minimum_frame_size = 18U;
 constexpr std::uint32_t maximum_collection_size = 1'000'000U;
@@ -581,6 +581,7 @@ void put_execution_report(
         report.value_domain,
         adapters::ExecutionValueDomain::Venue,
         "execution value domain");
+    writer.string(report.cancel_wire_order_id);
 }
 
 [[nodiscard]] adapters::NormalizedExecutionReport read_execution_report(
@@ -609,6 +610,7 @@ void put_execution_report(
     report.reject_reason = reader.string();
     report.value_domain = reader.enum8(
         adapters::ExecutionValueDomain::Venue, "execution value domain");
+    report.cancel_wire_order_id = reader.string();
     return report;
 }
 

@@ -166,7 +166,9 @@ void image_child(Archive& ar, Child& c) {
     ar(c.ordered, c.venue_ordered, c.filled, c.quantity, c.limit_price, c.venue_limit_price);
     image_conversion(ar, c.price_conversion);
     image_conversion(ar, c.quantity_conversion);
-    ar(c.state, c.dispatch_pending, c.dispatch_kind, c.has_dispatched);
+    ar(c.state, c.dispatch_pending, c.dispatch_kind, c.has_dispatched,
+       c.cancel_attempt_ordinal, c.settled_new_attempt_id, c.settled_cancel_attempt_id,
+       c.venue_acknowledged);
     require_checkpoint(c.state <= ChildState::Ambiguous &&
                        c.dispatch_kind <= adapters::DispatchAttemptKind::Cancel &&
                        c.child && c.venue && c.wire_identity.size != 0 && c.filled <= c.ordered);
@@ -177,9 +179,12 @@ void image_reservation(Archive& ar, Child& c) {
     image_child(ar, c);
     ar(c.ownership_generation, c.venue_index, c.tx_credit_generation, c.throttle_generation,
        c.normal_tx_credit_delta, c.cancel_tx_credit_delta, c.throttle_credit_delta,
-       c.released, c.recovered, c.reconciled, c.cancel_pending, c.pending_client_request_id,
-       c.pending_client_sequence, c.pending_client_session_epoch, c.pending_cancel_attempt_id,
-       c.pending_reports);
+       c.released, c.recovered, c.reconciled, c.cancel_pending, c.cancel_queued,
+       c.pending_client_request_id, c.pending_client_sequence, c.pending_client_session_epoch,
+       c.pending_cancel_attempt_id, c.pending_reports,
+       c.reserved_ack_credits, c.reserved_fill_credits, c.reserved_terminal_credits);
+    require_checkpoint(c.reserved_ack_credits <= 1U && c.reserved_terminal_credits <= 1U &&
+                       c.reserved_fill_credits <= c.venue_ordered.units);
 }
 
 template <class Archive, class Execution>
@@ -274,7 +279,7 @@ void load_slots(KernelImageReader& image, Rows& rows, Read read) {
 
 template <class Kernel, class Setup>
 void write_kernel_image(KernelImageWriter& image, const Kernel& k, Setup* account) {
-    image(0x5358524bU, 1U, k.candidate_generation, k.configured_risk_generation,
+    image(0x5358524bU, 2U, k.candidate_generation, k.configured_risk_generation,
           k.state_generation, k.next_child_order_id, k.next_dispatch_attempt_id, k.last_started_attempt,
           k.kill_switch, k.routing_enabled, k.recovery_only, k.venues.size());
     for (const auto& venue : k.venues) {
@@ -322,8 +327,8 @@ void RouteKernel::save_state_into(std::vector<std::byte>& destination) const {
 std::size_t RouteKernel::maximum_saved_state_size() const {
     // All scalars in the image are 64 bits. Identity payloads retain only their used bytes.
     constexpr auto scalar = sizeof(std::uint64_t);
-    constexpr auto child = 24 * scalar + 2 * InlineWireIdentity{}.bytes.size();
-    constexpr auto active_child = child + 16 * scalar;
+    constexpr auto child = 30 * scalar + 2 * InlineWireIdentity{}.bytes.size();
+    constexpr auto active_child = child + 22 * scalar;
     constexpr auto parent = 21 * scalar;
     constexpr auto active_parent = parent + 6 * scalar + kMaximumCandidatesPerInstrument * active_child;
     constexpr auto execution = 11 * scalar + Impl::Execution{}.id.size();
@@ -345,7 +350,7 @@ static void read_kernel_image(Kernel& k, std::span<const std::byte> bytes, Setup
     std::size_t venue_count{};
     image(magic, version, candidates, limits, k.state_generation, k.next_child_order_id,
           k.next_dispatch_attempt_id, k.last_started_attempt, k.kill_switch, k.routing_enabled, k.recovery_only, venue_count);
-    require_checkpoint(magic == 0x5358524bU && version == 1 && candidates == k.candidate_generation &&
+    require_checkpoint(magic == 0x5358524bU && version == 2 && candidates == k.candidate_generation &&
         limits == k.configured_risk_generation && k.state_generation && k.next_child_order_id &&
         k.last_started_attempt < k.next_dispatch_attempt_id && venue_count == k.venues.size());
     for (auto& venue : k.venues) {
@@ -360,6 +365,7 @@ static void read_kernel_image(Kernel& k, std::span<const std::byte> bytes, Setup
         instrument.open_children = instrument.open_parents = 0;
     }
     k.active_parents = k.unreconciled_children = 0;
+    k.occupied_execution_keys = k.reserved_execution_keys = 0;
     k.reset_identities();
     k.child_index.clear();
     k.wire_identity_index.clear();
@@ -389,6 +395,8 @@ static void read_kernel_image(Kernel& k, std::span<const std::byte> bytes, Setup
             instrument.outstanding = *iq;
             venue.outstanding = *vq;
             ++instrument.open_children;
+            require_checkpoint(c.total_reserved_credits() <= k.executions.size() - k.reserved_execution_keys);
+            k.reserved_execution_keys += c.total_reserved_credits();
             if (c.recovered && !c.reconciled) ++k.unreconciled_children;
         }
         require_checkpoint(released == row.released_count);
@@ -418,7 +426,11 @@ static void read_kernel_image(Kernel& k, std::span<const std::byte> bytes, Setup
             (p.state == ParentState::Canceled || p.state == ParentState::Filled || p.state == ParentState::Rejected) &&
             k.parent_slot(p.original.id) == kInvalidIndex && k.completed_index.insert(p.original.id, i));
     }
-    load_slots(image, k.executions, [&](auto& e, std::size_t) { image_execution(image, e); });
+    load_slots(image, k.executions, [&](auto& e, std::size_t) {
+        image_execution(image, e);
+        ++k.occupied_execution_keys;
+    });
+    require_checkpoint(k.occupied_execution_keys <= k.executions.size() - k.reserved_execution_keys);
     bool has_account_risk{};
     image(has_account_risk);
     require_checkpoint(has_account_risk == bool(account));
@@ -443,8 +455,10 @@ void RouteKernel::restore_state(std::span<const std::byte> bytes) {
 }
 
 void RouteKernel::restore_committed_state(std::span<const std::byte> bytes) {
+    const auto refusals = impl_->execution_capacity_refusals;
     if (account_risk_) account_risk_->kernel.begin_trusted_restore();
     read_kernel_image(*impl_, bytes, account_risk_.get(), account_risk());
+    impl_->execution_capacity_refusals = refusals;
 }
 
 void RouteKernel::resume_recovery() noexcept {
@@ -459,6 +473,7 @@ void RouteKernel::resume_recovery() noexcept {
             if (c.released) continue;
             c.recovered = true;
             c.reconciled = false;
+            c.cancel_queued = false;
             ++k.unreconciled_children;
             if (c.dispatch_pending || c.state == ChildState::DispatchStarted ||
                 c.state == ChildState::PendingAcknowledgement || c.state == ChildState::Ambiguous) {

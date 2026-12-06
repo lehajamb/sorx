@@ -43,6 +43,7 @@ struct WireIdentityRequest final {
     ParentOrderId parent{};
     std::uint64_t parent_revision{1U};
     std::uint64_t session_epoch{1U};
+    std::uint64_t cancel_attempt_ordinal{1U};
 };
 
 struct WireIdentityResult final {
@@ -67,7 +68,24 @@ public:
         const WireProfileIdentity& profile, DispatchAttemptKind kind, ChildOrderId child,
         ParentOrderId parent, std::uint64_t revision, std::uint64_t epoch,
         std::span<char> output) const {
-        const auto generated = make({profile, kind, child, parent, revision, epoch});
+        const auto generated = make({profile, kind, child, parent, revision, epoch, 1U});
+        if (!generated.ok || generated.profile != profile || generated.wire_order_id.size() > output.size())
+            return 0;
+        std::copy(generated.wire_order_id.begin(), generated.wire_order_id.end(), output.begin());
+        return generated.wire_order_id.size();
+    }
+    [[nodiscard]] virtual std::size_t write_attempt(
+        const WireProfileIdentity& profile, DispatchAttemptKind kind, ChildOrderId child,
+        ParentOrderId parent, std::uint64_t revision, std::uint64_t epoch,
+        std::uint64_t cancel_attempt_ordinal, std::span<char> output) const {
+        if (kind == DispatchAttemptKind::Cancel && cancel_attempt_ordinal == 0U) {
+            return 0;
+        }
+        if (kind != DispatchAttemptKind::Cancel || cancel_attempt_ordinal == 1U) {
+            return write(profile, kind, child, parent, revision, epoch, output);
+        }
+        const auto generated = make(
+            {profile, kind, child, parent, revision, epoch, cancel_attempt_ordinal});
         if (!generated.ok || generated.profile != profile || generated.wire_order_id.size() > output.size())
             return 0;
         std::copy(generated.wire_order_id.begin(), generated.wire_order_id.end(), output.begin());
@@ -159,6 +177,10 @@ struct NormalizedExecutionReport final {
     // Labels every numeric quantity/price above. Protocol profiles report
     // Venue; the core converts once to Canonical before any accounting.
     ExecutionValueDomain value_domain{ExecutionValueDomain::Canonical};
+
+    // Populated for CancelRejected with the rejected cancel request's wire ID
+    // so the forwarding owner binds rejects to the active cancel attempt.
+    std::string cancel_wire_order_id;
 };
 
 enum class LocalDispatchState : std::uint8_t {

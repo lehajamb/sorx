@@ -50,7 +50,9 @@ public:
         if (request.profile != profiles_.front() ||
             !request.child || !request.parent ||
             request.parent_revision == 0U ||
-            request.session_epoch == 0U) {
+            request.session_epoch == 0U ||
+            (request.kind == adapters::DispatchAttemptKind::Cancel &&
+             request.cancel_attempt_ordinal == 0U)) {
             return result;
         }
         result.wire_order_id =
@@ -60,6 +62,11 @@ public:
             std::to_string(request.session_epoch) + "-" +
             std::to_string(request.parent_revision) + "-" +
             std::to_string(request.child.value());
+        if (request.kind == adapters::DispatchAttemptKind::Cancel &&
+            request.cancel_attempt_ordinal > 1U) {
+            result.wire_order_id +=
+                "-" + std::to_string(request.cancel_attempt_ordinal);
+        }
         result.ok = true;
         return result;
     }

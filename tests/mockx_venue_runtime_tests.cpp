@@ -566,8 +566,49 @@ void bounded_callback_loss_fails_closed_test() {
     assert(venue_runtime.last_error() ==
            MockXVenueRuntimeError::MarketDataCallbackQueueFull);
     assert(venue_runtime.counters().market_data_callback_losses != 0U);
+    assert(venue_runtime.counters().runtime_publication_failures == 0U);
     assert(runtime.recovery_pending());
     venue_runtime.stop();
+}
+
+void order_entry_degrade_invalidation_and_reconnect_test() {
+    TemporaryJournal journal{"degrade-invalidation"};
+    SorRuntime runtime(runtime_config(journal.path()),
+                       wire_identity_factory());
+    OfflineTransport transport;
+    transport.runtime = &runtime;
+    MockXVenueTestSeams seams;
+    seams.order_entry_transport = transport.seam();
+    seams.disable_native_market_data = true;
+    MockXVenueRuntime venue_runtime(
+        runtime, venue_config(), std::move(seams));
+    transport.venue_runtime = &venue_runtime;
+    make_ready(runtime, venue_runtime);
+
+    const ParentOrder probe{
+        ParentOrderId{99U}, InstrumentId{7U}, Side::Buy,
+        Quantity{2U}, Price{100U}, RoutingIntent::AggressiveIOC};
+    assert(runtime.trace(probe).decision.accepted());
+
+    // Malformed inbound FIX degrades QuickFIX, emitting OrderEntrySessionEvent{Degraded}
+    // followed by apply_failure_invalidation() at publisher_generation = 2.
+    assert(!venue_runtime.ingest_fix_application(
+        quickfix_config().identity, "8", 900U, {}));
+    wait_until([&] { return venue_runtime.failed(); });
+    wait_until([&] {
+        const auto view = venue_runtime.adjacency_view();
+        return view && view->failed_closed && !view->feed_ready &&
+               view->market_data_state == MarketDataState::Failed;
+    });
+    assert(venue_runtime.counters().runtime_publication_failures == 0U);
+    venue_runtime.stop();
+
+    // Even if a subsequent FIX session reconnects on a new epoch, the invalidated
+    // venue view stays ineligible until fresh LIVE market data arrives.
+    assert(runtime.publish(OrderEntrySessionEvent{
+        VenueId{1U}, 42U, OrderEntryState::Ready}));
+    const auto after_reconnect = runtime.trace(probe);
+    assert(!after_reconnect.decision.accepted());
 }
 
 }  // namespace
@@ -578,6 +619,7 @@ int main() {
     cancel_before_new_exact_order_test();
     conservative_recovery_helper_test();
     bounded_callback_loss_fails_closed_test();
+    order_entry_degrade_invalidation_and_reconnect_test();
     return 0;
 }
 

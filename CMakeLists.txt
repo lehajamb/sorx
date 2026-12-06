@@ -357,6 +357,18 @@ if(BUILD_TESTING)
         tests/multi_mockx_tests.cpp
         sorx_adapters)
 
+    add_executable(
+        sorx_retained_history_benchmark
+        tests/retained_history_benchmark.cpp)
+    target_sources(
+        sorx_retained_history_benchmark
+        PRIVATE $<TARGET_OBJECTS:sorx_test_process_policy>)
+    sorx_target_defaults(sorx_retained_history_benchmark)
+    sorx_enable_test_assertions(sorx_retained_history_benchmark)
+    target_link_libraries(
+        sorx_retained_history_benchmark
+        PRIVATE sorx_runtime sorx_adapters)
+
     set(
         SORX_CORE_LINK_GRAPH_FILE
         "${CMAKE_CURRENT_BINARY_DIR}/release-evidence/sorx_core_link_graph_$<CONFIG>.txt")

@@ -4,7 +4,10 @@
 #include <cassert>
 
 #include "sorx/runtime.hpp"
+#include "sorx/persistence/journal.hpp"
+#include "sorx/recorder/flight_recorder.hpp"
 
+#include <atomic>
 #include <filesystem>
 #include <string>
 #include <utility>
@@ -17,7 +20,7 @@ using namespace sorx;
 class RuntimeTestWireIdentityFactory final
     : public adapters::WireIdentityFactory {
 public:
-    RuntimeTestWireIdentityFactory() {
+    explicit RuntimeTestWireIdentityFactory(const bool two_venues = false) {
         profiles_.push_back(adapters::WireProfileIdentity{
             VenueId{1U},
             ProfileId{2U},
@@ -27,6 +30,17 @@ public:
             "SORX",
             "MOCKX",
         });
+        if (two_venues) {
+            profiles_.push_back(adapters::WireProfileIdentity{
+                VenueId{2U},
+                ProfileId{2U},
+                "MockXFIX44",
+                "OE-SESSION-2",
+                "FIX44.xml",
+                "SORX",
+                "MOCKX2",
+            });
+        }
     }
 
     std::span<const adapters::WireProfileIdentity> profiles()
@@ -38,10 +52,14 @@ public:
         const adapters::WireIdentityRequest& request) const override {
         adapters::WireIdentityResult result;
         result.profile = request.profile;
-        if (request.profile != profiles_.front() ||
+        const bool known_profile = std::find(
+            profiles_.begin(), profiles_.end(), request.profile) != profiles_.end();
+        if (!known_profile ||
             !request.child || !request.parent ||
             request.parent_revision == 0U ||
-            request.session_epoch == 0U) {
+            request.session_epoch == 0U ||
+            (request.kind == adapters::DispatchAttemptKind::Cancel &&
+             request.cancel_attempt_ordinal == 0U)) {
             return result;
         }
         result.wire_order_id =
@@ -51,6 +69,11 @@ public:
             std::to_string(request.session_epoch) + "-" +
             std::to_string(request.parent_revision) + "-" +
             std::to_string(request.child.value());
+        if (request.kind == adapters::DispatchAttemptKind::Cancel &&
+            request.cancel_attempt_ordinal > 1U) {
+            result.wire_order_id +=
+                "-" + std::to_string(request.cancel_attempt_ordinal);
+        }
         result.ok = true;
         return result;
     }
@@ -60,8 +83,8 @@ private:
 };
 
 std::shared_ptr<const adapters::WireIdentityFactory>
-runtime_test_wire_factory() {
-    return std::make_shared<RuntimeTestWireIdentityFactory>();
+runtime_test_wire_factory(const bool two_venues = false) {
+    return std::make_shared<RuntimeTestWireIdentityFactory>(two_venues);
 }
 
 std::filesystem::path temporary_journal() {
@@ -413,6 +436,797 @@ int main() {
         assert(uncertain.risk_reservation == uncertain.ordered);
         assert(state.parents.back().state == ParentState::Suspended);
         assert(!recovered_after_dispatch.complete_recovery());
+    }
+
+    for (const bool use_fram : {false, true}) {
+        // Public runtime red-to-green gate: 5-lot NEW -> venue ACK -> cancel ->
+        // late local DefinitelyUnsent, plus CancelRejected ordinal across file & FRAM restart.
+        const auto race_path = use_fram
+            ? std::filesystem::path{}
+            : (std::filesystem::temp_directory_path() / "sorx-runtime-ack-cancel-race.journal");
+        if (!use_fram) {
+            std::filesystem::remove(race_path, ignored);
+            std::filesystem::remove(race_path.string() + ".lock", ignored);
+            std::filesystem::remove(race_path.string() + ".checkpoint", ignored);
+            std::filesystem::remove(race_path.string() + ".checkpoint.tmp", ignored);
+        }
+        std::vector<std::byte> fram_medium(2048U * recorder::kRingFramSlotBytes);
+        const auto make_log = [&](const bool reopen) -> std::unique_ptr<recorder::ICommitLog> {
+            if (!use_fram) return nullptr;
+            return std::make_unique<recorder::RingFramCommitLog>(
+                fram_medium, 128U, 64U, reopen);
+        };
+
+        std::string first_cancel_wire;
+        std::string second_cancel_wire;
+        ChildSnapshot active_child;
+        {
+            auto cfg = configuration(race_path);
+            cfg.validated.venues.front().cancel_egress_capacity = 4U;
+            cfg.validated.venues.front().normal_egress_capacity = 4U;
+            cfg.validated.route_critical_hash =
+                config::compute_route_critical_hash(cfg.validated);
+            cfg.validated.route_critical_hash_hex =
+                config::sha256_hex(cfg.validated.route_critical_hash);
+
+            SorRuntime runtime(cfg, runtime_test_wire_factory(), make_log(false));
+            publish_live(runtime);
+            assert(runtime.complete_recovery());
+
+            const ParentOrder gtc{
+                ParentOrderId{501U},
+                InstrumentId{7U},
+                Side::Buy,
+                Quantity{5U},
+                Price{98U},
+                RoutingIntent::PassiveGTC,
+            };
+            assert(runtime.submit(gtc).accepted());
+            const auto polled_new = runtime.poll_egress(VenueId{1U});
+            assert(polled_new.has_value());
+            const auto& new_intent = std::get<DispatchNewEffect>(*polled_new).intent;
+
+            adapters::NormalizedExecutionReport venue_ack;
+            venue_ack.venue = new_intent.venue;
+            venue_ack.session_epoch = new_intent.session_epoch;
+            venue_ack.wire_order_id = new_intent.wire_order_id;
+            venue_ack.execution_id = "VENUE-ACK-501";
+            venue_ack.durable_report_key = "VENUE-ACK-501";
+            venue_ack.kind = adapters::ExecutionKind::Acknowledged;
+            venue_ack.status = adapters::NormalizedOrderStatus::Working;
+            venue_ack.cumulative_quantity = Quantity{};
+            venue_ack.leaves_quantity = Quantity{5U};
+            assert(runtime.publish(ExecutionReportEvent{venue_ack}));
+
+            assert(runtime.cancel(gtc.id).accepted());
+            const auto replace_after_cancel = runtime.replace(
+                ParentReplace{gtc.id, Quantity{6U}, Price{98U}});
+            assert(!replace_after_cancel.accepted());
+            assert(replace_after_cancel.error == CommandError::InvalidCommand);
+
+            adapters::LocalDispatchResult late_unsent = accepted_new(new_intent);
+            late_unsent.state = adapters::LocalDispatchState::DefinitelyUnsent;
+            late_unsent.detail = "late local callback after venue ack";
+            assert(runtime.publish(LocalDispatchEvent{late_unsent}));
+
+            const auto polled_cancel_1 = runtime.poll_egress(VenueId{1U});
+            assert(polled_cancel_1.has_value());
+            assert(!runtime.poll_egress(VenueId{1U}).has_value());
+            const auto& cancel_1 =
+                std::get<DispatchCancelEffect>(*polled_cancel_1).intent;
+            first_cancel_wire = cancel_1.cancel_wire_order_id;
+
+            auto state = runtime.inspect();
+            assert(state.children.size() == 1U);
+            assert(state.children.front().risk_reservation == Quantity{5U});
+            assert(state.parents.front().state == ParentState::CancelPending);
+
+            adapters::LocalDispatchResult cancel_1_accepted;
+            cancel_1_accepted.child = cancel_1.child;
+            cancel_1_accepted.state = adapters::LocalDispatchState::AcceptedLocally;
+            cancel_1_accepted.kind = adapters::DispatchAttemptKind::Cancel;
+            cancel_1_accepted.attempt_id = cancel_1.dispatch_attempt_id;
+            cancel_1_accepted.venue = cancel_1.venue;
+            cancel_1_accepted.session_epoch = cancel_1.session_epoch;
+            cancel_1_accepted.wire_order_id = cancel_1.cancel_wire_order_id;
+            assert(runtime.publish(LocalDispatchEvent{cancel_1_accepted}));
+
+            adapters::NormalizedExecutionReport cxl_rej_1;
+            cxl_rej_1.venue = cancel_1.venue;
+            cxl_rej_1.session_epoch = cancel_1.session_epoch;
+            cxl_rej_1.wire_order_id = new_intent.wire_order_id;
+            cxl_rej_1.cancel_wire_order_id = first_cancel_wire;
+            cxl_rej_1.durable_report_key = "CXLREJ-501-1";
+            cxl_rej_1.kind = adapters::ExecutionKind::CancelRejected;
+            cxl_rej_1.status = adapters::NormalizedOrderStatus::Working;
+            assert(runtime.publish(ExecutionReportEvent{cxl_rej_1}));
+
+            assert(runtime.cancel(gtc.id).accepted());
+            const auto polled_cancel_2 = runtime.poll_egress(VenueId{1U});
+            assert(polled_cancel_2.has_value());
+            const auto& cancel_2 =
+                std::get<DispatchCancelEffect>(*polled_cancel_2).intent;
+            second_cancel_wire = cancel_2.cancel_wire_order_id;
+            assert(second_cancel_wire != first_cancel_wire);
+
+            adapters::LocalDispatchResult cancel_2_accepted;
+            cancel_2_accepted.child = cancel_2.child;
+            cancel_2_accepted.state = adapters::LocalDispatchState::AcceptedLocally;
+            cancel_2_accepted.kind = adapters::DispatchAttemptKind::Cancel;
+            cancel_2_accepted.attempt_id = cancel_2.dispatch_attempt_id;
+            cancel_2_accepted.venue = cancel_2.venue;
+            cancel_2_accepted.session_epoch = cancel_2.session_epoch;
+            cancel_2_accepted.wire_order_id = second_cancel_wire;
+            assert(runtime.publish(LocalDispatchEvent{cancel_2_accepted}));
+            active_child = runtime.inspect().children.front();
+        }
+        {
+            auto cfg = configuration(race_path);
+            cfg.validated.venues.front().cancel_egress_capacity = 4U;
+            cfg.validated.venues.front().normal_egress_capacity = 4U;
+            cfg.validated.route_critical_hash =
+                config::compute_route_critical_hash(cfg.validated);
+            cfg.validated.route_critical_hash_hex =
+                config::sha256_hex(cfg.validated.route_critical_hash);
+
+            SorRuntime restarted(cfg, runtime_test_wire_factory(), make_log(true));
+            publish_live(restarted);
+
+            // Delayed CancelRejected from attempt #1 after restart must leave attempt #2 intact.
+            adapters::NormalizedExecutionReport stale_rej;
+            stale_rej.venue = active_child.venue;
+            stale_rej.session_epoch = active_child.session_epoch;
+            stale_rej.wire_order_id = active_child.wire_order_id;
+            stale_rej.cancel_wire_order_id = first_cancel_wire;
+            stale_rej.durable_report_key = "CXLREJ-501-STALE";
+            stale_rej.kind = adapters::ExecutionKind::CancelRejected;
+            stale_rej.status = adapters::NormalizedOrderStatus::Working;
+            assert(restarted.publish(ExecutionReportEvent{stale_rej}));
+
+            auto state = restarted.inspect();
+            assert(state.children.front().cancel_wire_order_id == second_cancel_wire);
+            assert(state.children.front().risk_reservation == Quantity{5U});
+
+            adapters::NormalizedExecutionReport terminal_canceled;
+            terminal_canceled.venue = active_child.venue;
+            terminal_canceled.session_epoch = active_child.session_epoch;
+            terminal_canceled.wire_order_id = active_child.wire_order_id;
+            terminal_canceled.execution_id = "CXL-TERM-501";
+            terminal_canceled.durable_report_key = "CXL-TERM-501";
+            terminal_canceled.kind = adapters::ExecutionKind::Canceled;
+            terminal_canceled.status = adapters::NormalizedOrderStatus::Canceled;
+            terminal_canceled.cumulative_quantity = Quantity{};
+            terminal_canceled.leaves_quantity = Quantity{};
+            assert(restarted.publish(ExecutionReportEvent{terminal_canceled}));
+
+            state = restarted.inspect();
+            assert(state.children.front().state == ChildState::Canceled);
+            assert(state.children.front().risk_reservation == Quantity{});
+            assert(state.parents.front().state == ParentState::Canceled);
+        }
+
+        if (!use_fram) {
+            std::filesystem::remove(race_path, ignored);
+            std::filesystem::remove(race_path.string() + ".lock", ignored);
+            std::filesystem::remove(race_path.string() + ".checkpoint", ignored);
+            std::filesystem::remove(race_path.string() + ".checkpoint.tmp", ignored);
+        }
+    }
+
+    {
+        // Committed terminal ExecutionReport during recovery clears the child's
+        // recovery obligation without requiring a separate ReconciliationEvent.
+        const auto obligation_path =
+            std::filesystem::temp_directory_path() / "sorx-runtime-terminal-obligation.journal";
+        std::filesystem::remove(obligation_path, ignored);
+        std::filesystem::remove(obligation_path.string() + ".lock", ignored);
+        std::filesystem::remove(obligation_path.string() + ".checkpoint", ignored);
+
+        ChildSnapshot seeded_child;
+        {
+            SorRuntime runtime(configuration(obligation_path), runtime_test_wire_factory());
+            publish_live(runtime);
+            assert(runtime.complete_recovery());
+            const ParentOrder gtc{
+                ParentOrderId{610U}, InstrumentId{7U}, Side::Buy,
+                Quantity{4U}, Price{98U}, RoutingIntent::PassiveGTC};
+            assert(runtime.submit(gtc).accepted());
+            const auto polled = runtime.poll_egress(VenueId{1U});
+            assert(polled.has_value());
+            const auto& sent = std::get<DispatchNewEffect>(*polled).intent;
+            assert(runtime.publish(LocalDispatchEvent{accepted_new(sent)}));
+            seeded_child = runtime.inspect().children.front();
+        }
+        {
+            SorRuntime restarted(configuration(obligation_path), runtime_test_wire_factory());
+            assert(restarted.recovery_pending());
+            publish_live(restarted);
+            assert(!restarted.complete_recovery());
+
+            adapters::NormalizedExecutionReport terminal_fill;
+            terminal_fill.venue = seeded_child.venue;
+            terminal_fill.session_epoch = seeded_child.session_epoch;
+            terminal_fill.wire_order_id = seeded_child.wire_order_id;
+            terminal_fill.execution_id = "RECOVERY-DIRECT-FILL-610";
+            terminal_fill.durable_report_key = "RECOVERY-DIRECT-FILL-610";
+            terminal_fill.kind = adapters::ExecutionKind::Trade;
+            terminal_fill.status = adapters::NormalizedOrderStatus::Filled;
+            terminal_fill.last_quantity = Quantity{4U};
+            terminal_fill.last_price = Price{98U};
+            terminal_fill.cumulative_quantity = Quantity{4U};
+            terminal_fill.leaves_quantity = Quantity{};
+            assert(restarted.publish(ExecutionReportEvent{terminal_fill}));
+            assert(restarted.complete_recovery());
+            assert(!restarted.recovery_pending());
+        }
+
+        std::filesystem::remove(obligation_path, ignored);
+        std::filesystem::remove(obligation_path.string() + ".lock", ignored);
+        std::filesystem::remove(obligation_path.string() + ".checkpoint", ignored);
+    }
+
+    {
+        // Uncertain commit outcome (exception thrown after underlying FRAM commit)
+        // reopens committed bytes and latches fail_stopped cleanly.
+        class UncertainCommitLog final : public recorder::ICommitLog {
+        public:
+            explicit UncertainCommitLog(std::span<std::byte> storage)
+                : inner_(storage, 128U, 64U, false) {}
+
+            std::atomic<bool> fail_after_commit{false};
+
+            [[nodiscard]] recorder::CommitStatus try_commit_sync(
+                const recorder::DurabilityLane lane,
+                const std::uint64_t producer_sequence,
+                const std::uint64_t leadership_epoch,
+                const std::uint64_t configuration_generation,
+                const std::span<const std::byte> intent_bytes,
+                recorder::CommitReceipt& receipt) noexcept override {
+                const auto status = inner_.try_commit_sync(
+                    lane,
+                    producer_sequence,
+                    leadership_epoch,
+                    configuration_generation,
+                    intent_bytes,
+                    receipt);
+                if (fail_after_commit.load(std::memory_order_acquire) &&
+                    status == recorder::CommitStatus::Committed &&
+                    intent_bytes.size() >= 4U &&
+                    intent_bytes[0] == std::byte{'S'} &&
+                    intent_bytes[1] == std::byte{'X'} &&
+                    intent_bytes[2] == std::byte{'T'} &&
+                    intent_bytes[3] == std::byte{1U}) {
+                    // Simulate SPI readback timeout/mismatch after FRAM committed SXT\x01.
+                    receipt.commit_seq = 0U;
+                }
+                return status;
+            }
+            [[nodiscard]] recorder::CommitSeq durable_high_water() const noexcept override {
+                return inner_.durable_high_water();
+            }
+            [[nodiscard]] recorder::ReadStatus read_intent(
+                const recorder::CommitSeq seq,
+                const std::span<std::byte> destination,
+                std::size_t& actual_size,
+                recorder::CommitReceipt& receipt) const noexcept override {
+                return inner_.read_intent(seq, destination, actual_size, receipt);
+            }
+            [[nodiscard]] recorder::ReplayStatus replay(
+                const recorder::ReplayRange range,
+                recorder::ICommitReplaySink& sink) const noexcept override {
+                return inner_.replay(range, sink);
+            }
+            [[nodiscard]] recorder::AcknowledgeStatus acknowledge(
+                const recorder::CommitSeq through_seq) noexcept override {
+                return inner_.acknowledge(through_seq);
+            }
+            [[nodiscard]] recorder::CommitLogMetadata metadata() const noexcept override {
+                return inner_.metadata();
+            }
+
+        private:
+            recorder::RingFramCommitLog inner_;
+        };
+
+        std::vector<std::byte> medium(2048U * recorder::kRingFramSlotBytes);
+        auto uncertain = std::make_unique<UncertainCommitLog>(medium);
+        auto* raw_uncertain = uncertain.get();
+        SorRuntime runtime(configuration({}), runtime_test_wire_factory(), std::move(uncertain));
+        publish_live(runtime);
+        assert(runtime.complete_recovery());
+
+        raw_uncertain->fail_after_commit.store(true, std::memory_order_release);
+        const ParentOrder order_uncertain{
+            ParentOrderId{620U}, InstrumentId{7U}, Side::Buy,
+            Quantity{2U}, Price{100U}, RoutingIntent::AggressiveIOC};
+        const auto receipt = runtime.submit(order_uncertain);
+        assert(!receipt.accepted());
+        assert(receipt.error == CommandError::JournalFailure);
+        assert(runtime.failed());
+        assert(!runtime.poll_egress(VenueId{1U}).has_value());
+        // Reopened committed bytes reflect the batch that actually landed in FRAM.
+        assert(runtime.inspect().parents.size() == 1U);
+    }
+
+    {
+        // Incompatible persisted runtime_state_version (v1) fails closed with IncompatibleJournal.
+        const auto v1_path =
+            std::filesystem::temp_directory_path() / "sorx-runtime-old-v1.journal";
+        std::filesystem::remove(v1_path, ignored);
+        std::filesystem::remove(v1_path.string() + ".lock", ignored);
+        std::filesystem::remove(v1_path.string() + ".checkpoint", ignored);
+
+        const auto cfg = configuration(v1_path);
+        {
+            persistence::JournalHeader header;
+            header.schema_version = cfg.validated.schema_version;
+            header.account_context = cfg.validated.account_id;
+            for (std::size_t i = 0U; i < header.route_critical_hash.size(); ++i) {
+                header.route_critical_hash[i] =
+                    static_cast<std::byte>(cfg.validated.route_critical_hash[i]);
+            }
+            persistence::Journal raw_journal(v1_path, header);
+            const std::array<std::byte, 8U> fake_v1_payload{
+                std::byte{0x53}, std::byte{0x58}, std::byte{0x52}, std::byte{0x53},
+                std::byte{0x00}, std::byte{0x01}, std::byte{0x00}, std::byte{0x00}};
+            const std::array<persistence::RecordView, 1U> records{{
+                persistence::RecordView{2'000U, 1U, 1U, fake_v1_payload},
+            }};
+            static_cast<void>(raw_journal.append_views(records));
+        }
+
+        bool caught_incompatible = false;
+        try {
+            SorRuntime incompatible(cfg, runtime_test_wire_factory());
+            static_cast<void>(incompatible);
+        } catch (const persistence::IncompatibleJournal&) {
+            caught_incompatible = true;
+        }
+        assert(caught_incompatible);
+
+        std::filesystem::remove(v1_path, ignored);
+        std::filesystem::remove(v1_path.string() + ".lock", ignored);
+        std::filesystem::remove(v1_path.string() + ".checkpoint", ignored);
+
+        // Also test checkpoint v1 payload failing closed with IncompatibleJournal.
+        {
+            persistence::JournalHeader header;
+            header.schema_version = cfg.validated.schema_version;
+            header.account_context = cfg.validated.account_id;
+            for (std::size_t i = 0U; i < header.route_critical_hash.size(); ++i) {
+                header.route_critical_hash[i] =
+                    static_cast<std::byte>(cfg.validated.route_critical_hash[i]);
+            }
+            persistence::Journal raw_journal(v1_path, header);
+            const std::array<std::byte, 8U> fake_v1_payload{
+                std::byte{0x53}, std::byte{0x58}, std::byte{0x52}, std::byte{0x53},
+                std::byte{0x00}, std::byte{0x01}, std::byte{0x00}, std::byte{0x00}};
+            const std::array<persistence::RecordView, 1U> records{{
+                persistence::RecordView{2'000U, 2U, 1U, fake_v1_payload},
+            }};
+            const auto committed = raw_journal.append_views(records);
+            persistence::CheckpointWriter writer(
+                std::filesystem::path{v1_path.string() + ".checkpoint"}, header);
+            writer.write(committed.last_record_id, committed.batch_id, fake_v1_payload);
+        }
+        bool caught_incompatible_checkpoint = false;
+        try {
+            SorRuntime incompatible(cfg, runtime_test_wire_factory());
+            static_cast<void>(incompatible);
+        } catch (const persistence::IncompatibleJournal&) {
+            caught_incompatible_checkpoint = true;
+        }
+        assert(caught_incompatible_checkpoint);
+
+        std::filesystem::remove(v1_path, ignored);
+        std::filesystem::remove(v1_path.string() + ".lock", ignored);
+        std::filesystem::remove(v1_path.string() + ".checkpoint", ignored);
+    }
+
+    // 8-key public-runtime capacity gate: single 5-lot child + file/FRAM restart,
+    // and split siblings sharing the 8-key pool.
+    for (const bool use_fram : {false, true}) {
+        const auto pool_path = use_fram
+            ? std::filesystem::path{}
+            : (std::filesystem::temp_directory_path() / "sorx-runtime-8key-gate.journal");
+        if (!use_fram) {
+            std::filesystem::remove(pool_path, ignored);
+            std::filesystem::remove(pool_path.string() + ".lock", ignored);
+            std::filesystem::remove(pool_path.string() + ".checkpoint", ignored);
+            std::filesystem::remove(pool_path.string() + ".checkpoint.tmp", ignored);
+        }
+        std::vector<std::byte> fram_medium(2048U * recorder::kRingFramSlotBytes);
+        const auto make_log = [&](const bool reopen) -> std::unique_ptr<recorder::ICommitLog> {
+            if (!use_fram) return nullptr;
+            return std::make_unique<recorder::RingFramCommitLog>(
+                fram_medium, 128U, 64U, reopen);
+        };
+
+        auto make_cfg = [&] {
+            auto cfg = configuration(pool_path);
+            cfg.validated.core.capacities.executions = 8U;
+            cfg.validated.venues.front().cancel_egress_capacity = 8U;
+            cfg.validated.venues.front().normal_egress_capacity = 8U;
+            cfg.validated.route_critical_hash =
+                config::compute_route_critical_hash(cfg.validated);
+            cfg.validated.route_critical_hash_hex =
+                config::sha256_hex(cfg.validated.route_critical_hash);
+            return cfg;
+        };
+
+        ChildSnapshot live_child;
+        std::string active_cancel_wire;
+        adapters::NormalizedExecutionReport trade_one;
+        {
+            SorRuntime runtime(make_cfg(), runtime_test_wire_factory(), make_log(false));
+            publish_live(runtime);
+            assert(runtime.complete_recovery());
+
+            // 5-lot GTC child reserves 5 + 1 ACK + 1 terminal = 7 of 8 keys.
+            const ParentOrder five_lot{
+                ParentOrderId{701U}, InstrumentId{7U}, Side::Buy,
+                Quantity{5U}, Price{98U}, RoutingIntent::PassiveGTC};
+            assert(runtime.submit(five_lot).accepted());
+            auto snap = runtime.inspect();
+            assert(snap.execution_dedup_capacity == 8U);
+            assert(snap.execution_dedup_reserved == 7U);
+            assert(snap.execution_dedup_occupied == 0U);
+
+            // Oversized 2-lot sibling needs 4 keys > 1 unreserved: refused before wire!
+            const ParentOrder oversized_sibling{
+                ParentOrderId{702U}, InstrumentId{7U}, Side::Buy,
+                Quantity{2U}, Price{98U}, RoutingIntent::PassiveGTC};
+            const auto refused = runtime.submit(oversized_sibling);
+            assert(!refused.accepted());
+            assert(refused.error == CommandError::IngressSaturated);
+            snap = runtime.inspect();
+            assert(snap.execution_capacity_refusals == 1U);
+            assert(snap.children.size() == 1U);
+
+            const auto new_eff = runtime.poll_egress(VenueId{1U});
+            assert(new_eff.has_value());
+            assert(!runtime.poll_egress(VenueId{1U}).has_value());
+            const auto& sent_new = std::get<DispatchNewEffect>(*new_eff).intent;
+            assert(runtime.publish(LocalDispatchEvent{accepted_new(sent_new)}));
+
+            // Interleave repeated Working statuses (more than unreserved slack!).
+            for (int s = 1; s <= 4; ++s) {
+                adapters::NormalizedExecutionReport working;
+                working.venue = sent_new.venue;
+                working.session_epoch = sent_new.session_epoch;
+                working.wire_order_id = sent_new.wire_order_id;
+                working.execution_id = "STAT-701-" + std::to_string(s);
+                working.durable_report_key = working.execution_id;
+                working.kind = adapters::ExecutionKind::Acknowledged;
+                working.status = adapters::NormalizedOrderStatus::Working;
+                working.cumulative_quantity = Quantity{};
+                working.leaves_quantity = Quantity{5U};
+                assert(runtime.publish(ExecutionReportEvent{working}));
+            }
+
+            // Distinct 1-lot trade #1 + #2.
+            trade_one.venue = sent_new.venue;
+            trade_one.session_epoch = sent_new.session_epoch;
+            trade_one.wire_order_id = sent_new.wire_order_id;
+            trade_one.execution_id = "TRD-701-1";
+            trade_one.durable_report_key = "TRD-701-1";
+            trade_one.kind = adapters::ExecutionKind::Trade;
+            trade_one.status = adapters::NormalizedOrderStatus::PartiallyFilled;
+            trade_one.last_quantity = Quantity{1U};
+            trade_one.last_price = Price{98U};
+            trade_one.cumulative_quantity = Quantity{1U};
+            trade_one.leaves_quantity = Quantity{4U};
+            assert(runtime.publish(ExecutionReportEvent{trade_one}));
+
+            auto trade_two = trade_one;
+            trade_two.execution_id = "TRD-701-2";
+            trade_two.durable_report_key = "TRD-701-2";
+            trade_two.cumulative_quantity = Quantity{2U};
+            trade_two.leaves_quantity = Quantity{3U};
+            assert(runtime.publish(ExecutionReportEvent{trade_two}));
+
+            // Cancel reject followed by fresh cancel when unreserved slack == 0!
+            assert(runtime.cancel(five_lot.id).accepted());
+            const auto cxl_eff_1 = runtime.poll_egress(VenueId{1U});
+            assert(cxl_eff_1.has_value());
+            const auto& cxl_1 = std::get<DispatchCancelEffect>(*cxl_eff_1).intent;
+            adapters::LocalDispatchResult cxl_1_ok;
+            cxl_1_ok.child = cxl_1.child;
+            cxl_1_ok.state = adapters::LocalDispatchState::AcceptedLocally;
+            cxl_1_ok.kind = adapters::DispatchAttemptKind::Cancel;
+            cxl_1_ok.attempt_id = cxl_1.dispatch_attempt_id;
+            cxl_1_ok.venue = cxl_1.venue;
+            cxl_1_ok.session_epoch = cxl_1.session_epoch;
+            cxl_1_ok.wire_order_id = cxl_1.cancel_wire_order_id;
+            assert(runtime.publish(LocalDispatchEvent{cxl_1_ok}));
+
+            adapters::NormalizedExecutionReport cxl_rej;
+            cxl_rej.venue = cxl_1.venue;
+            cxl_rej.session_epoch = cxl_1.session_epoch;
+            cxl_rej.wire_order_id = sent_new.wire_order_id;
+            cxl_rej.cancel_wire_order_id = cxl_1.cancel_wire_order_id;
+            cxl_rej.durable_report_key = "CXLREJ-701-1";
+            cxl_rej.kind = adapters::ExecutionKind::CancelRejected;
+            cxl_rej.status = adapters::NormalizedOrderStatus::Working;
+            assert(runtime.publish(ExecutionReportEvent{cxl_rej}));
+
+            // Delayed duplicate trade #1 does not double-book!
+            assert(runtime.publish(ExecutionReportEvent{trade_one}));
+            assert(runtime.inspect().parents.front().cumulative_filled == Quantity{2U});
+
+            assert(runtime.cancel(five_lot.id).accepted());
+            const auto cxl_eff_2 = runtime.poll_egress(VenueId{1U});
+            assert(cxl_eff_2.has_value());
+            const auto& cxl_2 = std::get<DispatchCancelEffect>(*cxl_eff_2).intent;
+            active_cancel_wire = cxl_2.cancel_wire_order_id;
+            assert(active_cancel_wire != cxl_1.cancel_wire_order_id);
+            adapters::LocalDispatchResult cxl_2_ok = cxl_1_ok;
+            cxl_2_ok.attempt_id = cxl_2.dispatch_attempt_id;
+            cxl_2_ok.wire_order_id = active_cancel_wire;
+            assert(runtime.publish(LocalDispatchEvent{cxl_2_ok}));
+
+            snap = runtime.inspect();
+            live_child = snap.children.front();
+            assert(live_child.filled == Quantity{2U});
+            assert(live_child.risk_reservation == Quantity{3U});
+            assert(snap.execution_dedup_occupied == 4U);  // ACK-1, STAT-2, TRD-1, TRD-2
+            assert(snap.execution_dedup_reserved == 4U);  // 3 remaining fill + 1 terminal
+        }
+        {
+            SorRuntime restarted(make_cfg(), runtime_test_wire_factory(), make_log(true));
+            publish_live(restarted);
+            auto snap = restarted.inspect();
+            assert(snap.execution_dedup_occupied == 4U);
+            assert(snap.execution_dedup_reserved == 4U);
+            assert(snap.children.front().risk_reservation == Quantity{3U});
+
+            // Duplicate trade #1 after restart still dedupes!
+            assert(restarted.publish(ExecutionReportEvent{trade_one}));
+            assert(restarted.inspect().parents.front().cumulative_filled == Quantity{2U});
+
+            // Genuine terminal Canceled books into its reserved terminal slot and zeroes risk!
+            adapters::NormalizedExecutionReport terminal_cxl;
+            terminal_cxl.venue = live_child.venue;
+            terminal_cxl.session_epoch = live_child.session_epoch;
+            terminal_cxl.wire_order_id = live_child.wire_order_id;
+            terminal_cxl.execution_id = "TERM-CXL-701";
+            terminal_cxl.durable_report_key = "TERM-CXL-701";
+            terminal_cxl.kind = adapters::ExecutionKind::Canceled;
+            terminal_cxl.status = adapters::NormalizedOrderStatus::Canceled;
+            terminal_cxl.cumulative_quantity = Quantity{2U};
+            terminal_cxl.leaves_quantity = Quantity{};
+            assert(restarted.publish(ExecutionReportEvent{terminal_cxl}));
+            assert(restarted.complete_recovery());
+
+            snap = restarted.inspect();
+            assert(snap.children.front().state == ChildState::Canceled);
+            assert(snap.children.front().risk_reservation == Quantity{});
+            assert(snap.parents.front().cumulative_filled == Quantity{2U});
+            assert(snap.parents.front().explicit_remainder == Quantity{3U});
+            assert(snap.execution_dedup_reserved == 0U);
+            assert(snap.execution_dedup_occupied == 5U);
+        }
+
+        if (!use_fram) {
+            std::filesystem::remove(pool_path, ignored);
+            std::filesystem::remove(pool_path.string() + ".lock", ignored);
+            std::filesystem::remove(pool_path.string() + ".checkpoint", ignored);
+            std::filesystem::remove(pool_path.string() + ".checkpoint.tmp", ignored);
+        }
+    }
+
+    {
+        // Split siblings sharing an 8-key pool (2 venues: 2 lots + 2 lots = 4 + 4 = 8 keys).
+        auto cfg = configuration({});
+        cfg.validated.core.maximum_aggressive_venues = 2U;
+        cfg.validated.core.capacities.executions = 8U;
+        const VenueRiskLimit v2_limit{VenueId{2U}, true, Quantity{1'000U}};
+        cfg.validated.core.risk.venues.push_back(v2_limit);
+        cfg.validated.venues.front().normal_egress_capacity = 4U;
+        cfg.validated.venues.front().cancel_egress_capacity = 4U;
+        auto v2 = cfg.validated.venues.front();
+        v2.id = VenueId{2U};
+        v2.name = "VENUE_2";
+        v2.risk = v2_limit;
+        v2.market_data_channel_id = ChannelId{2U};
+        v2.market_data_session_identity = "MD-SESSION-2";
+        v2.order_entry_session_identity = "OE-SESSION-2";
+        v2.target_comp_id = "MOCKX2";
+        cfg.validated.venues.push_back(v2);
+        auto r2 = cfg.validated.routes.front();
+        r2.venue = VenueId{2U};
+        r2.venue_name = "VENUE_2";
+        r2.wire_symbol = "ALPHA_2";
+        r2.aggressive_priority = 2U;
+        cfg.validated.routes.push_back(r2);
+        cfg.validated.route_critical_hash =
+            config::compute_route_critical_hash(cfg.validated);
+        cfg.validated.route_critical_hash_hex =
+            config::sha256_hex(cfg.validated.route_critical_hash);
+
+        std::vector<std::byte> split_fram(2048U * recorder::kRingFramSlotBytes);
+        SorRuntime split_rt(
+            cfg,
+            runtime_test_wire_factory(true),
+            std::make_unique<recorder::RingFramCommitLog>(split_fram, 128U, 64U, false));
+
+        auto publish_venue = [&](const VenueId v, const Quantity ask_qty) {
+            assert(split_rt.publish(OrderEntrySessionEvent{v, 1U, OrderEntryState::Ready}));
+            auto view = live_view();
+            view.venue = v;
+            view.book->venue = v;
+            view.book->channel = ChannelId{v.value()};
+            view.book->asks[0].quantity = ask_qty;
+            assert(split_rt.publish(RuntimeViewPublishedEvent{InstrumentId{7U}, view}));
+        };
+        publish_venue(VenueId{1U}, Quantity{3U});
+        publish_venue(VenueId{2U}, Quantity{3U});
+        assert(split_rt.complete_recovery());
+
+        // 5-lot IOC splits 3 + 2 -> needs (3+2) + (2+2) = 9 keys > 8: refused all-or-nothing!
+        const auto split_refused = split_rt.submit({
+            ParentOrderId{801U}, InstrumentId{7U}, Side::Buy,
+            Quantity{5U}, Price{100U}, RoutingIntent::AggressiveIOC});
+        assert(!split_refused.accepted());
+        assert(split_refused.error == CommandError::IngressSaturated);
+        assert(split_rt.inspect().children.empty());
+
+        // Re-publish 2 lots on Venue 1 so 4-lot IOC splits 2 + 2 -> needs 4 + 4 = 8 keys == 8!
+        publish_venue(VenueId{1U}, Quantity{2U});
+        assert(split_rt.submit({
+            ParentOrderId{802U}, InstrumentId{7U}, Side::Buy,
+            Quantity{4U}, Price{100U}, RoutingIntent::AggressiveIOC}).accepted());
+        auto snap = split_rt.inspect();
+        assert(snap.children.size() == 2U);
+        assert(snap.execution_dedup_reserved == 8U);
+
+        for (const VenueId v : {VenueId{1U}, VenueId{2U}}) {
+            const auto eff = split_rt.poll_egress(v);
+            assert(eff.has_value());
+            const auto& intent = std::get<DispatchNewEffect>(*eff).intent;
+            assert(split_rt.publish(LocalDispatchEvent{accepted_new(intent)}));
+            adapters::NormalizedExecutionReport fill;
+            fill.venue = v;
+            fill.session_epoch = 1U;
+            fill.wire_order_id = intent.wire_order_id;
+            fill.execution_id = "SPLIT-FILL-" + std::to_string(v.value());
+            fill.durable_report_key = fill.execution_id;
+            fill.kind = adapters::ExecutionKind::Trade;
+            fill.status = adapters::NormalizedOrderStatus::Filled;
+            fill.last_quantity = Quantity{2U};
+            fill.last_price = Price{100U};
+            fill.cumulative_quantity = Quantity{2U};
+            fill.leaves_quantity = Quantity{};
+            assert(split_rt.publish(ExecutionReportEvent{fill}));
+        }
+        snap = split_rt.inspect();
+        assert(snap.parents.front().state == ParentState::Filled);
+        assert(snap.parents.front().cumulative_filled == Quantity{4U});
+        assert(snap.execution_dedup_reserved == 0U);
+        assert(snap.execution_dedup_occupied == 2U);
+    }
+
+    {
+        // B4 gate: Degraded x 2 -> failure invalidation -> FIX reconnect.
+        // Publisher sequence (1 -> 2) is decoupled from internal slot generation
+        // (1 -> 2 -> 3 -> 4 -> 5), keeping Venue 1 fail-closed across reconnect
+        // while healthy Venue 2 remains eligible.
+        auto cfg = configuration({});
+        cfg.validated.core.maximum_aggressive_venues = 2U;
+        const VenueRiskLimit v2_limit{VenueId{2U}, true, Quantity{1'000U}};
+        cfg.validated.core.risk.venues.push_back(v2_limit);
+        cfg.validated.venues.front().normal_egress_capacity = 4U;
+        cfg.validated.venues.front().cancel_egress_capacity = 4U;
+        auto v2 = cfg.validated.venues.front();
+        v2.id = VenueId{2U};
+        v2.name = "VENUE_2";
+        v2.risk = v2_limit;
+        v2.market_data_channel_id = ChannelId{2U};
+        v2.market_data_session_identity = "MD-SESSION-2";
+        v2.order_entry_session_identity = "OE-SESSION-2";
+        v2.target_comp_id = "MOCKX2";
+        cfg.validated.venues.push_back(v2);
+        auto r2 = cfg.validated.routes.front();
+        r2.venue = VenueId{2U};
+        r2.venue_name = "VENUE_2";
+        r2.wire_symbol = "ALPHA_2";
+        r2.aggressive_priority = 2U;
+        cfg.validated.routes.push_back(r2);
+        cfg.validated.route_critical_hash =
+            config::compute_route_critical_hash(cfg.validated);
+        cfg.validated.route_critical_hash_hex =
+            config::sha256_hex(cfg.validated.route_critical_hash);
+
+        std::vector<std::byte> flap_fram(2048U * recorder::kRingFramSlotBytes);
+        SorRuntime rt(
+            cfg,
+            runtime_test_wire_factory(true),
+            std::make_unique<recorder::RingFramCommitLog>(flap_fram, 128U, 64U, false));
+
+        auto make_venue_view = [](const VenueId v, const std::uint64_t pub_gen,
+                                  const Price ask_px, const bool live_md) {
+            CandidateRuntimeView view;
+            view.venue = v;
+            view.adjacency_generation = pub_gen;
+            view.conversion_compatible = true;
+            if (live_md) {
+                md::BookView b;
+                b.venue = v;
+                b.channel = ChannelId{v.value()};
+                b.profile = ProfileId{1U};
+                b.instrument = InstrumentId{7U};
+                b.feed_session_epoch = 1U;
+                b.recovery_generation = pub_gen;
+                b.view_generation = pub_gen;
+                b.last_applied_sequence = pub_gen * 10U;
+                b.next_sequence = b.last_applied_sequence + 1U;
+                b.local_receive_time_ns = 10U;
+                b.local_publication_time_ns = 11U;
+                b.feed_state = MarketDataState::Live;
+                b.trading_state = InstrumentState::Trading;
+                assert(b.push_bid(md::Level{Price{ask_px.units - 1}, Quantity{10U}, 1U}));
+                assert(b.push_ask(md::Level{ask_px, Quantity{10U}, 1U}));
+                view.book = b;
+                view.market_data_state = MarketDataState::Live;
+                view.order_entry_state = OrderEntryState::Ready;
+                view.egress_state = EgressState::Ready;
+                view.instrument_state = InstrumentState::Trading;
+                view.feed_sufficiently_fresh = true;
+                view.risk_allowed = true;
+            } else {
+                view.market_data_state = MarketDataState::Failed;
+                view.order_entry_state = OrderEntryState::Degraded;
+                view.egress_state = EgressState::Congested;
+                view.instrument_state = InstrumentState::Unknown;
+                view.feed_sufficiently_fresh = false;
+                view.risk_allowed = false;
+            }
+            return view;
+        };
+
+        // Startup: both venues at publisher_generation == 1 (Venue 1 cheaper at 99 vs Venue 2 at 100).
+        assert(rt.publish(OrderEntrySessionEvent{VenueId{1U}, 1U, OrderEntryState::Ready}));
+        assert(rt.publish(OrderEntrySessionEvent{VenueId{2U}, 1U, OrderEntryState::Ready}));
+        assert(rt.publish(RuntimeViewPublishedEvent{
+            InstrumentId{7U}, make_venue_view(VenueId{1U}, 1U, Price{99U}, true)}));
+        assert(rt.publish(RuntimeViewPublishedEvent{
+            InstrumentId{7U}, make_venue_view(VenueId{2U}, 1U, Price{100U}, true)}));
+        assert(rt.complete_recovery());
+
+        const ParentOrder probe_order{
+            ParentOrderId{901U}, InstrumentId{7U}, Side::Buy,
+            Quantity{3U}, Price{100U}, RoutingIntent::AggressiveIOC};
+        auto initial_trace = rt.trace(probe_order);
+        assert(initial_trace.decision.accepted());
+        assert(initial_trace.decision.allocations.size() == 1U);
+        assert(initial_trace.decision.allocations.front().venue == VenueId{1U});
+
+        // Degrade Venue 1 twice (internal slot generation advances 1 -> 2 -> 3).
+        assert(rt.publish(OrderEntrySessionEvent{VenueId{1U}, 1U, OrderEntryState::Degraded}));
+        assert(rt.publish(OrderEntrySessionEvent{VenueId{1U}, 1U, OrderEntryState::Degraded}));
+
+        // Venue 1 publishes failure invalidation at publisher_generation = 2 (< 3!).
+        assert(rt.publish(RuntimeViewPublishedEvent{
+            InstrumentId{7U}, make_venue_view(VenueId{1U}, 2U, Price{99U}, false)}));
+
+        // Venue 1 FIX reconnects (OrderEntryState::Ready on epoch 2): stale pre-failure book
+        // must NOT be re-exposed; Venue 1 stays ineligible while Venue 2 stays eligible!
+        assert(rt.publish(OrderEntrySessionEvent{VenueId{1U}, 2U, OrderEntryState::Ready}));
+        auto reconnected_trace = rt.trace(probe_order);
+        assert(reconnected_trace.decision.accepted());
+        assert(reconnected_trace.decision.allocations.size() == 1U);
+        assert(reconnected_trace.decision.allocations.front().venue == VenueId{2U});
+        assert(std::any_of(
+            reconnected_trace.decision.exclusions.begin(),
+            reconnected_trace.decision.exclusions.end(),
+            [](const CandidateExclusion& ex) { return ex.venue == VenueId{1U}; }));
+
+        // Fresh market data on Venue 1 (publisher_generation = 3) restores eligibility.
+        assert(rt.publish(RuntimeViewPublishedEvent{
+            InstrumentId{7U}, make_venue_view(VenueId{1U}, 3U, Price{99U}, true)}));
+        auto recovered_trace = rt.trace(probe_order);
+        assert(recovered_trace.decision.accepted());
+        assert(recovered_trace.decision.allocations.front().venue == VenueId{1U});
     }
 
     std::filesystem::remove(restart_path, ignored);
