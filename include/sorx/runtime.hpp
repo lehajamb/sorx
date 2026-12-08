@@ -89,10 +89,20 @@ public:
     SorRuntime(SorRuntime&&) noexcept;
     SorRuntime& operator=(SorRuntime&&) noexcept;
 
-    [[nodiscard]] CommandReceipt submit(const ParentOrder& order);
-    [[nodiscard]] CommandReceipt cancel(ParentOrderId parent);
-    [[nodiscard]] CommandReceipt replace(const ParentReplace& replacement);
+    [[nodiscard]] CommandReceipt submit(
+        const ParentOrder& order,
+        std::uint64_t observation_time_ns = 0U);
+    [[nodiscard]] CommandReceipt cancel(
+        ParentOrderId parent,
+        std::uint64_t observation_time_ns = 0U);
+    [[nodiscard]] CommandReceipt replace(
+        const ParentReplace& replacement,
+        std::uint64_t observation_time_ns = 0U);
 
+    // Evaluates routing and quote freshness at the coordinator's current
+    // monotonic time ("now", clamped >= the latest committed event timestamp).
+    // Offline transcript/checkpoint replay on EmbeddedForwarder evaluates trace()
+    // against the recorded CoreEvent observation_time_ns instead.
     [[nodiscard]] RouteTrace trace(const ParentOrder& order) const;
     [[nodiscard]] SorSnapshot inspect() const;
 
@@ -111,7 +121,9 @@ public:
 
     // Adapters publish immutable protocol-neutral events. The event and every
     // resulting core transition are durable before effects or reports escape.
-    [[nodiscard]] bool publish(AdapterEventPayload event);
+    [[nodiscard]] bool publish(
+        AdapterEventPayload event,
+        std::uint64_t observation_time_ns = 0U);
 
     // A returned dispatch has a durable DispatchStarted record. Cancel/risk-off
     // traffic is always drained before new/replacement traffic for that venue.

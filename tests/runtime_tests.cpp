@@ -6,10 +6,14 @@
 #include "sorx/runtime.hpp"
 #include "sorx/persistence/journal.hpp"
 #include "sorx/recorder/flight_recorder.hpp"
+#include "sorx/transcript.hpp"
+#include "../src/embedded_forwarder.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -788,6 +792,36 @@ int main() {
         std::filesystem::remove(v1_path.string() + ".lock", ignored);
         std::filesystem::remove(v1_path.string() + ".checkpoint", ignored);
 
+        // Also test v2 journal record failing closed with IncompatibleJournal.
+        {
+            persistence::JournalHeader header;
+            header.schema_version = cfg.validated.schema_version;
+            header.account_context = cfg.validated.account_id;
+            for (std::size_t i = 0U; i < header.route_critical_hash.size(); ++i) {
+                header.route_critical_hash[i] =
+                    static_cast<std::byte>(cfg.validated.route_critical_hash[i]);
+            }
+            persistence::Journal raw_journal(v1_path, header);
+            const std::array<std::byte, 8U> fake_v2_payload{
+                std::byte{0x53}, std::byte{0x58}, std::byte{0x52}, std::byte{0x53},
+                std::byte{0x00}, std::byte{0x02}, std::byte{0x00}, std::byte{0x00}};
+            const std::array<persistence::RecordView, 1U> records{{
+                persistence::RecordView{2'000U, 2U, 1U, fake_v2_payload},
+            }};
+            static_cast<void>(raw_journal.append_views(records));
+        }
+        bool caught_incompatible_v2 = false;
+        try {
+            SorRuntime incompatible(cfg, runtime_test_wire_factory());
+            static_cast<void>(incompatible);
+        } catch (const persistence::IncompatibleJournal&) {
+            caught_incompatible_v2 = true;
+        }
+        assert(caught_incompatible_v2);
+        std::filesystem::remove(v1_path, ignored);
+        std::filesystem::remove(v1_path.string() + ".lock", ignored);
+        std::filesystem::remove(v1_path.string() + ".checkpoint", ignored);
+
         // Also test checkpoint v1 payload failing closed with IncompatibleJournal.
         {
             persistence::JournalHeader header;
@@ -802,7 +836,7 @@ int main() {
                 std::byte{0x53}, std::byte{0x58}, std::byte{0x52}, std::byte{0x53},
                 std::byte{0x00}, std::byte{0x01}, std::byte{0x00}, std::byte{0x00}};
             const std::array<persistence::RecordView, 1U> records{{
-                persistence::RecordView{2'000U, 2U, 1U, fake_v1_payload},
+                persistence::RecordView{2'000U, 3U, 1U, fake_v1_payload},
             }};
             const auto committed = raw_journal.append_views(records);
             persistence::CheckpointWriter writer(
@@ -1227,6 +1261,185 @@ int main() {
         auto recovered_trace = rt.trace(probe_order);
         assert(recovered_trace.decision.accepted());
         assert(recovered_trace.decision.allocations.front().venue == VenueId{1U});
+    }
+
+    // Issue #37: Supplied + automatic coordinator timestamps, backwards rejection
+    // before mutation, live runtime.trace(order) freshness, and v2 journal audit
+    // extraction + offline finite-quote-age transcript replay.
+    {
+        const auto ts_path = std::filesystem::temp_directory_path() /
+            "sorx-runtime-issue37-timestamps.journal";
+        std::filesystem::remove(ts_path, ignored);
+        std::filesystem::remove(ts_path.string() + ".lock", ignored);
+        std::filesystem::remove(ts_path.string() + ".checkpoint", ignored);
+
+        const auto cfg = configuration(ts_path);
+        constexpr std::uint64_t kFiniteQuoteAgeNs = 5'000'000ULL;  // 5 ms
+        std::string committed_wire_id;
+        std::vector<std::byte> expected_core_final_state;
+
+        const auto host_now_ns = []() -> std::uint64_t {
+            const auto raw = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            return raw <= 0 ? 1U : static_cast<std::uint64_t>(raw);
+        };
+        // Anchor t_base slightly ahead of real steady_clock so automatic coordinator
+        // timestamps deterministically exercise clamping >= last_observation_time_ns.
+        const std::uint64_t t_base = host_now_ns() + 200'000'000ULL;
+        {
+            SorRuntime rt(cfg, runtime_test_wire_factory());
+            // Supplied timestamp on session event, followed by EQUAL supplied timestamp
+            // on finite-age market-data publication.
+            assert(rt.publish(
+                OrderEntrySessionEvent{VenueId{1U}, 1U, OrderEntryState::Ready},
+                t_base));
+            auto finite_view = live_view();
+            finite_view.book->local_receive_time_ns = t_base;
+            finite_view.book->local_publication_time_ns = t_base;
+            finite_view.maximum_quote_age_ns = kFiniteQuoteAgeNs;
+            assert(rt.publish(
+                RuntimeViewPublishedEvent{InstrumentId{7U}, finite_view},
+                t_base));
+            assert(rt.complete_recovery());
+
+            const auto seq_after_recovery = rt.inspect().last_ingress_sequence;
+            const ParentOrder backwards_order{
+                ParentOrderId{950U},
+                InstrumentId{7U},
+                Side::Buy,
+                Quantity{2U},
+                Price{100U},
+                RoutingIntent::AggressiveIOC,
+            };
+            // Backwards supplied timestamp must be rejected before mutation.
+            const auto backwards_receipt = rt.submit(backwards_order, t_base - 1ULL);
+            assert(!backwards_receipt.accepted());
+            assert(backwards_receipt.error == CommandError::InvalidCommand);
+            assert(backwards_receipt.ingress_sequence == 0U);
+            assert(rt.inspect().last_ingress_sequence == seq_after_recovery);
+
+            // Live runtime.trace(order) checks freshness "now" (clamped >= t_base, within 5 ms).
+            const ParentOrder live_order{
+                ParentOrderId{951U},
+                InstrumentId{7U},
+                Side::Buy,
+                Quantity{4U},
+                Price{100U},
+                RoutingIntent::AggressiveIOC,
+            };
+            assert(rt.trace(live_order).decision.accepted());
+
+            // Automatic coordinator timestamp (0U) after supplied t_base succeeds.
+            const auto accepted_receipt = rt.submit(live_order);
+            assert(accepted_receipt.accepted());
+            const auto polled = rt.poll_egress(VenueId{1U});
+            assert(polled.has_value());
+            const auto& sent = std::get<DispatchNewEffect>(*polled).intent;
+            committed_wire_id = sent.wire_order_id;
+            assert(rt.publish(LocalDispatchEvent{accepted_new(sent)}));
+
+            adapters::NormalizedExecutionReport fill_rep;
+            fill_rep.venue = VenueId{1U};
+            fill_rep.session_epoch = 1U;
+            fill_rep.wire_order_id = sent.wire_order_id;
+            fill_rep.execution_id = "EXEC-37-1";
+            fill_rep.durable_report_key = fill_rep.execution_id;
+            fill_rep.kind = adapters::ExecutionKind::Trade;
+            fill_rep.status = adapters::NormalizedOrderStatus::Filled;
+            fill_rep.last_quantity = Quantity{4U};
+            fill_rep.last_price = Price{100U};
+            fill_rep.cumulative_quantity = Quantity{4U};
+            fill_rep.leaves_quantity = Quantity{};
+            assert(rt.publish(ExecutionReportEvent{fill_rep}));
+            assert(rt.inspect().parents.front().state == ParentState::Filled);
+
+            // Advance supplied time beyond maximum_quote_age_ns via a harmless session
+            // republication, then verify live runtime.trace(order) observes StaleBook!
+            assert(rt.publish(
+                OrderEntrySessionEvent{VenueId{1U}, 1U, OrderEntryState::Ready},
+                t_base + kFiniteQuoteAgeNs + 10ULL));
+            const ParentOrder post_expiry_probe{
+                ParentOrderId{952U},
+                InstrumentId{7U},
+                Side::Buy,
+                Quantity{2U},
+                Price{100U},
+                RoutingIntent::AggressiveIOC,
+            };
+            const auto expired_trace = rt.trace(post_expiry_probe);
+            assert(!expired_trace.decision.accepted());
+            assert(!expired_trace.decision.exclusions.empty());
+            assert(expired_trace.decision.exclusions.front().reason ==
+                   CandidateExclusionReason::StaleBook);
+        }
+
+        // Read actual committed journal records, decode every input DeterministicRecord
+        // (version 2), and replay offline after real host clock sleeps past 5 ms.
+        persistence::JournalHeader header;
+        header.schema_version = cfg.validated.schema_version;
+        header.account_context = cfg.validated.account_id;
+        for (std::size_t i = 0U; i < header.route_critical_hash.size(); ++i) {
+            header.route_critical_hash[i] =
+                static_cast<std::byte>(cfg.validated.route_critical_hash[i]);
+        }
+        const auto replayed_journal =
+            persistence::Journal(ts_path, header).replay();
+        std::vector<CoreEvent> extracted_events;
+        bool saw_runtime_view_record = false;
+        bool saw_exec_report_record = false;
+        std::uint64_t previous_obs_ns = 0U;
+        for (const auto& rec : replayed_journal.records) {
+            if (rec.type >= 2'000U) continue;
+            assert(rec.version == kDeterministicRecordVersion);
+            const auto decoded = CoreEventTranscriptCodec::decode_audit_record(
+                rec.type, rec.version, rec.core_ingress_sequence, rec.payload);
+            if (!decoded.has_value()) continue;
+            assert(decoded->observation_time_ns > 0U);
+            assert(decoded->observation_time_ns >= previous_obs_ns);
+            previous_obs_ns = decoded->observation_time_ns;
+            if (rec.type == static_cast<std::uint16_t>(
+                                DeterministicRecordKind::RuntimeViewPublished)) {
+                assert(std::holds_alternative<RuntimeViewPublishedEvent>(
+                    decoded->payload));
+                saw_runtime_view_record = true;
+            }
+            if (rec.type == static_cast<std::uint16_t>(
+                                DeterministicRecordKind::ExecutionReportObserved)) {
+                assert(std::holds_alternative<ExecutionReportEvent>(
+                    decoded->payload));
+                saw_exec_report_record = true;
+            }
+            extracted_events.push_back(*decoded);
+        }
+        assert(saw_runtime_view_record && saw_exec_report_record);
+        assert(!extracted_events.empty());
+
+        std::this_thread::sleep_for(std::chrono::milliseconds{15});
+
+        RouteRib rib;
+        std::vector<RouteValidationError> rib_errors;
+        assert(rib.replace_all(cfg.validated.routes, rib_errors));
+        FibCompiler compiler;
+        const auto fib = compiler.compile(rib);
+        detail::EmbeddedForwarder offline_core(
+            cfg.validated.core, fib, runtime_test_wire_factory());
+        offline_core.begin_recovery();
+        const auto encoded_transcript =
+            CoreEventTranscriptCodec::encode(extracted_events);
+        const auto replay_image =
+            CoreTranscriptReplay::run_encoded(offline_core, encoded_transcript);
+        assert(!replay_image.final_state.empty());
+        const auto offline_snap = offline_core.snapshot();
+        assert(offline_snap.parents.size() == 1U);
+        assert(offline_snap.parents.front().state == ParentState::Filled);
+        assert(offline_snap.parents.front().cumulative_filled == Quantity{4U});
+        assert(offline_snap.children.size() == 1U);
+        assert(offline_snap.children.front().wire_order_id == committed_wire_id);
+        assert(offline_snap.children.front().risk_reservation == Quantity{});
+
+        std::filesystem::remove(ts_path, ignored);
+        std::filesystem::remove(ts_path.string() + ".lock", ignored);
+        std::filesystem::remove(ts_path.string() + ".checkpoint", ignored);
     }
 
     std::filesystem::remove(restart_path, ignored);

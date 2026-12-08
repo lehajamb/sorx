@@ -20,7 +20,7 @@ using Bytes = std::vector<std::byte>;
 
 constexpr std::array<std::byte, 4U> magic{
     std::byte{'S'}, std::byte{'X'}, std::byte{'T'}, std::byte{'R'}};
-constexpr std::uint16_t schema_version = 3U;
+constexpr std::uint16_t schema_version = 4U;
 constexpr std::size_t transcript_header_size = 10U;
 constexpr std::size_t minimum_frame_size = 18U;
 constexpr std::uint32_t maximum_collection_size = 1'000'000U;
@@ -615,6 +615,7 @@ void put_execution_report(
 }
 
 CoreTranscriptEventKind write_core_event(const CoreEvent& event, Writer& writer) {
+    writer.u64(event.observation_time_ns);
     switch (event.payload.index()) {
         case 0U:
             put_parent_order(writer, std::get<ParentSubmitEvent>(event.payload).order);
@@ -711,11 +712,15 @@ CoreTranscriptEventKind write_core_event(const CoreEvent& event, Writer& writer)
     return {kind, std::move(writer).take()};
 }
 
-[[nodiscard]] CoreEvent decode_core_event(const TranscriptEvent& frame) {
-    Reader reader{frame.payload};
+[[nodiscard]] CoreEvent decode_core_event(
+    const std::uint64_t ingress_sequence,
+    const std::uint16_t raw_kind,
+    const std::span<const std::byte> payload) {
+    Reader reader{payload};
     CoreEvent event;
-    event.ingress_sequence = frame.ingress_sequence;
-    switch (static_cast<CoreTranscriptEventKind>(frame.kind)) {
+    event.ingress_sequence = ingress_sequence;
+    event.observation_time_ns = reader.u64();
+    switch (static_cast<CoreTranscriptEventKind>(raw_kind)) {
         case CoreTranscriptEventKind::ParentSubmit:
             event.payload = ParentSubmitEvent{read_parent_order(reader)};
             break;
@@ -1040,6 +1045,83 @@ bool CoreEventTranscriptCodec::encode_payload_into(const CoreEvent& event,
     return writer.complete();
 }
 
+std::optional<CoreEvent> CoreEventTranscriptCodec::decode_audit_record(
+    const std::uint16_t record_type,
+    const std::uint16_t record_version,
+    const std::uint64_t ingress_sequence,
+    const std::span<const std::byte> payload) {
+    if (record_version != kDeterministicRecordVersion) {
+        throw std::runtime_error("unsupported deterministic audit record version");
+    }
+    CoreTranscriptEventKind transcript_kind{};
+    switch (static_cast<DeterministicRecordKind>(record_type)) {
+        case DeterministicRecordKind::ParentSubmit:
+            transcript_kind = CoreTranscriptEventKind::ParentSubmit;
+            break;
+        case DeterministicRecordKind::ParentCancel:
+            transcript_kind = CoreTranscriptEventKind::ParentCancel;
+            break;
+        case DeterministicRecordKind::ParentReplace:
+            transcript_kind = CoreTranscriptEventKind::ParentReplace;
+            break;
+        case DeterministicRecordKind::CandidateTablePublished:
+            transcript_kind = CoreTranscriptEventKind::CandidateTablePublished;
+            break;
+        case DeterministicRecordKind::RuntimeViewPublished:
+            transcript_kind = CoreTranscriptEventKind::RuntimeViewPublished;
+            break;
+        case DeterministicRecordKind::OrderEntrySessionChanged:
+            transcript_kind = CoreTranscriptEventKind::OrderEntrySession;
+            break;
+        case DeterministicRecordKind::DispatchStarted:
+            transcript_kind = CoreTranscriptEventKind::DispatchStarted;
+            break;
+        case DeterministicRecordKind::DispatchResult:
+            transcript_kind = CoreTranscriptEventKind::LocalDispatch;
+            break;
+        case DeterministicRecordKind::ExecutionReportObserved:
+            transcript_kind = CoreTranscriptEventKind::ExecutionReport;
+            break;
+        case DeterministicRecordKind::ExecutionOutcome:
+            transcript_kind = CoreTranscriptEventKind::DispatchTimeout;
+            break;
+        case DeterministicRecordKind::KillSwitchChanged:
+            transcript_kind = CoreTranscriptEventKind::KillSwitch;
+            break;
+        case DeterministicRecordKind::RoutingGateChanged:
+            transcript_kind = CoreTranscriptEventKind::RoutingGate;
+            break;
+        case DeterministicRecordKind::ReconciliationOutcome:
+            transcript_kind = CoreTranscriptEventKind::Reconciliation;
+            break;
+        case DeterministicRecordKind::RouteDecision:
+        case DeterministicRecordKind::RiskReservationCreated:
+        case DeterministicRecordKind::RiskReservationReleased:
+        case DeterministicRecordKind::ChildPrepared:
+        case DeterministicRecordKind::ParentTerminal:
+        case DeterministicRecordKind::ChildTerminal:
+        case DeterministicRecordKind::ExecutionCanonicalized:
+            return std::nullopt;
+        default:
+            throw std::runtime_error("unknown deterministic record kind");
+    }
+
+    CoreEvent event = decode_core_event(
+        ingress_sequence,
+        static_cast<std::uint16_t>(transcript_kind),
+        payload);
+    const auto [canonical_kind, canonical_payload] = encode_core_event(event);
+    if (canonical_kind != transcript_kind ||
+        !std::equal(
+            canonical_payload.begin(),
+            canonical_payload.end(),
+            payload.begin(),
+            payload.end())) {
+        throw std::runtime_error("non-canonical core transcript event");
+    }
+    return event;
+}
+
 std::vector<std::byte> CoreEventTranscriptCodec::encode(
     const std::span<const CoreEvent> events) {
     std::vector<TranscriptEvent> frames;
@@ -1061,7 +1143,8 @@ std::vector<CoreEvent> CoreEventTranscriptCodec::decode(
     std::vector<CoreEvent> events;
     events.reserve(frames.size());
     for (const TranscriptEvent& frame : frames) {
-        CoreEvent event = decode_core_event(frame);
+        CoreEvent event = decode_core_event(
+            frame.ingress_sequence, frame.kind, frame.payload);
         const auto [kind, canonical_payload] = encode_core_event(event);
         if (static_cast<std::uint16_t>(kind) != frame.kind ||
             canonical_payload != frame.payload) {

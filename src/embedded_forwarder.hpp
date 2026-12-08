@@ -37,8 +37,13 @@ public:
     [[nodiscard]] ApplyResult apply(const CoreEvent& event);
     // The owner reuses the result storage on the next apply.
     [[nodiscard]] AppliedTransaction apply_borrowed(const CoreEvent& event);
-    [[nodiscard]] RouteTrace trace(const ParentOrder& order) const;
+    // Evaluates routing at explicit observed_at_ns when nonzero, otherwise at
+    // last_observation_time_ns() from the latest applied CoreEvent.
+    [[nodiscard]] RouteTrace trace(
+        const ParentOrder& order,
+        std::uint64_t observed_at_ns = 0U) const;
     [[nodiscard]] SorSnapshot snapshot() const;
+    [[nodiscard]] std::uint64_t last_observation_time_ns() const noexcept;
 
     // Canonical deterministic state reconstructed from committed bases and
     // deltas. It contains the forwarding checkpoint,
@@ -55,7 +60,8 @@ public:
     // Recovery may enable new routing only when every uncertain dispatch has
     // been reconciled. A configured venue can serve orders as soon as its own
     // control state is ready.
-    [[nodiscard]] bool recovery_consistent() const;
+    [[nodiscard]] bool recovery_consistent(
+        std::uint64_t observed_at_ns = 0U) const;
     [[nodiscard]] bool child_terminal(ChildOrderId id) const noexcept;
     void set_egress_credits(VenueId venue, std::uint32_t normal, std::uint32_t cancel);
 

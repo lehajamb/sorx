@@ -221,6 +221,7 @@ using CoreEventPayload = std::variant<
 struct CoreEvent final {
     std::uint64_t ingress_sequence{};
     CoreEventPayload payload;
+    std::uint64_t observation_time_ns{};
 };
 
 enum class DeterministicRecordKind : std::uint16_t {
@@ -245,6 +246,8 @@ enum class DeterministicRecordKind : std::uint16_t {
     DispatchStarted = 19U,
     ExecutionCanonicalized = 20U,
 };
+
+inline constexpr std::uint16_t kDeterministicRecordVersion = 2U;
 
 struct DeterministicRecord final {
     DeterministicRecordKind kind{DeterministicRecordKind::ParentSubmit};
