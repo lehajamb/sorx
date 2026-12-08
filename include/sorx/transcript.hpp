@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -58,6 +59,16 @@ public:
     static std::vector<std::byte> encode_payload(const CoreEvent& event);
     static bool encode_payload_into(const CoreEvent& event, std::vector<std::byte>& output,
                                     std::size_t maximum_bytes);
+    // Decodes a committed journal DeterministicRecord when record_type is one
+    // of the 13 normalized input record kinds at kDeterministicRecordVersion.
+    // Returns std::nullopt for derived output records (e.g. RouteDecision,
+    // ChildPrepared) and throws std::runtime_error on unsupported versions,
+    // unknown record types, or non-canonical payloads.
+    static std::optional<CoreEvent> decode_audit_record(
+        std::uint16_t record_type,
+        std::uint16_t record_version,
+        std::uint64_t ingress_sequence,
+        std::span<const std::byte> payload);
     static std::vector<std::byte> encode(std::span<const CoreEvent> events);
     static std::vector<CoreEvent> decode(std::span<const std::byte> bytes);
 };

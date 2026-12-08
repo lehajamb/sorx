@@ -67,7 +67,14 @@ set(SORX_FORBIDDEN_PATTERNS
     "(^|[^a-z0-9_])tcp([^a-z0-9_]|$)"
     "(^|[^a-z0-9_])asio([^a-z0-9_]|$)"
     "(^|[^a-z0-9_])thread([^a-z0-9_]|$)"
-    "(^|[^a-z0-9_])jthread([^a-z0-9_]|$)")
+    "(^|[^a-z0-9_])jthread([^a-z0-9_]|$)"
+    "(^|[^a-z0-9_])chrono([^a-z0-9_]|$)"
+    "(^|[^a-z0-9_])steady_clock([^a-z0-9_]|$)"
+    "(^|[^a-z0-9_])system_clock([^a-z0-9_]|$)"
+    "(^|[^a-z0-9_])high_resolution_clock([^a-z0-9_]|$)"
+    "(^|[^a-z0-9_])clock_gettime([^a-z0-9_]|$)"
+    "(^|[^a-z0-9_])gettimeofday([^a-z0-9_]|$)"
+    "(^|[^a-z0-9_])queryperformancecounter([^a-z0-9_]|$)")
 
 foreach(relative_path IN LISTS SORX_CORE_FILES)
     set(absolute_path "${SORX_SOURCE_ROOT}/${relative_path}")

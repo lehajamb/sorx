@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <exception>
@@ -161,7 +162,7 @@ inline constexpr persistence::RecordType runtime_state_record_type = 2'000U;
 inline constexpr persistence::RecordType runtime_delta_record_type = 2'001U;
 inline constexpr persistence::RecordType runtime_packed_base_record_type = 2'002U;
 inline constexpr std::uint32_t runtime_state_magic = 0x53585253U;
-inline constexpr std::uint16_t runtime_state_version = 2U;
+inline constexpr std::uint16_t runtime_state_version = 3U;
 
 void put_u8(std::vector<std::byte>& output, const std::uint8_t value) {
     output.push_back(static_cast<std::byte>(value));
@@ -894,10 +895,20 @@ struct SorRuntime::Impl final {
         }
     }
 
+    [[nodiscard]] std::uint64_t sample_observation_time_ns() const noexcept {
+        require_coordinator();
+        const auto raw = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        const std::uint64_t sample = raw <= 0 ? 1U : static_cast<std::uint64_t>(raw);
+        return std::max<std::uint64_t>(
+            1U, std::max(sample, core->last_observation_time_ns()));
+    }
+
     Processed process_on_coordinator(
         CoreEventPayload payload,
-        const bool public_command) {
-        CoreEvent event{0, std::move(payload)};
+        const bool public_command,
+        const std::uint64_t observation_time_ns = 0U) {
+        CoreEvent event{0U, std::move(payload), observation_time_ns};
         return process_event_on_coordinator(event, public_command);
     }
 
@@ -928,8 +939,8 @@ struct SorRuntime::Impl final {
             // New dispatch changes only scalar fields in the current child, owner counters
             // and up to three credits per venue. Each scalar can straddle two words.
             // Its audit input contains fixed fields and the child's bounded wire ID.
-            const auto changed_words = 2 * (16 + 3 * egress.size());
-            const auto payload_bytes = 64 + adapters::kMaximumWireOrderIdLength + 20 + 12 * changed_words;
+            const auto changed_words = 2 * (18 + 3 * egress.size());
+            const auto payload_bytes = 72 + adapters::kMaximumWireOrderIdLength + 20 + 12 * changed_words;
             dispatch_slots_per_child = persistence::TransitionJournal::slots_for_payload(2, payload_bytes);
         }
         const auto previous_candidates = candidates;
@@ -949,6 +960,9 @@ struct SorRuntime::Impl final {
             lane = recorder::DurabilityLane::Reconciliation;
         }
         event.ingress_sequence = sequence;
+        if (event.observation_time_ns == 0U) {
+            event.observation_time_ns = sample_observation_time_ns();
+        }
 
         std::array<HeldNormalReservation, dataplane::kMaximumCandidatesPerInstrument> reservations;
         std::size_t normal_count{};
@@ -1048,7 +1062,8 @@ struct SorRuntime::Impl final {
             std::array<persistence::RecordView, 4 * dataplane::kMaximumCandidatesPerInstrument + 16> records{};
             std::size_t count{};
             for (const auto& record : applied.records)
-                records.at(count++) = {static_cast<persistence::RecordType>(record.kind), 1,
+                records.at(count++) = {static_cast<persistence::RecordType>(record.kind),
+                                       kDeterministicRecordVersion,
                                        record.ingress_sequence, record.payload};
             records.at(count++) = {runtime_state_record_type, runtime_state_version, sequence, state_image};
             const auto full = std::span{records}.first(count);
@@ -1202,8 +1217,12 @@ struct SorRuntime::Impl final {
         }
     }
 
-    CommandReceipt process_reported(CoreEventPayload payload, bool public_command) {
-        auto result = process_on_coordinator(std::move(payload), public_command);
+    CommandReceipt process_reported(
+        CoreEventPayload payload,
+        const bool public_command,
+        const std::uint64_t observation_time_ns = 0U) {
+        auto result = process_on_coordinator(
+            std::move(payload), public_command, observation_time_ns);
         enqueue_reports(result.reports);
         return result.receipt;
     }
@@ -1257,7 +1276,9 @@ struct SorRuntime::Impl final {
             event);
     }
 
-    std::optional<bool> publish_admitted(AdapterEventPayload event) {
+    std::optional<bool> publish_admitted(
+        AdapterEventPayload event,
+        const std::uint64_t observation_time_ns) {
         const Admission admission = admission_for(event);
         if (!admission.valid) {
             return false;
@@ -1290,7 +1311,7 @@ struct SorRuntime::Impl final {
                 },
                 std::move(event));
             Processed processed = process_on_coordinator(
-                std::move(core_event), false);
+                std::move(core_event), false, observation_time_ns);
             if (processed.receipt.accepted() &&
                 reconciled_child.has_value()) {
                 recovery_unreconciled.erase(*reconciled_child);
@@ -1358,6 +1379,8 @@ struct SorRuntime::Impl final {
         }
 
         auto& effect = pending->value;
+        dispatch_start.ingress_sequence = 0U;
+        dispatch_start.observation_time_ns = 0U;
         effect.start(std::get<DispatchStartedEvent>(dispatch_start.payload));
         Processed started = process_event_on_coordinator(dispatch_start, false);
         if (!started.receipt.accepted()) {
@@ -1382,12 +1405,14 @@ struct SorRuntime::Impl final {
         if (!recovery_is_pending) {
             return true;
         }
+        const std::uint64_t observed_at_ns = sample_observation_time_ns();
         if (!recovery_unreconciled.empty() ||
-            !core->recovery_consistent()) {
+            !core->recovery_consistent(observed_at_ns)) {
             return false;
         }
+        CoreEvent gate{0U, RoutingGateEvent{true}, observed_at_ns};
         Processed processed =
-            process_on_coordinator(RoutingGateEvent{true}, false);
+            process_event_on_coordinator(gate, false);
         if (processed.receipt.accepted()) {
             recovery_is_pending = false;
         }
@@ -1423,9 +1448,12 @@ SorRuntime::~SorRuntime() = default;
 SorRuntime::SorRuntime(SorRuntime&&) noexcept = default;
 SorRuntime& SorRuntime::operator=(SorRuntime&&) noexcept = default;
 
-CommandReceipt SorRuntime::submit(const ParentOrder& order) {
-    auto result = impl_->invoke_try([this, order] {
-        return impl_->process_reported(ParentSubmitEvent{order}, true);
+CommandReceipt SorRuntime::submit(
+    const ParentOrder& order,
+    const std::uint64_t observation_time_ns) {
+    auto result = impl_->invoke_try([this, order, observation_time_ns] {
+        return impl_->process_reported(
+            ParentSubmitEvent{order}, true, observation_time_ns);
     });
     if (!result.has_value()) {
         CommandReceipt saturated;
@@ -1436,20 +1464,25 @@ CommandReceipt SorRuntime::submit(const ParentOrder& order) {
     return *result;
 }
 
-CommandReceipt SorRuntime::cancel(const ParentOrderId parent) {
+CommandReceipt SorRuntime::cancel(
+    const ParentOrderId parent,
+    const std::uint64_t observation_time_ns) {
     auto result = impl_->invoke_wait(
-        [this, parent] {
-            return impl_->process_reported(ParentCancelEvent{parent}, true);
+        [this, parent, observation_time_ns] {
+            return impl_->process_reported(
+                ParentCancelEvent{parent}, true, observation_time_ns);
         },
         true);
 
     return result;
 }
 
-CommandReceipt SorRuntime::replace(const ParentReplace& replacement) {
-    auto result = impl_->invoke_try([this, replacement] {
+CommandReceipt SorRuntime::replace(
+    const ParentReplace& replacement,
+    const std::uint64_t observation_time_ns) {
+    auto result = impl_->invoke_try([this, replacement, observation_time_ns] {
         return impl_->process_reported(
-            ParentReplaceEvent{replacement}, true);
+            ParentReplaceEvent{replacement}, true, observation_time_ns);
     });
     if (!result.has_value()) {
         CommandReceipt saturated;
@@ -1464,7 +1497,7 @@ RouteTrace SorRuntime::trace(const ParentOrder& order) const {
     return impl_->invoke_wait([this, order] {
         impl_->require_coordinator();
         impl_->publish_credits();
-        return impl_->core->trace(order);
+        return impl_->core->trace(order, impl_->sample_observation_time_ns());
     });
 }
 
@@ -1535,8 +1568,10 @@ CommandReceipt SorRuntime::set_kill_switch(
     return *result;
 }
 
-bool SorRuntime::publish(AdapterEventPayload event) {
-    auto result = impl_->publish_admitted(std::move(event));
+bool SorRuntime::publish(
+    AdapterEventPayload event,
+    const std::uint64_t observation_time_ns) {
+    auto result = impl_->publish_admitted(std::move(event), observation_time_ns);
     if (!result.has_value()) {
         return false;
     }

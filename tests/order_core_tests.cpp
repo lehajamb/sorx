@@ -585,6 +585,120 @@ void cancel_without_fib_lookup_test() {
         cancel.effects.front()));
 }
 
+void deterministic_observation_time_and_monotonic_guard_test() {
+    detail::EmbeddedForwarder core(configuration(1U), make_table(1U));
+    std::uint64_t sequence = 0U;
+
+    auto finite_view = runtime_view(book(1U, 99, 100, 20U));
+    finite_view.maximum_quote_age_ns = 1'000U;  // receive_time_ns = 200U
+
+    // Unstamped setup events keep last_observation_time_ns == 0U; submitting an
+    // order against a finite-quote-age slot without an observation timestamp
+    // must fail closed rather than fabricating age 0.
+    assert(core.apply(CoreEvent{
+                    ++sequence,
+                    OrderEntrySessionEvent{
+                        VenueId{1U}, 1U, OrderEntryState::Ready}})
+               .command_accepted);
+    assert(core.apply(CoreEvent{
+                    ++sequence,
+                    RuntimeViewPublishedEvent{InstrumentId{7U}, finite_view}})
+               .command_accepted);
+    assert(core.last_observation_time_ns() == 0U);
+    assert(!core.recovery_consistent());
+
+    const ParentOrder probe{
+        ParentOrderId{50U},
+        InstrumentId{7U},
+        Side::Buy,
+        Quantity{2U},
+        Price{100U},
+        RoutingIntent::AggressiveIOC,
+    };
+    assert(!core.trace(probe).decision.accepted());
+    const auto unstamped_submit =
+        core.apply_borrowed(CoreEvent{sequence + 1U, ParentSubmitEvent{probe}, 0U});
+    assert(!unstamped_submit.command_accepted);
+    assert(unstamped_submit.command_error == CommandError::InvalidCommand);
+    assert(unstamped_submit.rejected_before_mutation);
+    assert(core.snapshot().last_ingress_sequence == sequence);
+
+    // Explicit observation_time_ns within [201, 1200] succeeds; equal timestamp
+    // on the next event is accepted.
+    const auto stamped_submit =
+        core.apply(CoreEvent{++sequence, ParentSubmitEvent{probe}, 500U});
+    assert(stamped_submit.command_accepted);
+    assert(stamped_submit.effects.size() == 1U);
+    assert(core.last_observation_time_ns() == 500U);
+
+    const ParentOrder second{
+        ParentOrderId{51U},
+        InstrumentId{7U},
+        Side::Buy,
+        Quantity{2U},
+        Price{100U},
+        RoutingIntent::AggressiveIOC,
+    };
+    const auto equal_ts_submit =
+        core.apply(CoreEvent{++sequence, ParentSubmitEvent{second}, 500U});
+    assert(equal_ts_submit.command_accepted);
+    assert(equal_ts_submit.effects.size() == 1U);
+
+    // Backwards timestamp (< 500U) and dropping back to 0U are rejected before mutation.
+    for (const std::uint64_t invalid_ts : {std::uint64_t{499U}, std::uint64_t{0U}}) {
+        const ParentOrder bad_order{
+            ParentOrderId{52U},
+            InstrumentId{7U},
+            Side::Buy,
+            Quantity{1U},
+            Price{100U},
+            RoutingIntent::AggressiveIOC,
+        };
+        const auto rejected_tx = core.apply_borrowed(
+            CoreEvent{sequence + 1U, ParentSubmitEvent{bad_order}, invalid_ts});
+        assert(!rejected_tx.command_accepted);
+        assert(rejected_tx.command_error == CommandError::InvalidCommand);
+        assert(rejected_tx.rejected_before_mutation);
+        assert(core.last_observation_time_ns() == 500U);
+        assert(core.snapshot().last_ingress_sequence == sequence);
+    }
+
+    // Snapshot inspection uses recorded last_observation_time_ns (500U) by
+    // default, and honors explicit observed_at_ns boundaries (1200U fresh vs 1201U stale).
+    const ParentOrder trace_probe{
+        ParentOrderId{53U},
+        InstrumentId{7U},
+        Side::Buy,
+        Quantity{1U},
+        Price{100U},
+        RoutingIntent::AggressiveIOC,
+    };
+    assert(core.trace(trace_probe).decision.accepted());
+    assert(core.trace(trace_probe, 1'200U).decision.accepted());
+    const auto stale_trace = core.trace(trace_probe, 1'201U);
+    assert(!stale_trace.decision.accepted());
+    assert(!stale_trace.decision.exclusions.empty());
+    assert(stale_trace.decision.exclusions.front().reason ==
+           CandidateExclusionReason::StaleBook);
+
+    // Checkpoint save/restore preserves last_observation_time_ns; begin_recovery()
+    // resets it for a new post-reboot monotonic clock epoch.
+    const auto saved = core.save_state();
+    detail::EmbeddedForwarder restored(configuration(1U), make_table(1U));
+    restored.restore_state(saved);
+    assert(restored.last_observation_time_ns() == 500U);
+    restored.begin_recovery();
+    assert(restored.last_observation_time_ns() == 0U);
+    assert(restored
+               .apply(CoreEvent{
+                   ++sequence,
+                   OrderEntrySessionEvent{
+                       VenueId{1U}, 2U, OrderEntryState::Ready},
+                   50U})
+               .command_accepted);
+    assert(restored.last_observation_time_ns() == 50U);
+}
+
 }  // namespace
 
 int main() {
@@ -594,6 +708,7 @@ int main() {
     execution_id_reuse_across_sessions_test();
     cancel_ignores_feed_and_replace_race_test();
     cancel_without_fib_lookup_test();
+    deterministic_observation_time_and_monotonic_guard_test();
     return 0;
 }
 

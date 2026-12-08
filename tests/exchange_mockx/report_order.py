@@ -12,7 +12,7 @@ import run
 
 
 def terminal_reports(journal):
-    """Read filled ExecutionReportObserved records from complete v1 journal batches."""
+    """Read filled ExecutionReportObserved records from complete v2 journal batches."""
     data = journal.read_bytes()
     if data[:8] != b"SORXJNL1":
         raise ValueError("unexpected SORX journal header")
@@ -28,11 +28,13 @@ def terminal_reports(journal):
             raise ValueError("missing SORX journal commit marker")
         pos = offset + 32
         for _ in range(count):
-            length, kind, _, _, _, ingress, _, _ = struct.unpack_from(">IHHQQQII", data, pos)
+            length, kind, version, _, _, ingress, _, _ = struct.unpack_from(">IHHQQQII", data, pos)
             if kind == 9:  # ExecutionReportObserved
+                if version != 2:
+                    raise ValueError(f"unsupported ExecutionReportObserved version: {version}")
                 p = pos + 40
-                venue, epoch = struct.unpack_from(">IQ", data, p)
-                p += 12
+                _, venue, epoch = struct.unpack_from(">QIQ", data, p)
+                p += 20
                 ids = []
                 for _ in range(3):  # wire order, execution and optional durable report key
                     n = struct.unpack_from(">I", data, p)[0]
