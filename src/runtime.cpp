@@ -454,15 +454,15 @@ struct SorRuntime::Impl final {
     std::optional<persistence::CheckpointWriter> checkpoint_writer;
     std::size_t checkpoint_interval_batches{};
     std::size_t batches_since_checkpoint{};
-    // A successful durable append swaps these images. A failed operation
-    // restores from the last commit without making another pre-command copy.
     std::vector<std::byte> committed_image;
-    std::size_t committed_core_offset{};
     std::vector<std::byte> state_image;
-    persistence::StateDeltaEncoder delta_encoder;
+    persistence::IncrementalStateTracker state_tracker;
+    std::vector<std::byte> active_head_scratch;
+    std::vector<std::byte> slot_scratch;
     std::vector<std::byte> delta_bytes;
     std::vector<std::byte> packed_base;
     bool has_durable_base{};
+    bool pending_post_recovery_parent_sync{};
     std::size_t pending_normal_dispatches{};
     std::size_t dispatch_slots_per_child{};
     std::vector<std::byte> image_prefix;
@@ -481,6 +481,7 @@ struct SorRuntime::Impl final {
     std::thread report_thread;
     std::thread::id coordinator_thread_id;
     std::atomic<bool> accepting{true};
+    std::atomic<bool> report_sink_active{false};
     std::atomic<std::uint64_t> report_callback_failure_count{};
     std::uint64_t next_ingress_sequence{1U};
     std::set<ChildOrderId> recovery_unreconciled;
@@ -551,6 +552,7 @@ struct SorRuntime::Impl final {
         const auto replay = journal.replay();
         std::uint64_t restored_record_id = 0U;
         std::optional<SavedRuntimeState> restored;
+        persistence::SegmentedRuntimeImage recovery_image;
         const auto checkpoint = checkpoint_path.empty() ? std::nullopt :
             persistence::CheckpointStore::read(checkpoint_path, journal.header());
         if (checkpoint.has_value()) {
@@ -559,7 +561,14 @@ struct SorRuntime::Impl final {
                 throw persistence::IncompatibleJournal(
                     "checkpoint is ahead of the journal");
             }
-            committed_image = checkpoint->payload;
+            const auto status = recovery_image.load_raw_sxrs(
+                checkpoint->payload, runtime_state_version);
+            if (status == persistence::BaseLoadStatus::IncompatibleVersion) {
+                throw persistence::IncompatibleJournal("incompatible runtime state image");
+            }
+            if (status != persistence::BaseLoadStatus::Ok) {
+                throw persistence::JournalCorruption("invalid runtime checkpoint payload");
+            }
             restored_record_id = checkpoint->last_record_id;
         }
         for (const auto& record : replay.records) {
@@ -569,19 +578,30 @@ struct SorRuntime::Impl final {
             if (record.version != runtime_state_version)
                 throw persistence::IncompatibleJournal("unsupported runtime state version");
             if (record.type == runtime_state_record_type) {
-                committed_image = record.payload;
+                const auto status = recovery_image.load_raw_sxrs(
+                    record.payload, runtime_state_version);
+                if (status == persistence::BaseLoadStatus::IncompatibleVersion)
+                    throw persistence::IncompatibleJournal("incompatible runtime state image");
+                if (status != persistence::BaseLoadStatus::Ok)
+                    throw persistence::JournalCorruption("invalid runtime recovery base");
             } else if (record.type == runtime_packed_base_record_type) {
-                if (!persistence::decode_state_base(record.payload, committed_image))
+                const auto status = recovery_image.load_packed_base(
+                    record.payload, runtime_state_version);
+                if (status == persistence::BaseLoadStatus::IncompatibleVersion)
+                    throw persistence::IncompatibleJournal("incompatible runtime state image");
+                if (status != persistence::BaseLoadStatus::Ok)
                     throw persistence::JournalCorruption("invalid packed runtime recovery base");
-            } else if (committed_image.empty() ||
-                       !persistence::apply_state_delta(committed_image, record.payload, committed_image)) {
+            } else if (recovery_image.empty() ||
+                       !recovery_image.apply_delta(record.payload, runtime_state_version)) {
                 throw persistence::JournalCorruption("runtime delta does not match the preceding recovery image");
             }
             restored_record_id = record.record_id;
         }
-        if (!committed_image.empty()) {
+        if (!recovery_image.empty()) {
+            if (!recovery_image.materialize_sxrs(committed_image)) {
+                throw persistence::JournalCorruption("could not materialize runtime recovery image");
+            }
             restored = decode_runtime_state(committed_image);
-            committed_core_offset = committed_image.size() - restored->core_state.size();
             has_durable_base = true;
         }
         if (restored_record_id != replay.last_record_id || (!restored && !replay.records.empty()))
@@ -631,6 +651,7 @@ struct SorRuntime::Impl final {
                     using T = std::decay_t<decltype(item)>;
                     if constexpr (std::is_same_v<T, SinkChange>) {
                         sink = item.sink;
+                        report_sink_active.store(sink != nullptr, std::memory_order_release);
                         item.completed->set_value();
                     } else if (sink) {
                         try {
@@ -713,6 +734,48 @@ struct SorRuntime::Impl final {
         return invoke(operation, AdmissionMode::TryNormal);
     }
 
+    void reserve_persistence_buffers() {
+        require_coordinator();
+        if (state_tracker.initialized()) return;
+        const std::size_t prefix_bound = 64U + egress.size() * 5U;
+        const std::size_t maximum = core->maximum_saved_state_size() + prefix_bound;
+        const std::size_t active_head_max = core->maximum_active_head_size() + prefix_bound;
+        const auto& rk = core->route_kernel();
+
+        persistence::IncrementalCapacities inc_caps{};
+        inc_caps.max_head_bytes = active_head_max;
+        inc_caps.parent_slot_capacity = rk.parent_slot_capacity();
+        inc_caps.archived_child_capacity = core_configuration.capacities.archived_children;
+        inc_caps.completed_parent_capacity = core_configuration.capacities.completed_parents;
+        inc_caps.logical_execution_capacity = core_configuration.capacities.executions;
+        inc_caps.execution_table_capacity = rk.execution_table_slot_capacity();
+        inc_caps.max_account_risk_bytes = 64U;
+        state_tracker.reserve(inc_caps);
+
+        active_head_scratch.reserve(active_head_max + 128U);
+        slot_scratch.reserve(persistence::IncrementalStateTracker::kMaxRawParentSlotBytes + 128U);
+        committed_image.reserve(maximum);
+        state_image.reserve(maximum);
+        // A single batch delta is O(delta); reserve ample bounded scratch for even a
+        // full post-recovery parent sync or multi-child replacement step.
+        const std::size_t delta_cap = std::min<std::size_t>(
+            maximum,
+            active_head_max +
+                rk.parent_slot_capacity() * persistence::IncrementalStateTracker::kMaxFramedParentSlotBytes +
+                65536U);
+        delta_bytes.reserve(std::max<std::size_t>(delta_cap, 65536U));
+        if (journal.bounded()) {
+            packed_base.reserve(maximum + 4096U);
+        }
+        for (const auto& [venue, _] : egress) cancel_counts.emplace(venue, 0);
+        // New dispatch changes only scalar fields in the current child, owner counters
+        // and up to three credits per venue. Each scalar can straddle two words.
+        // Its audit input contains fixed fields and the child's bounded wire ID.
+        const auto changed_words = 2 * (18 + 3 * egress.size());
+        const auto payload_bytes = 72 + adapters::kMaximumWireOrderIdLength + 20 + 12 * changed_words;
+        dispatch_slots_per_child = persistence::TransitionJournal::slots_for_payload(2, payload_bytes);
+    }
+
     void initialize_on_coordinator(
         std::vector<RouteConfig> routes,
         std::optional<SavedRuntimeState> restored) {
@@ -740,9 +803,16 @@ struct SorRuntime::Impl final {
                 candidates,
                 wire_identity_factory);
             core->restore_state(restored->core_state);
+            reserve_persistence_buffers();
+            if (!state_tracker.seed_from_sxrs(committed_image, runtime_state_version)) {
+                throw persistence::JournalCorruption(
+                    "could not initialize incremental state tracker from recovered image");
+            }
+            committed_image.clear();
             next_ingress_sequence =
                 core->snapshot().last_ingress_sequence + 1U;
             core->begin_recovery();
+            pending_post_recovery_parent_sync = true;
 
             const SorSnapshot restored_snapshot = core->snapshot();
             for (const auto& child : restored_snapshot.children) {
@@ -771,6 +841,7 @@ struct SorRuntime::Impl final {
                 core_configuration,
                 candidates,
                 wire_identity_factory);
+            reserve_persistence_buffers();
             core->begin_recovery();
         }
 
@@ -787,15 +858,20 @@ struct SorRuntime::Impl final {
         const std::uint64_t fallback_sequence) noexcept {
         require_coordinator();
         try {
+            state_tracker.discard_stage();
             const auto replay = journal.replay();
             std::uint64_t restored_record_id = 0U;
-            std::vector<std::byte> image;
+            persistence::SegmentedRuntimeImage recovery_image;
             const auto checkpoint = checkpoint_path.empty() ? std::nullopt :
                 persistence::CheckpointStore::read(checkpoint_path, journal.header());
             if (checkpoint.has_value() &&
                 checkpoint->last_record_id <= replay.last_record_id &&
                 checkpoint->last_batch_id <= replay.last_batch_id) {
-                image = checkpoint->payload;
+                if (recovery_image.load_raw_sxrs(
+                        checkpoint->payload, runtime_state_version) !=
+                    persistence::BaseLoadStatus::Ok) {
+                    return false;
+                }
                 restored_record_id = checkpoint->last_record_id;
             }
             for (const auto& record : replay.records) {
@@ -805,16 +881,24 @@ struct SorRuntime::Impl final {
                     record.type != runtime_packed_base_record_type) continue;
                 if (record.version != runtime_state_version) return false;
                 if (record.type == runtime_state_record_type) {
-                    image = record.payload;
+                    if (recovery_image.load_raw_sxrs(
+                            record.payload, runtime_state_version) !=
+                        persistence::BaseLoadStatus::Ok) {
+                        return false;
+                    }
                 } else if (record.type == runtime_packed_base_record_type) {
-                    if (!persistence::decode_state_base(record.payload, image)) return false;
-                } else if (image.empty() ||
-                           !persistence::apply_state_delta(image, record.payload, image)) {
+                    if (recovery_image.load_packed_base(
+                            record.payload, runtime_state_version) !=
+                        persistence::BaseLoadStatus::Ok) {
+                        return false;
+                    }
+                } else if (recovery_image.empty() ||
+                           !recovery_image.apply_delta(record.payload, runtime_state_version)) {
                     return false;
                 }
                 restored_record_id = record.record_id;
             }
-            if (image.empty()) {
+            if (recovery_image.empty()) {
                 if (!replay.records.empty()) return false;
                 candidates = std::move(fallback_candidates);
                 image_fib_generation = 0U;
@@ -822,12 +906,14 @@ struct SorRuntime::Impl final {
                     core_configuration, candidates, wire_identity_factory);
                 core->begin_recovery();
                 committed_image.clear();
-                committed_core_offset = 0U;
                 has_durable_base = false;
+                pending_post_recovery_parent_sync = false;
                 next_ingress_sequence = fallback_sequence;
                 return true;
             }
             if (restored_record_id != replay.last_record_id) return false;
+            std::vector<std::byte> image;
+            if (!recovery_image.materialize_sxrs(image)) return false;
             const SavedRuntimeState saved = decode_runtime_state(image);
             for (const auto& [venue, state] : saved.venue_admin) {
                 if (!rib.set_admin(venue, state)) return false;
@@ -842,9 +928,10 @@ struct SorRuntime::Impl final {
             if (was_recovering && core->snapshot().routing_enabled == false) {
                 // Keep recovery state consistent with durable image.
             }
-            committed_core_offset = image.size() - saved.core_state.size();
-            committed_image = std::move(image);
+            if (!state_tracker.seed_from_sxrs(image, runtime_state_version)) return false;
+            committed_image.clear();
             has_durable_base = true;
+            pending_post_recovery_parent_sync = false;
             next_ingress_sequence = core->snapshot().last_ingress_sequence + 1U;
             return true;
         } catch (...) {
@@ -856,6 +943,7 @@ struct SorRuntime::Impl final {
         std::shared_ptr<const CandidateTable> previous_candidates,
         const std::uint64_t sequence, const CoreEventPayload& payload) noexcept {
         require_coordinator();
+        state_tracker.discard_stage();
         try {
             if (!has_durable_base) {
                 candidates = std::move(previous_candidates);
@@ -863,21 +951,27 @@ struct SorRuntime::Impl final {
                 core = std::make_unique<detail::EmbeddedForwarder>(
                     core_configuration, candidates, wire_identity_factory);
                 core->begin_recovery();
-                core->save_state_into(committed_image);
+                committed_image.clear();
                 next_ingress_sequence = sequence;
                 return;
             }
-            const auto bytes = std::span{committed_image}.subspan(committed_core_offset);
             if (std::holds_alternative<RuntimeViewPublishedEvent>(payload) ||
                 std::holds_alternative<OrderEntrySessionEvent>(payload) ||
                 std::holds_alternative<CandidateTablePublishedEvent>(payload)) {
+                if (!state_tracker.materialize_committed_sxrs(committed_image)) {
+                    fail_stopped = true;
+                    next_ingress_sequence = sequence;
+                    return;
+                }
+                const SavedRuntimeState saved = decode_runtime_state(committed_image);
                 candidates = std::move(previous_candidates);
                 image_fib_generation = 0;
                 core = std::make_unique<detail::EmbeddedForwarder>(
                     core_configuration, candidates, wire_identity_factory);
-                core->restore_state(bytes);
+                core->restore_state(saved.core_state);
+                committed_image.clear();
             } else {
-                core->restore_committed_forwarding(bytes);
+                core->rollback_forwarding_transition();
             }
             next_ingress_sequence = sequence;
         } catch (...) {
@@ -927,22 +1021,9 @@ struct SorRuntime::Impl final {
         }
 
         const std::uint64_t sequence = next_ingress_sequence++;
+        reserve_persistence_buffers();
+        core->begin_transition();
         publish_credits();
-        if (state_image.capacity() == 0) {
-            const auto maximum = core->maximum_saved_state_size() + 64 + egress.size() * 5;
-            committed_image.reserve(maximum);
-            state_image.reserve(maximum);
-            delta_bytes.reserve(maximum);
-            if (journal.bounded()) packed_base.reserve(maximum);
-            if (!has_durable_base) core->save_state_into(committed_image);
-            for (const auto& [venue, _] : egress) cancel_counts.emplace(venue, 0);
-            // New dispatch changes only scalar fields in the current child, owner counters
-            // and up to three credits per venue. Each scalar can straddle two words.
-            // Its audit input contains fixed fields and the child's bounded wire ID.
-            const auto changed_words = 2 * (18 + 3 * egress.size());
-            const auto payload_bytes = 72 + adapters::kMaximumWireOrderIdLength + 20 + 12 * changed_words;
-            dispatch_slots_per_child = persistence::TransitionJournal::slots_for_payload(2, payload_bytes);
-        }
         const auto previous_candidates = candidates;
         const auto rollback = [&] { rollback_core(previous_candidates, sequence, payload); };
         auto lane = recorder::DurabilityLane::Normal;
@@ -981,8 +1062,12 @@ struct SorRuntime::Impl final {
             processed.receipt.error = applied.command_error;
             processed.receipt.idempotent_replay = applied.idempotent_replay;
             if (!applied.command_accepted) {
-                if (applied.rejected_before_mutation) next_ingress_sequence = sequence;
-                else rollback();
+                if (applied.rejected_before_mutation) {
+                    core->commit_transition();
+                    next_ingress_sequence = sequence;
+                } else {
+                    rollback();
+                }
                 if (fail_stopped) processed.receipt.error = CommandError::JournalFailure;
                 processed.receipt.ingress_sequence = 0U;
                 return processed;
@@ -1053,30 +1138,82 @@ struct SorRuntime::Impl final {
                 image_prefix = runtime_state_prefix(rib, *candidates);
                 image_fib_generation = candidates->generation();
             }
-            state_image.assign(image_prefix.begin(), image_prefix.end());
-            put_u32(state_image, 0);
-            const auto start = state_image.size();
-            core->save_state_into(state_image);
-            if (state_image.size() - start > UINT32_MAX) throw std::length_error("runtime checkpoint too large");
-            support::put_be32(state_image.data() + start - 4, static_cast<std::uint32_t>(state_image.size() - start));
-            std::array<persistence::RecordView, 4 * dataplane::kMaximumCandidatesPerInstrument + 16> records{};
-            std::size_t count{};
-            for (const auto& record : applied.records)
-                records.at(count++) = {static_cast<persistence::RecordType>(record.kind),
-                                       kDeterministicRecordVersion,
-                                       record.ingress_sequence, record.payload};
-            records.at(count++) = {runtime_state_record_type, runtime_state_version, sequence, state_image};
-            const auto full = std::span{records}.first(count);
-            if (journal.bounded() && delta_encoder.encode_base(state_image, packed_base) &&
-                packed_base.size() < state_image.size())
-                full.back() = {runtime_packed_base_record_type, runtime_state_version, sequence, packed_base};
-            auto delta_records = records;
-            const auto delta = std::span{delta_records}.first(count);
+            active_head_scratch.clear();
+            core->save_active_head_into(active_head_scratch);
+            const auto& rk = core->route_kernel();
+            state_tracker.begin_stage(
+                image_prefix,
+                active_head_scratch,
+                static_cast<std::uint32_t>(rk.transition_archived_base()),
+                static_cast<std::uint32_t>(rk.transition_completed_base()));
+
+            if (pending_post_recovery_parent_sync) {
+                for (std::size_t slot = 0U; slot < rk.parent_slot_capacity(); ++slot) {
+                    slot_scratch.clear();
+                    rk.save_parent_slot_into(slot, slot_scratch);
+                    if (!state_tracker.stage_parent_slot(slot, slot_scratch)) {
+                        throw std::length_error("parent slot exceeds reserved incremental storage");
+                    }
+                }
+            } else {
+                for (const std::size_t slot : rk.dirty_parent_slots()) {
+                    slot_scratch.clear();
+                    rk.save_parent_slot_into(slot, slot_scratch);
+                    if (!state_tracker.stage_parent_slot(slot, slot_scratch)) {
+                        throw std::length_error("dirty parent slot exceeds reserved incremental storage");
+                    }
+                }
+            }
+            for (std::size_t i = rk.transition_archived_base(); i < rk.archived_child_count(); ++i) {
+                slot_scratch.clear();
+                rk.save_archived_range_into(i, i + 1U, slot_scratch);
+                if (!state_tracker.stage_archived_child(slot_scratch)) {
+                    throw std::length_error("archived child exceeds reserved incremental storage");
+                }
+            }
+            for (std::size_t i = rk.transition_completed_base(); i < rk.completed_parent_count(); ++i) {
+                slot_scratch.clear();
+                rk.save_completed_range_into(i, i + 1U, slot_scratch);
+                if (!state_tracker.stage_completed_parent(slot_scratch)) {
+                    throw std::length_error("completed parent exceeds reserved incremental storage");
+                }
+            }
+            for (const std::size_t slot : rk.dirty_execution_slots()) {
+                slot_scratch.clear();
+                rk.save_execution_slot_into(slot, slot_scratch);
+                if (!state_tracker.stage_execution_slot(slot, slot_scratch)) {
+                    throw std::length_error("execution slot exceeds reserved incremental storage");
+                }
+            }
+            if (!has_durable_base) {
+                slot_scratch.clear();
+                rk.save_account_risk_into(slot_scratch);
+                if (!state_tracker.stage_account_risk(slot_scratch)) {
+                    throw std::length_error("account risk exceeds reserved incremental storage");
+                }
+            }
+
             const bool starts_new = started && started->kind == adapters::DispatchAttemptKind::New;
-            const bool encoded = has_durable_base && (starts_new
-                ? delta_encoder.encode_words(committed_image, state_image, delta_bytes)
-                : delta_encoder.encode(committed_image, state_image, delta_bytes));
-            delta.back() = {runtime_delta_record_type, runtime_state_version, sequence, delta_bytes};
+            if (!state_tracker.finalize_stage(starts_new, delta_bytes)) {
+                throw std::length_error("incremental runtime delta exceeds reserved storage");
+            }
+            const bool encoded = has_durable_base && !delta_bytes.empty();
+
+            std::array<persistence::RecordView, 4 * dataplane::kMaximumCandidatesPerInstrument + 16> records{};
+            std::size_t audit_count{};
+            for (const auto& record : applied.records)
+                records.at(audit_count++) = {static_cast<persistence::RecordType>(record.kind),
+                                             kDeterministicRecordVersion,
+                                             record.ingress_sequence, record.payload};
+            const auto audit_span = std::span{records}.first(audit_count);
+            auto delta_records = records;
+            delta_records.at(audit_count) = {
+                runtime_delta_record_type, runtime_state_version, sequence, delta_bytes};
+            const auto delta = std::span{delta_records}.first(audit_count + 1U);
+
+            const std::size_t projected_base_bytes = journal.bounded()
+                ? state_tracker.projected_packed_base_bytes()
+                : state_tracker.projected_raw_sxrs_bytes();
             if (starts_new && !pending_normal_dispatches)
                 throw std::logic_error("new dispatch has no authorization credit");
             const auto pending = pending_normal_dispatches - static_cast<std::size_t>(starts_new) + normal_count;
@@ -1090,7 +1227,7 @@ struct SorRuntime::Impl final {
                 const auto max_audit = core_configuration.capacities.audit_payload_bytes +
                     160 + 232 * core_configuration.maximum_aggressive_venues;
                 std::size_t audit_bytes{};
-                for (const auto& record : full.first(count - 1)) audit_bytes += 16 + record.payload.size();
+                for (const auto& record : audit_span) audit_bytes += 16 + record.payload.size();
                 const auto extra = max_audit - std::min(max_audit, audit_bytes);
                 lifecycle = growth > UINT32_MAX - extra ? UINT32_MAX : growth + extra;
             }
@@ -1100,12 +1237,21 @@ struct SorRuntime::Impl final {
                 (growth && lane == recorder::DurabilityLane::Normal && !starts_new) ||
                 (growth && growth >= growth_before && std::holds_alternative<ExecutionReportEvent>(payload));
             const bool admission_fits = !journal.bounded() || !admits_history ||
-                journal.can_admit_new(full, held, lifecycle, prior_held);
-            bool use_base = !encoded || delta_bytes.size() >= full.back().payload.size() ||
-                            journal.should_refresh_base(full, delta, lane, held, prior_held, lifecycle);
-            if (starts_new && encoded && !journal.can_append(full, lane, held, true, prior_held)) use_base = false;
-            const auto chosen = use_base ? full : delta;
-            if (!admission_fits || !journal.can_append(chosen, lane, held, use_base, prior_held)) {
+                journal.can_admit_new_with_base_bytes(
+                    audit_span, projected_base_bytes, held, lifecycle, prior_held);
+            bool use_base = !encoded || delta_bytes.size() >= projected_base_bytes ||
+                            journal.should_refresh_base_with_base_bytes(
+                                audit_span, projected_base_bytes, delta, lane, held, prior_held, lifecycle);
+            if (starts_new && encoded &&
+                !journal.can_append_with_base_bytes(
+                    audit_span, projected_base_bytes, lane, held, true, prior_held)) {
+                use_base = false;
+            }
+            const bool can_commit = use_base
+                ? journal.can_append_with_base_bytes(
+                      audit_span, projected_base_bytes, lane, held, true, prior_held)
+                : journal.can_append(delta, lane, held, false, prior_held);
+            if (!admission_fits || !can_commit) {
                 rollback();
                 processed.receipt.ingress_sequence = 0;
                 processed.receipt.error = fail_stopped
@@ -1113,12 +1259,30 @@ struct SorRuntime::Impl final {
                     : CommandError::IngressSaturated;
                 return processed;
             }
+            std::span<const persistence::RecordView> chosen = delta;
+            if (use_base) {
+                if (journal.bounded()) {
+                    if (!state_tracker.materialize_projected_packed_base(packed_base)) {
+                        throw std::length_error("packed runtime recovery base exceeds reserved storage");
+                    }
+                    records.at(audit_count) = {
+                        runtime_packed_base_record_type, runtime_state_version, sequence, packed_base};
+                } else {
+                    if (!state_tracker.materialize_projected_sxrs(state_image)) {
+                        throw std::length_error("runtime recovery base exceeds reserved storage");
+                    }
+                    records.at(audit_count) = {
+                        runtime_state_record_type, runtime_state_version, sequence, state_image};
+                }
+                chosen = std::span{records}.first(audit_count + 1U);
+            }
             append_attempted = true;
             commit = journal.append_batch(chosen, lane, use_base);
+            state_tracker.commit_stage();
+            core->commit_transition();
             has_durable_base = true;
+            pending_post_recovery_parent_sync = false;
             pending_normal_dispatches = pending;
-            committed_image.swap(state_image);
-            committed_core_offset = start;
         } catch (const persistence::TransitionCapacityExceeded&) {
             if (append_attempted) {
                 if (!reopen_committed_bytes(previous_candidates, sequence) ||
@@ -1169,8 +1333,10 @@ struct SorRuntime::Impl final {
         ++batches_since_checkpoint;
         if (checkpoint_writer && batches_since_checkpoint >= checkpoint_interval_batches) {
             try {
-                checkpoint_writer->write(commit.last_record_id, commit.batch_id, committed_image);
-                batches_since_checkpoint = 0U;
+                if (state_tracker.materialize_committed_sxrs(state_image)) {
+                    checkpoint_writer->write(commit.last_record_id, commit.batch_id, state_image);
+                    batches_since_checkpoint = 0U;
+                }
             } catch (const std::exception&) {
                 // The journal batch is already durable. A checkpoint is only
                 // a replay optimization and is retried after the next batch.
@@ -1209,6 +1375,9 @@ struct SorRuntime::Impl final {
     }
 
     void enqueue_reports(std::span<const ParentReport> reports) {
+        if (reports.empty() || !report_sink_active.load(std::memory_order_acquire)) {
+            return;
+        }
         for (const auto& report : reports) {
             if (!report_queue->wait_push(ReportWork{report})) {
                 fail_stopped = true;

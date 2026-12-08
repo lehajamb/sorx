@@ -6,11 +6,14 @@
 #include "sorx/runtime.hpp"
 #include "sorx/persistence/journal.hpp"
 #include "sorx/recorder/flight_recorder.hpp"
+#include "sorx/support/endian_io.hpp"
 #include "sorx/transcript.hpp"
 #include "../src/embedded_forwarder.hpp"
+#include "../src/persistence/transition_journal.hpp"
 
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <filesystem>
 #include <string>
 #include <thread>
@@ -1283,11 +1286,14 @@ int main() {
                 std::chrono::steady_clock::now().time_since_epoch()).count();
             return raw <= 0 ? 1U : static_cast<std::uint64_t>(raw);
         };
-        // Anchor t_base slightly ahead of real steady_clock so automatic coordinator
-        // timestamps deterministically exercise clamping >= last_observation_time_ns.
-        const std::uint64_t t_base = host_now_ns() + 200'000'000ULL;
+        constexpr std::uint64_t kClampingLeadNs = 3'600'000'000'000ULL;  // 1 hour
+        std::uint64_t t_base = 0U;
         {
             SorRuntime rt(cfg, runtime_test_wire_factory());
+            // Anchor t_base well ahead of real steady_clock after runtime startup so
+            // automatic coordinator timestamps deterministically exercise clamping
+            // >= last_observation_time_ns even under virtualized CI disk flush stalls.
+            t_base = host_now_ns() + kClampingLeadNs;
             // Supplied timestamp on session event, followed by EQUAL supplied timestamp
             // on finite-age market-data publication.
             assert(rt.publish(
@@ -1440,6 +1446,210 @@ int main() {
         std::filesystem::remove(ts_path, ignored);
         std::filesystem::remove(ts_path.string() + ".lock", ignored);
         std::filesystem::remove(ts_path.string() + ".checkpoint", ignored);
+    }
+
+    // Issue #36 regression: verify multi-rotation SBP2 packed bases + SRD2
+    // incremental section deltas across RingFRAM and FileJournal (.checkpoint
+    // + trailing SRD2 deltas, plus checkpoint-deleted full journal replay).
+    for (const bool use_fram : {false, true}) {
+        const auto inc_path = use_fram
+            ? std::filesystem::path{}
+            : (std::filesystem::temp_directory_path() / "sorx-runtime-inc-srd2.journal");
+        if (!use_fram) {
+            std::filesystem::remove(inc_path, ignored);
+            std::filesystem::remove(inc_path.string() + ".lock", ignored);
+            std::filesystem::remove(inc_path.string() + ".checkpoint", ignored);
+        }
+
+        auto make_inc_cfg = [&]() {
+            auto cfg = configuration(inc_path);
+            cfg.checkpoint_interval_batches = 4U;  // Leave trailing SRD2 deltas past .checkpoint
+            cfg.validated.core.capacities.parents = 4U;
+            cfg.validated.core.capacities.completed_parents = 32U;
+            cfg.validated.core.capacities.archived_children = 32U;
+            cfg.validated.core.capacities.executions = 64U;
+            cfg.validated.core.capacities.audit_payload_bytes = 2048U;
+            cfg.validated.venues.front().normal_egress_capacity = 8U;
+            cfg.validated.venues.front().cancel_egress_capacity = 8U;
+            cfg.validated.route_critical_hash =
+                config::compute_route_critical_hash(cfg.validated);
+            cfg.validated.route_critical_hash_hex =
+                config::sha256_hex(cfg.validated.route_critical_hash);
+            return cfg;
+        };
+
+        constexpr std::size_t kFramSlots = 200U;
+        std::vector<std::byte> fram_storage(kFramSlots * recorder::kRingFramSlotBytes);
+        auto open_fram = [&](const bool recover) -> std::unique_ptr<recorder::ICommitLog> {
+            if (!use_fram) return nullptr;
+            return std::make_unique<recorder::RingFramCommitLog>(
+                fram_storage, 24U, 16U, recover);
+        };
+
+        ChildOrderId resting_child_id{};
+        std::string resting_wire_id;
+        std::uint64_t pre_crash_seq = 0U;
+        {
+            SorRuntime runtime(make_inc_cfg(), runtime_test_wire_factory(), open_fram(false));
+            publish_live(runtime);
+            assert(runtime.complete_recovery());
+
+            // Complete 12 IOC orders (including 2-fill partial->terminal lifecycles)
+            // to wrap the 4-slot parent table 3x and rotate FRAM SBP2 bases.
+            for (std::uint64_t id_num = 1U; id_num <= 12U; ++id_num) {
+                const ParentOrder ioc{
+                    ParentOrderId{900U + id_num}, InstrumentId{7U}, Side::Buy,
+                    Quantity{2U}, Price{100U}, RoutingIntent::AggressiveIOC};
+                assert(runtime.submit(ioc).accepted());
+                const auto eff = runtime.poll_egress(VenueId{1U});
+                assert(eff.has_value());
+                const auto& sent = std::get<DispatchNewEffect>(*eff).intent;
+                assert(runtime.publish(LocalDispatchEvent{accepted_new(sent)}));
+
+                adapters::NormalizedExecutionReport part;
+                part.venue = sent.venue;
+                part.session_epoch = sent.session_epoch;
+                part.wire_order_id = sent.wire_order_id;
+                part.execution_id = "INC-PART-" + std::to_string(id_num);
+                part.durable_report_key = part.execution_id;
+                part.kind = adapters::ExecutionKind::Trade;
+                part.status = adapters::NormalizedOrderStatus::PartiallyFilled;
+                part.last_quantity = Quantity{1U};
+                part.last_price = Price{100U};
+                part.cumulative_quantity = Quantity{1U};
+                part.leaves_quantity = Quantity{1U};
+                assert(runtime.publish(ExecutionReportEvent{std::move(part)}));
+
+                adapters::NormalizedExecutionReport done;
+                done.venue = sent.venue;
+                done.session_epoch = sent.session_epoch;
+                done.wire_order_id = sent.wire_order_id;
+                done.execution_id = "INC-FILL-" + std::to_string(id_num);
+                done.durable_report_key = done.execution_id;
+                done.kind = adapters::ExecutionKind::Trade;
+                done.status = adapters::NormalizedOrderStatus::Filled;
+                done.last_quantity = Quantity{1U};
+                done.last_price = Price{100U};
+                done.cumulative_quantity = Quantity{2U};
+                done.leaves_quantity = Quantity{};
+                assert(runtime.publish(ExecutionReportEvent{std::move(done)}));
+            }
+
+            // Leave 1 partially filled working PassiveGTC order open across restart.
+            const ParentOrder resting{
+                ParentOrderId{999U}, InstrumentId{7U}, Side::Buy,
+                Quantity{3U}, Price{98U}, RoutingIntent::PassiveGTC};
+            assert(runtime.submit(resting).accepted());
+            const auto eff = runtime.poll_egress(VenueId{1U});
+            assert(eff.has_value());
+            const auto& sent = std::get<DispatchNewEffect>(*eff).intent;
+            resting_child_id = sent.child;
+            resting_wire_id = sent.wire_order_id;
+            assert(runtime.publish(LocalDispatchEvent{accepted_new(sent)}));
+
+            adapters::NormalizedExecutionReport ack_part;
+            ack_part.venue = sent.venue;
+            ack_part.session_epoch = sent.session_epoch;
+            ack_part.wire_order_id = sent.wire_order_id;
+            ack_part.execution_id = "INC-REST-PART";
+            ack_part.durable_report_key = ack_part.execution_id;
+            ack_part.kind = adapters::ExecutionKind::Trade;
+            ack_part.status = adapters::NormalizedOrderStatus::PartiallyFilled;
+            ack_part.last_quantity = Quantity{1U};
+            ack_part.last_price = Price{98U};
+            ack_part.cumulative_quantity = Quantity{1U};
+            ack_part.leaves_quantity = Quantity{2U};
+            assert(runtime.publish(ExecutionReportEvent{std::move(ack_part)}));
+
+            const auto snap = runtime.inspect();
+            assert(snap.parents.size() == 13U);
+            assert(snap.execution_dedup_occupied == 25U);
+            pre_crash_seq = snap.last_ingress_sequence;
+        }
+
+        // Directly inspect committed records to confirm SBP2 (on RingFRAM) and SRD2 deltas on wire!
+        {
+            const auto cfg = make_inc_cfg();
+            persistence::JournalHeader hdr{};
+            hdr.schema_version = cfg.validated.schema_version;
+            std::memcpy(
+                hdr.route_critical_hash.data(),
+                cfg.validated.route_critical_hash.data(),
+                hdr.route_critical_hash.size());
+            hdr.account_context = cfg.validated.account_id;
+            auto verify_log = open_fram(true);
+            if (use_fram) {
+                // High water well past kFramSlots proves the circular FRAM ring
+                // wrapped and rotated sealed SBP2 bases over retired slots.
+                assert(verify_log->durable_high_water() > kFramSlots);
+                assert(!verify_log->metadata().retained.empty);
+                assert(verify_log->metadata().retained.first_commit_seq > 1U);
+            }
+            persistence::TransitionJournal inspector(inc_path, hdr, std::move(verify_log));
+            const auto replayed = inspector.replay();
+            bool saw_base = false;
+            bool saw_srd2 = false;
+            for (const auto& rec : replayed.records) {
+                if (use_fram && rec.type == 2002U) {
+                    assert(rec.payload.size() >= 4U);
+                    assert(support::get_be32(rec.payload.data()) == 0x53425032U);  // "SBP2"
+                    saw_base = true;
+                } else if (!use_fram && rec.type == 2000U) {
+                    assert(rec.payload.size() >= 4U);
+                    assert(support::get_be32(rec.payload.data()) == 0x53585253U);  // "SXRS"
+                    saw_base = true;
+                } else if (rec.type == 2001U) {
+                    assert(rec.payload.size() >= 4U);
+                    assert(support::get_be32(rec.payload.data()) == 0x53524432U);  // "SRD2"
+                    saw_srd2 = true;
+                }
+            }
+            assert(saw_base && saw_srd2);
+        }
+
+        // Restart #1 (uses .checkpoint + trailing SRD2 deltas on FileJournal, or SBP2 + SRD2 on RingFRAM).
+        {
+            SorRuntime recovered(make_inc_cfg(), runtime_test_wire_factory(), open_fram(true));
+            assert(recovered.recovery_pending());
+            const auto snap = recovered.inspect();
+            assert(snap.parents.size() == 13U);
+            assert(snap.execution_dedup_occupied == 25U);
+            assert(snap.last_ingress_sequence > pre_crash_seq);
+
+            // Reconcile the open 2-lot remainder as TerminalCanceled (1 lot filled), complete recovery, and verify 0 open risk.
+            assert(recovered.publish(ReconciliationEvent{
+                resting_child_id,
+                ReconciliationDisposition::TerminalCanceled,
+                Quantity{1U},
+            }));
+            publish_live(recovered);
+            assert(recovered.complete_recovery());
+            const auto settled = recovered.inspect();
+            for (const auto& ch : settled.children) {
+                assert(ch.risk_reservation == Quantity{});
+            }
+        }
+
+        // Restart #2 on FileJournal after removing .checkpoint: replays full SRD2 chain from record #1!
+        if (!use_fram) {
+            std::filesystem::remove(inc_path.string() + ".checkpoint", ignored);
+            SorRuntime from_raw_deltas(make_inc_cfg(), runtime_test_wire_factory(), nullptr);
+            const auto snap = from_raw_deltas.inspect();
+            assert(snap.parents.size() == 13U);
+            assert(snap.execution_dedup_occupied == 25U);
+            for (const auto& p : snap.parents) {
+                if (p.order.id == ParentOrderId{999U}) {
+                    assert(p.state == ParentState::Canceled);
+                    assert(p.cumulative_filled == Quantity{1U});
+                } else {
+                    assert(p.state == ParentState::Filled);
+                    assert(p.cumulative_filled == Quantity{2U});
+                }
+            }
+            std::filesystem::remove(inc_path, ignored);
+            std::filesystem::remove(inc_path.string() + ".lock", ignored);
+            std::filesystem::remove(inc_path.string() + ".checkpoint", ignored);
+        }
     }
 
     std::filesystem::remove(restart_path, ignored);

@@ -427,6 +427,10 @@ install(
         README.md
         docs/APPLIANCE_IMPLEMENTATION.md
         docs/HARDWARE_QUALIFICATION.md
+        docs/VERDIN_PERFORMANCE_BASELINE.md
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/sorx)
+install(
+    DIRECTORY docs/img
     DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/sorx)
 install(
     EXPORT sorxTargets

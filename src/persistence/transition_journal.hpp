@@ -29,15 +29,36 @@ public:
                                   std::size_t reserve_normal_slots_after = 0,
                                   bool establishes_recovery_base = false,
                                   std::size_t reserve_normal_slots_before_base = 0) const noexcept;
+    [[nodiscard]] bool can_append_with_base_bytes(
+        std::span<const RecordView> audit_records,
+        std::size_t base_payload_bytes,
+        recorder::DurabilityLane lane,
+        std::size_t reserve_normal_slots_after = 0,
+        bool establishes_recovery_base = true,
+        std::size_t reserve_normal_slots_before_base = 0) const noexcept;
     [[nodiscard]] bool can_admit_new(std::span<const RecordView> full_records,
                                      std::size_t reserve_normal_slots_after, std::size_t lifecycle_growth_bytes,
                                      std::size_t reserve_normal_slots_before_base = 0) const noexcept;
+    [[nodiscard]] bool can_admit_new_with_base_bytes(
+        std::span<const RecordView> audit_records,
+        std::size_t base_payload_bytes,
+        std::size_t reserve_normal_slots_after,
+        std::size_t lifecycle_growth_bytes,
+        std::size_t reserve_normal_slots_before_base = 0) const noexcept;
     [[nodiscard]] bool should_refresh_base(std::span<const RecordView> full_records,
                                            std::span<const RecordView> delta_records,
                                            recorder::DurabilityLane lane,
                                            std::size_t reserve_normal_slots_after = 0,
                                            std::size_t reserve_normal_slots_before_base = 0,
                                            std::size_t lifecycle_growth_bytes = 0) const noexcept;
+    [[nodiscard]] bool should_refresh_base_with_base_bytes(
+        std::span<const RecordView> audit_records,
+        std::size_t base_payload_bytes,
+        std::span<const RecordView> delta_records,
+        recorder::DurabilityLane lane,
+        std::size_t reserve_normal_slots_after = 0,
+        std::size_t reserve_normal_slots_before_base = 0,
+        std::size_t lifecycle_growth_bytes = 0) const noexcept;
     [[nodiscard]] ReplayResult replay();
     [[nodiscard]] bool bounded() const noexcept { return log_ != nullptr; }
     [[nodiscard]] const JournalHeader& header() const noexcept { return header_; }

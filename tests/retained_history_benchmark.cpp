@@ -365,6 +365,19 @@ std::array<StageMetrics, 2U> run_medium_benchmark(
         auto buffer = runtime.prepare_egress(kVenue);
         publish_ready_book(runtime);
         assert(runtime.complete_recovery());
+        if (use_fram) {
+            // Warm the caller <-> coordinator thread pair via read-only trace()
+            // before timing so the 1,000-order stage (~50 ms) runs on the same
+            // promoted OS core/P-state as the 4,000-order stage without mutating state.
+            const ParentOrder probe{
+                ParentOrderId{999'999U}, kInstrument, Side::Buy,
+                Quantity{1U}, Price{100}, RoutingIntent::AggressiveIOC};
+            const auto warm_start = std::chrono::steady_clock::now();
+            while (std::chrono::steady_clock::now() - warm_start <
+                   std::chrono::milliseconds{80}) {
+                assert(runtime.trace(probe).decision.accepted());
+            }
+        }
 
         // Establish the fixed active set of 8 working PassiveGTC orders.
         std::uint64_t next_id = 1U;
@@ -479,29 +492,83 @@ std::array<StageMetrics, 2U> run_medium_benchmark(
     return results;
 }
 
+void warm_cpu_frequency() {
+    // Run ~80 ms of pure integer work before benchmark sampling so the first
+    // 1,000-order RingFRAM stage (~60 ms total) measures steady-state CPU clocks
+    // rather than OS idle P-state ramp-up.
+    const auto start = std::chrono::steady_clock::now();
+    volatile std::uint64_t acc = 0x9e3779b97f4a7c15ULL;
+    while (std::chrono::steady_clock::now() - start < std::chrono::milliseconds{80}) {
+        std::uint64_t x = acc;
+        for (int i = 0; i < 4096; ++i) {
+            x ^= x >> 12U;
+            x ^= x << 25U;
+            x ^= x >> 27U;
+            x *= 0x2545F4914F6CDD1DULL;
+        }
+        acc = x;
+    }
+}
+
+void enforce_stage_targets(const std::array<StageMetrics, 2U>& stages, const bool use_fram) {
+    if (use_fram) {
+        // Issue #36 quantitative target: < 100 us flat O(1) RingFRAM commit
+        // latency across both 1,000 and 4,000 retained orders.
+        for (const auto& s : stages) {
+            assert(s.submit_p50_us < 100.0);
+            assert(s.fill_p50_us < 100.0 && s.fill_mean_us < 100.0);
+            assert(s.cancel_p50_us < 100.0 && s.cancel_mean_us < 100.0);
+        }
+        assert(stages[1].submit_mean_us < 100.0);
+    } else {
+        // Issue #36 FileJournal target: flat O(1) OS physical flush floor
+        // (independent of 4x retained history growth, vs 90-138 ms pre-#36).
+        for (const auto& s : stages) {
+            assert(s.submit_p50_us < 10'000.0);
+            assert(s.fill_p50_us < 10'000.0);
+            assert(s.cancel_p50_us < 10'000.0);
+        }
+        const auto& s1k = stages[0];
+        const auto& s4k = stages[1];
+        assert(s4k.submit_p50_us <= std::max(5'000.0, s1k.submit_p50_us * 2.25));
+        assert(s4k.fill_p50_us <= std::max(5'000.0, s1k.fill_p50_us * 2.25));
+        assert(s4k.cancel_p50_us <= std::max(5'000.0, s1k.cancel_p50_us * 2.25));
+    }
+}
+
 }  // namespace
 
 int main(const int argc, char** const argv) {
     bool run_fram = true;
     bool run_file = true;
+    bool enforce_targets = false;
     std::string_view suffix{};
-    if (argc > 1) {
-        const std::string_view mode{argv[1]};
+    for (int argi = 1; argi < argc; ++argi) {
+        const std::string_view mode{argv[argi]};
         if (mode == "--fram-only") {
             run_file = false;
         } else if (mode == "--file-only") {
             run_fram = false;
             suffix = "-file-only";
+        } else if (mode == "--enforce-targets") {
+            enforce_targets = true;
         }
     }
+    warm_cpu_frequency();
     std::printf("| Medium | Active Set | Retained Orders | Submit p50/p95/mean (us) | Fill p50/p95/mean (us) | Cancel p50/p95/mean (us) |\n");
     std::printf("| --- | ---: | ---: | ---: | ---: | ---: |\n");
     std::fflush(stdout);
     if (run_fram) {
-        static_cast<void>(run_medium_benchmark(true, suffix));
+        const auto fram_metrics = run_medium_benchmark(true, suffix);
+        if (enforce_targets) {
+            enforce_stage_targets(fram_metrics, true);
+        }
     }
     if (run_file) {
-        static_cast<void>(run_medium_benchmark(false, suffix));
+        const auto file_metrics = run_medium_benchmark(false, suffix);
+        if (enforce_targets) {
+            enforce_stage_targets(file_metrics, false);
+        }
     }
     return 0;
 }

@@ -9,13 +9,23 @@ struct RouteKernel::AccountRisk {
     std::vector<risk::RecoveredClientRiskState> snapshot_clients;
     std::vector<risk::RecoveredParentRiskState> snapshot_parents;
     std::vector<risk::RecoveredDedupeRiskState> snapshot_requests;
+    risk::RiskRecoveryKernelState saved_kernel_state{};
+    risk::RiskRecoveryExportResult saved_counts{};
+    bool saved_recovering{};
+    bool has_saved_snapshot{};
+    std::vector<risk::RecoveredAccountRiskState> saved_accounts;
+    std::vector<risk::RecoveredClientRiskState> saved_clients;
+    std::vector<risk::RecoveredParentRiskState> saved_parents;
+    std::vector<risk::RecoveredDedupeRiskState> saved_requests;
 
     AccountRisk(risk::RiskKernelConfig cfg, std::span<const risk::AccountRiskConfig> a,
         std::span<const risk::ClientRiskConfig> c, std::span<const InstrumentId> r)
         : config(cfg), accounts(a.begin(), a.end()), clients(c.begin(), c.end()),
           restricted(r.begin(), r.end()), kernel(config, accounts, clients, restricted),
           snapshot_accounts(accounts.size()), snapshot_clients(clients.size()),
-          snapshot_parents(cfg.active_parent_capacity), snapshot_requests(cfg.dedupe_capacity) {}
+          snapshot_parents(cfg.active_parent_capacity), snapshot_requests(cfg.dedupe_capacity),
+          saved_accounts(accounts.size()), saved_clients(clients.size()),
+          saved_parents(cfg.active_parent_capacity), saved_requests(cfg.dedupe_capacity) {}
 };
 
 risk::RiskKernel& RouteKernel::configure_account_risk(risk::RiskKernelConfig cfg,
@@ -297,8 +307,12 @@ void write_kernel_image(KernelImageWriter& image, const Kernel& k, Setup* accoun
     for (const auto& child : k.archived) image_child(image, child);
     image(k.completed.size());
     for (const auto& parent : k.completed) image_live_parent(image, parent);
-    save_slots(image, k.executions, [](const auto& e) { return bool(e.venue); },
-        [&](const auto& e) { image_execution(image, e); });
+    image(k.executions.size(), k.occupied_execution_keys);
+    k.for_each_occupied_execution([&](const std::size_t index, const auto& e) {
+        image(index);
+        image_execution(image, e);
+        return true;
+    });
     image(account != nullptr);
     if (account) image_account_risk(image, *account, account->kernel);
 
@@ -334,7 +348,7 @@ std::size_t RouteKernel::maximum_saved_state_size() const {
     constexpr auto execution = 11 * scalar + Impl::Execution{}.id.size();
     auto size = 20 * scalar + impl_->venues.size() * 9 * scalar +
         impl_->parents.size() * active_parent + impl_->archived.capacity() * child +
-        impl_->completed.capacity() * parent + impl_->executions.size() * execution;
+        impl_->completed.capacity() * parent + impl_->execution_key_capacity * execution;
     if (account_risk_) {
         const auto& setup = *account_risk_;
         size += scalar * (10 + 4 * setup.accounts.size() + 9 * setup.clients.size() +
@@ -369,13 +383,23 @@ static void read_kernel_image(Kernel& k, std::span<const std::byte> bytes, Setup
     k.reset_identities();
     k.child_index.clear();
     k.wire_identity_index.clear();
+    k.parent_index.clear();
+    std::fill(
+        k.parent_slot_states.begin(),
+        k.parent_slot_states.end(),
+        Kernel::ParentSlotState::Empty);
     load_slots(image, k.parents, [&](auto& row, std::size_t slot) {
         image(row.state);
-        if (row.state == Kernel::ParentSlotState::Tombstone) return;
+        if (row.state == Kernel::ParentSlotState::Tombstone) {
+            k.parent_slot_states[slot] = row.state;
+            return;
+        }
         require_checkpoint(row.state == Kernel::ParentSlotState::Occupied);
         image_parent(image, row);
         require_checkpoint(row.parent && row.instrument_index < k.instruments.size() &&
                            row.child_count <= row.children.size() && row.released_count <= row.child_count);
+        k.parent_slot_states[slot] = row.state;
+        require_checkpoint(k.parent_index.insert(row.parent, slot));
         auto& instrument = k.instruments[row.instrument_index];
         std::size_t released{};
         for (std::size_t i = 0; i < row.child_count; ++i) {
@@ -395,7 +419,7 @@ static void read_kernel_image(Kernel& k, std::span<const std::byte> bytes, Setup
             instrument.outstanding = *iq;
             venue.outstanding = *vq;
             ++instrument.open_children;
-            require_checkpoint(c.total_reserved_credits() <= k.executions.size() - k.reserved_execution_keys);
+            require_checkpoint(c.total_reserved_credits() <= k.execution_key_capacity - k.reserved_execution_keys);
             k.reserved_execution_keys += c.total_reserved_credits();
             if (c.recovered && !c.reconciled) ++k.unreconciled_children;
         }
@@ -426,16 +450,34 @@ static void read_kernel_image(Kernel& k, std::span<const std::byte> bytes, Setup
             (p.state == ParentState::Canceled || p.state == ParentState::Filled || p.state == ParentState::Rejected) &&
             k.parent_slot(p.original.id) == kInvalidIndex && k.completed_index.insert(p.original.id, i));
     }
-    load_slots(image, k.executions, [&](auto& e, std::size_t) {
-        image_execution(image, e);
-        ++k.occupied_execution_keys;
-    });
-    require_checkpoint(k.occupied_execution_keys <= k.executions.size() - k.reserved_execution_keys);
+    {
+        std::size_t exec_capacity{}, exec_count{}, next_exec{};
+        image(exec_capacity, exec_count);
+        require_checkpoint(exec_capacity == k.executions.size() && exec_count <= k.execution_key_capacity);
+        k.for_each_occupied_execution([&](const std::size_t occupied_pos, auto& prev) {
+            static_cast<void>(occupied_pos);
+            prev = typename Kernel::Execution{};
+            return true;
+        });
+        std::fill(k.execution_occupancy_bits.begin(), k.execution_occupancy_bits.end(), 0ULL);
+        for (std::size_t i = 0; i < exec_count; ++i) {
+            std::size_t index{};
+            image(index);
+            require_checkpoint(index >= next_exec && index < exec_capacity);
+            image_execution(image, k.executions[index]);
+            k.mark_execution_occupied(index);
+            ++k.occupied_execution_keys;
+            next_exec = index + 1U;
+        }
+    }
+    require_checkpoint(k.occupied_execution_keys <= k.execution_key_capacity - k.reserved_execution_keys);
     bool has_account_risk{};
     image(has_account_risk);
     require_checkpoint(has_account_risk == bool(account));
     if (account) image_account_risk(image, *setup, *account);
     require_checkpoint(image.input.remaining() == 0);
+    k.transition_active = false;
+    k.clear_dirty_tracking();
 }
 
 void RouteKernel::restore_state(std::span<const std::byte> bytes) {
@@ -466,8 +508,17 @@ void RouteKernel::resume_recovery() noexcept {
     k.routing_enabled = false;
     k.recovery_only = true;
     k.unreconciled_children = 0;
-    for (auto& row : k.parents) {
+    for (std::size_t slot = 0; slot < k.parents.size(); ++slot) {
+        auto& row = k.parents[slot];
         if (row.state != Impl::ParentSlotState::Occupied) continue;
+        bool has_active = false;
+        for (std::size_t i = 0; i < row.child_count; ++i) {
+            if (!row.children[i].released) {
+                has_active = true;
+                break;
+            }
+        }
+        if (has_active) k.touch_parent_slot(slot);
         for (std::size_t i = 0; i < row.child_count; ++i) {
             auto& c = row.children[i];
             if (c.released) continue;
@@ -481,5 +532,280 @@ void RouteKernel::resume_recovery() noexcept {
                 row.live.state = ParentState::Suspended;
             }
         }
+    }
+}
+
+void RouteKernel::begin_transition() noexcept {
+    if (!impl_) return;
+    auto& k = *impl_;
+    k.clear_dirty_tracking();
+    k.saved_scalars = Impl::SavedScalars{
+        k.candidate_generation,
+        k.state_generation,
+        k.next_child_order_id,
+        k.next_dispatch_attempt_id,
+        k.last_started_attempt,
+        k.active_parents,
+        k.unreconciled_children,
+        k.occupied_execution_keys,
+        k.reserved_execution_keys,
+        k.execution_capacity_refusals,
+        k.wire_identity_planners,
+        k.kill_switch,
+        k.routing_enabled,
+        k.recovery_only,
+    };
+    std::copy(k.instruments.begin(), k.instruments.end(), k.saved_instruments.begin());
+    std::copy(k.venues.begin(), k.venues.end(), k.saved_venues.begin());
+    if (account_risk_) {
+        auto& setup = *account_risk_;
+        setup.saved_kernel_state = setup.kernel.recovery_kernel_state();
+        setup.saved_recovering = setup.kernel.recovery_only();
+        setup.saved_counts = setup.kernel.export_recovery_snapshot({}, {}, {}, {});
+        const auto acc_span = std::span{setup.saved_accounts}.first(setup.saved_counts.account_count);
+        const auto cli_span = std::span{setup.saved_clients}.first(setup.saved_counts.client_count);
+        const auto par_span = std::span{setup.saved_parents}.first(setup.saved_counts.active_parent_count);
+        const auto req_span = std::span{setup.saved_requests}.first(setup.saved_counts.dedupe_count);
+        setup.has_saved_snapshot =
+            setup.kernel.export_recovery_snapshot(acc_span, cli_span, par_span, req_span).exported();
+    }
+    k.transition_active = true;
+}
+
+void RouteKernel::commit_transition() noexcept {
+    if (!impl_) return;
+    impl_->transition_active = false;
+    impl_->clear_dirty_tracking();
+}
+
+void RouteKernel::rollback_transition() noexcept {
+    if (!impl_ || !impl_->transition_active) return;
+    auto& k = *impl_;
+    k.transition_active = false;
+
+    for (const WireIdentityKey& inserted_key : k.pending_identity_keys) {
+        static_cast<void>(k.identities.erase(inserted_key));
+    }
+    for (std::size_t i = k.transition_completed_size; i < k.completed.size(); ++i) {
+        static_cast<void>(k.completed_index.erase(k.completed[i].original.id));
+    }
+    k.completed.resize(k.transition_completed_size);
+    k.archived.resize(k.transition_archived_size);
+
+    for (const std::size_t pos : k.cleared_pending_execution_slots) {
+        k.executions[pos].pending = true;
+    }
+    for (const std::size_t pos : k.inserted_execution_slots) {
+        k.executions[pos] = Impl::Execution{};
+        k.clear_execution_occupied(pos);
+    }
+
+    for (const auto& saved : k.saved_parent_slots) {
+        const auto& after = k.parents[saved.slot];
+        if (after.state == Impl::ParentSlotState::Occupied) {
+            for (std::size_t i = 0; i < after.child_count; ++i) {
+                if (!after.children[i].released) {
+                    static_cast<void>(k.child_index.erase(after.children[i].child));
+                    static_cast<void>(k.wire_identity_index.erase(after.children[i].wire_identity_key));
+                }
+            }
+        }
+        k.sync_parent_slot_index_before_overwrite(saved.slot);
+        k.parents[saved.slot] = saved.value;
+        k.sync_parent_slot_index_after_write(saved.slot);
+        const auto& before = k.parents[saved.slot];
+        if (before.state == Impl::ParentSlotState::Occupied) {
+            for (std::size_t i = 0; i < before.child_count; ++i) {
+                if (!before.children[i].released) {
+                    const std::size_t location =
+                        saved.slot * kMaximumCandidatesPerInstrument + i;
+                    static_cast<void>(k.child_index.insert(before.children[i].child, location));
+                    static_cast<void>(k.wire_identity_index.insert(
+                        before.children[i].wire_identity_key, location));
+                }
+            }
+        }
+    }
+
+    if (k.candidate_sets_touched) {
+        std::copy(
+            k.saved_candidate_sets.begin(),
+            k.saved_candidate_sets.end(),
+            k.candidate_sets.begin());
+    }
+    std::copy(k.saved_instruments.begin(), k.saved_instruments.end(), k.instruments.begin());
+    std::copy(k.saved_venues.begin(), k.saved_venues.end(), k.venues.begin());
+
+    k.candidate_generation = k.saved_scalars.candidate_generation;
+    k.state_generation = k.saved_scalars.state_generation;
+    k.next_child_order_id = k.saved_scalars.next_child_order_id;
+    k.next_dispatch_attempt_id = k.saved_scalars.next_dispatch_attempt_id;
+    k.last_started_attempt = k.saved_scalars.last_started_attempt;
+    k.active_parents = k.saved_scalars.active_parents;
+    k.unreconciled_children = k.saved_scalars.unreconciled_children;
+    k.occupied_execution_keys = k.saved_scalars.occupied_execution_keys;
+    k.reserved_execution_keys = k.saved_scalars.reserved_execution_keys;
+    k.execution_capacity_refusals = k.saved_scalars.execution_capacity_refusals;
+    k.wire_identity_planners = k.saved_scalars.wire_identity_planners;
+    k.kill_switch = k.saved_scalars.kill_switch;
+    k.routing_enabled = k.saved_scalars.routing_enabled;
+    k.recovery_only = k.saved_scalars.recovery_only;
+
+    if (account_risk_ && account_risk_->has_saved_snapshot) {
+        auto& setup = *account_risk_;
+        setup.kernel.begin_trusted_restore();
+        const auto acc_span = std::span{setup.saved_accounts}.first(setup.saved_counts.account_count);
+        const auto cli_span = std::span{setup.saved_clients}.first(setup.saved_counts.client_count);
+        const auto par_span = std::span{setup.saved_parents}.first(setup.saved_counts.active_parent_count);
+        const auto req_span = std::span{setup.saved_requests}.first(setup.saved_counts.dedupe_count);
+        static_cast<void>(setup.kernel.import_recovery_snapshot(
+            setup.saved_kernel_state, acc_span, cli_span, par_span, req_span));
+        if (!setup.saved_recovering) {
+            static_cast<void>(setup.kernel.complete_recovery());
+        }
+    }
+
+    k.clear_dirty_tracking();
+}
+
+std::size_t RouteKernel::parent_slot_capacity() const noexcept {
+    return impl_ ? impl_->parents.size() : 0U;
+}
+
+std::size_t RouteKernel::archived_child_count() const noexcept {
+    return impl_ ? impl_->archived.size() : 0U;
+}
+
+std::size_t RouteKernel::completed_parent_count() const noexcept {
+    return impl_ ? impl_->completed.size() : 0U;
+}
+
+std::size_t RouteKernel::execution_table_slot_capacity() const noexcept {
+    return impl_ ? impl_->executions.size() : 0U;
+}
+
+std::size_t RouteKernel::occupied_execution_count() const noexcept {
+    return impl_ ? impl_->occupied_execution_keys : 0U;
+}
+
+std::span<const std::size_t> RouteKernel::dirty_parent_slots() const noexcept {
+    return impl_ ? std::span<const std::size_t>{impl_->dirty_parent_indices} : std::span<const std::size_t>{};
+}
+
+std::span<const std::size_t> RouteKernel::dirty_execution_slots() const noexcept {
+    return impl_ ? std::span<const std::size_t>{impl_->dirty_execution_indices} : std::span<const std::size_t>{};
+}
+
+std::size_t RouteKernel::transition_archived_base() const noexcept {
+    return impl_ ? impl_->transition_archived_size : 0U;
+}
+
+std::size_t RouteKernel::transition_completed_base() const noexcept {
+    return impl_ ? impl_->transition_completed_size : 0U;
+}
+
+void RouteKernel::save_active_header_into(std::vector<std::byte>& destination) const {
+    const auto offset = destination.size();
+    KernelImageWriter image{&destination};
+    try {
+        const auto& k = *impl_;
+        image(0x5358524bU, 2U, k.candidate_generation, k.configured_risk_generation,
+              k.state_generation, k.next_child_order_id, k.next_dispatch_attempt_id, k.last_started_attempt,
+              k.kill_switch, k.routing_enabled, k.recovery_only, k.venues.size());
+        for (const auto& venue : k.venues) {
+            image(venue.limit.venue);
+            image_venue(image, venue);
+        }
+    } catch (...) {
+        destination.resize(offset);
+        throw;
+    }
+}
+
+void RouteKernel::save_parent_slot_into(
+    const std::size_t slot,
+    std::vector<std::byte>& destination) const {
+    if (!impl_ || slot >= impl_->parents.size()) return;
+    const auto& row = impl_->parents[slot];
+    if (row.state == Impl::ParentSlotState::Empty) return;
+    const auto offset = destination.size();
+    KernelImageWriter image{&destination};
+    try {
+        image(slot);
+        image(row.state);
+        if (row.state != Impl::ParentSlotState::Tombstone) {
+            image_parent(image, row);
+            for (std::size_t i = 0; i < row.child_count; ++i) {
+                image_reservation(image, row.children[i]);
+            }
+        }
+    } catch (...) {
+        destination.resize(offset);
+        throw;
+    }
+}
+
+void RouteKernel::save_archived_range_into(
+    const std::size_t begin_index,
+    const std::size_t end_index,
+    std::vector<std::byte>& destination) const {
+    if (!impl_ || begin_index >= end_index || end_index > impl_->archived.size()) return;
+    const auto offset = destination.size();
+    KernelImageWriter image{&destination};
+    try {
+        for (std::size_t i = begin_index; i < end_index; ++i) {
+            image_child(image, impl_->archived[i]);
+        }
+    } catch (...) {
+        destination.resize(offset);
+        throw;
+    }
+}
+
+void RouteKernel::save_completed_range_into(
+    const std::size_t begin_index,
+    const std::size_t end_index,
+    std::vector<std::byte>& destination) const {
+    if (!impl_ || begin_index >= end_index || end_index > impl_->completed.size()) return;
+    const auto offset = destination.size();
+    KernelImageWriter image{&destination};
+    try {
+        for (std::size_t i = begin_index; i < end_index; ++i) {
+            image_live_parent(image, impl_->completed[i]);
+        }
+    } catch (...) {
+        destination.resize(offset);
+        throw;
+    }
+}
+
+void RouteKernel::save_execution_slot_into(
+    const std::size_t slot,
+    std::vector<std::byte>& destination) const {
+    if (!impl_ || slot >= impl_->executions.size()) return;
+    const auto& e = impl_->executions[slot];
+    if (!e.venue) return;
+    const auto offset = destination.size();
+    KernelImageWriter image{&destination};
+    try {
+        image(slot);
+        image_execution(image, e);
+    } catch (...) {
+        destination.resize(offset);
+        throw;
+    }
+}
+
+void RouteKernel::save_account_risk_into(std::vector<std::byte>& destination) const {
+    const auto offset = destination.size();
+    KernelImageWriter image{&destination};
+    try {
+        image(account_risk_ != nullptr);
+        if (account_risk_) {
+            image_account_risk(image, *account_risk_, account_risk_->kernel);
+        }
+    } catch (...) {
+        destination.resize(offset);
+        throw;
     }
 }

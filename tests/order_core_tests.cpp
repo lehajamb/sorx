@@ -699,6 +699,249 @@ void deterministic_observation_time_and_monotonic_guard_test() {
     assert(restored.last_observation_time_ns() == 50U);
 }
 
+void execution_probe_slack_and_incremental_rollback_test() {
+    auto cfg = configuration(1U);
+    cfg.capacities.parents = 2U;
+    cfg.capacities.completed_parents = 16U;
+    cfg.capacities.archived_children = 16U;
+    cfg.capacities.executions = 16U;
+
+    detail::EmbeddedForwarder core(cfg, make_table(1U));
+    const auto& rk = core.route_kernel();
+    assert(rk.execution_table_slot_capacity() == 32U);
+    assert(core.snapshot().execution_dedup_capacity == 16U);
+
+    std::uint64_t sequence = 0U;
+    publish_view(core, sequence, runtime_view(book(1U, 99, 100, 100U)));
+
+    // 1. Verify O(delta) rollback parity across submit, cancel-wire planning,
+    // out-of-order execution report, and slot-recycling archive_for_reuse.
+    {
+        const auto before_submit = core.save_state();
+        core.begin_transition();
+        const auto tx = core.apply_borrowed(CoreEvent{
+            ++sequence,
+            ParentSubmitEvent{ParentOrder{
+                ParentOrderId{800U}, InstrumentId{7U}, Side::Buy,
+                Quantity{2U}, Price{98U}, RoutingIntent::PassiveGTC}},
+            300U});
+        assert(tx.command_accepted);
+        assert(!rk.dirty_parent_slots().empty());
+        core.rollback_forwarding_transition();
+        --sequence;
+        assert(core.save_state() == before_submit);
+    }
+
+    // Commit a working 2-lot GTC order (reserves 2 + 2 = 4 of 16 logical execution keys).
+    core.begin_transition();
+    assert(core
+               .apply(CoreEvent{
+                   ++sequence,
+                   ParentSubmitEvent{ParentOrder{
+                       ParentOrderId{801U}, InstrumentId{7U}, Side::Buy,
+                       Quantity{2U}, Price{98U}, RoutingIntent::PassiveGTC}},
+                   301U})
+               .command_accepted);
+    core.commit_transition();
+    const auto gtc_child = core.snapshot().children.front();
+    assert(core
+               .apply(CoreEvent{
+                   ++sequence,
+                   DispatchStartedEvent{
+                       gtc_child.id, adapters::DispatchAttemptKind::New, 0U,
+                       gtc_child.venue, gtc_child.session_epoch, gtc_child.wire_order_id},
+                   302U})
+               .command_accepted);
+    adapters::LocalDispatchResult local_ok{};
+    local_ok.child = gtc_child.id;
+    local_ok.state = adapters::LocalDispatchState::AcceptedLocally;
+    local_ok.kind = adapters::DispatchAttemptKind::New;
+    local_ok.attempt_id = core.snapshot().last_dispatch_attempt_id;
+    local_ok.venue = gtc_child.venue;
+    local_ok.session_epoch = gtc_child.session_epoch;
+    local_ok.wire_order_id = gtc_child.wire_order_id;
+    assert(core.apply(CoreEvent{++sequence, LocalDispatchEvent{local_ok}, 303U}).command_accepted);
+    assert(core
+               .apply(CoreEvent{
+                   ++sequence,
+                   ExecutionReportEvent{report(
+                       gtc_child, "ACK-801", adapters::ExecutionKind::Acknowledged,
+                       adapters::NormalizedOrderStatus::Working, 0U, 0U, 2U)},
+                   304U})
+               .command_accepted);
+
+    // Roll back a ParentCancelEvent (which allocates cancel_wire & inserts into identities),
+    // then verify a fresh ParentCancelEvent succeeds without duplicate wire collision!
+    {
+        const auto before_cancel = core.save_state();
+        core.begin_transition();
+        assert(core
+                   .apply_borrowed(CoreEvent{
+                       ++sequence,
+                       ParentCancelEvent{ParentOrderId{801U}},
+                       305U})
+                   .command_accepted);
+        core.rollback_forwarding_transition();
+        --sequence;
+        assert(core.save_state() == before_cancel);
+    }
+
+    // Roll back a partial fill execution report (which inserts into executions &occupancy bitset),
+    // then apply out-of-order terminal fill followed by partial fill to exercise bitset drain!
+    {
+        const auto before_fill = core.save_state();
+        core.begin_transition();
+        assert(core
+                   .apply_borrowed(CoreEvent{
+                       ++sequence,
+                       ExecutionReportEvent{report(
+                           gtc_child, "FILL-801-1", adapters::ExecutionKind::Trade,
+                           adapters::NormalizedOrderStatus::PartiallyFilled, 1U, 1U, 1U, 98)},
+                       305U})
+                   .command_accepted);
+        assert(!rk.dirty_execution_slots().empty());
+        core.rollback_forwarding_transition();
+        --sequence;
+        assert(core.save_state() == before_fill);
+    }
+
+    // Out-of-order terminal fill arrives first (stored as pending in 2x execution table),
+    // then partial fill arrives and drains the pending terminal via execution_occupancy_bits!
+    assert(core
+               .apply(CoreEvent{
+                   ++sequence,
+                   ExecutionReportEvent{report(
+                       gtc_child, "FILL-801-2", adapters::ExecutionKind::Trade,
+                       adapters::NormalizedOrderStatus::Filled, 1U, 2U, 0U, 98)},
+                   305U})
+               .command_accepted);
+    assert(core.snapshot().parents.front().state == ParentState::Suspended);
+    assert(core
+               .apply(CoreEvent{
+                   ++sequence,
+                   ExecutionReportEvent{report(
+                       gtc_child, "FILL-801-1", adapters::ExecutionKind::Trade,
+                       adapters::NormalizedOrderStatus::PartiallyFilled, 1U, 1U, 1U, 98)},
+                   306U})
+               .command_accepted);
+    assert(core.snapshot().parents.front().state == ParentState::Filled);
+    assert(core.snapshot().execution_dedup_occupied == 3U);
+
+    // Fill remaining logical execution keys up to 11/16 across 4 more completed orders
+    // (wrapping the 2-slot parent table to test archive_for_reuse rollback parity too!).
+    std::uint64_t obs_ns = 400U;
+    for (std::uint64_t ord_num = 802U; ord_num <= 805U; ++ord_num) {
+        if (ord_num == 804U) {
+            // Both parent slots are now Occupied by completed orders; test rolling back
+            // a slot-recycling submit that triggers archive_for_reuse!
+            const auto before_recycle = core.save_state();
+            core.begin_transition();
+            assert(core
+                       .apply_borrowed(CoreEvent{
+                           ++sequence,
+                           ParentSubmitEvent{ParentOrder{
+                               ParentOrderId{ord_num}, InstrumentId{7U}, Side::Buy,
+                               Quantity{1U}, Price{100U}, RoutingIntent::AggressiveIOC}},
+                           ++obs_ns})
+                       .command_accepted);
+            assert(rk.completed_parent_count() > rk.transition_completed_base());
+            assert(rk.archived_child_count() > rk.transition_archived_base());
+            core.rollback_forwarding_transition();
+            --sequence;
+            --obs_ns;
+            assert(core.save_state() == before_recycle);
+        }
+
+        assert(core
+                   .apply(CoreEvent{
+                       ++sequence,
+                       ParentSubmitEvent{ParentOrder{
+                           ParentOrderId{ord_num}, InstrumentId{7U}, Side::Buy,
+                           Quantity{1U}, Price{100U}, RoutingIntent::AggressiveIOC}},
+                       ++obs_ns})
+                   .command_accepted);
+        ChildSnapshot c_snap;
+        for (const auto& ch : core.snapshot().children) {
+            if (ch.parent == ParentOrderId{ord_num}) c_snap = ch;
+        }
+        assert(core
+                   .apply(CoreEvent{
+                       ++sequence,
+                       DispatchStartedEvent{
+                           c_snap.id, adapters::DispatchAttemptKind::New, 0U,
+                           c_snap.venue, c_snap.session_epoch, c_snap.wire_order_id},
+                       ++obs_ns})
+                   .command_accepted);
+        adapters::LocalDispatchResult ld{};
+        ld.child = c_snap.id;
+        ld.state = adapters::LocalDispatchState::AcceptedLocally;
+        ld.kind = adapters::DispatchAttemptKind::New;
+        ld.attempt_id = core.snapshot().last_dispatch_attempt_id;
+        ld.venue = c_snap.venue;
+        ld.session_epoch = c_snap.session_epoch;
+        ld.wire_order_id = c_snap.wire_order_id;
+        assert(core.apply(CoreEvent{++sequence, LocalDispatchEvent{ld}, ++obs_ns}).command_accepted);
+        assert(core
+                   .apply(CoreEvent{
+                       ++sequence,
+                       ExecutionReportEvent{report(
+                           c_snap, "ACK-" + std::to_string(ord_num),
+                           adapters::ExecutionKind::Acknowledged,
+                           adapters::NormalizedOrderStatus::Working, 0U, 0U, 1U)},
+                       ++obs_ns})
+                   .command_accepted);
+        assert(core
+                   .apply(CoreEvent{
+                       ++sequence,
+                       ExecutionReportEvent{report(
+                           c_snap, "FILL-" + std::to_string(ord_num),
+                           adapters::ExecutionKind::Trade,
+                           adapters::NormalizedOrderStatus::Filled, 1U, 1U, 0U, 100)},
+                       ++obs_ns})
+                   .command_accepted);
+        // Duplicate ExecID replay must be accepted as a duplicate no-op without consuming another logical slot.
+        assert(core
+                   .apply(CoreEvent{
+                       ++sequence,
+                       ExecutionReportEvent{report(
+                           c_snap, "FILL-" + std::to_string(ord_num),
+                           adapters::ExecutionKind::Trade,
+                           adapters::NormalizedOrderStatus::Filled, 1U, 1U, 0U, 100)},
+                       ++obs_ns})
+                   .command_accepted);
+    }
+
+    // 3 + 4 * 2 = 11 occupied keys out of 16 logical capacity (load factor 11/32 = 0.34 < 0.50).
+    // A 4-lot child needs 4 + 2 = 6 keys > 5 unreserved logical keys -> refused cleanly!
+    const auto snap_before_refusal = core.snapshot();
+    assert(snap_before_refusal.execution_dedup_capacity == 16U);
+    assert(snap_before_refusal.execution_dedup_occupied == 11U);
+    assert(snap_before_refusal.execution_dedup_reserved == 0U);
+
+    const auto refused = core.apply(CoreEvent{
+        ++sequence,
+        ParentSubmitEvent{ParentOrder{
+            ParentOrderId{899U}, InstrumentId{7U}, Side::Buy,
+            Quantity{4U}, Price{100U}, RoutingIntent::AggressiveIOC}},
+        ++obs_ns});
+    assert(!refused.command_accepted);
+    assert(refused.command_error == CommandError::IngressSaturated);
+    assert(core.snapshot().execution_capacity_refusals == 1U);
+
+    // A 3-lot child needs 3 + 2 = 5 keys == 5 unreserved logical keys -> accepted (100% logical reservation, <= 0.50 table load)!
+    assert(core
+               .apply(CoreEvent{
+                   ++sequence,
+                   ParentSubmitEvent{ParentOrder{
+                       ParentOrderId{900U}, InstrumentId{7U}, Side::Buy,
+                       Quantity{3U}, Price{100U}, RoutingIntent::AggressiveIOC}},
+                   ++obs_ns})
+               .command_accepted);
+    const auto full_logical_snap = core.snapshot();
+    assert(full_logical_snap.execution_dedup_occupied + full_logical_snap.execution_dedup_reserved == 16U);
+    assert(rk.execution_table_slot_capacity() == 32U);
+}
+
 }  // namespace
 
 int main() {
@@ -709,6 +952,7 @@ int main() {
     cancel_ignores_feed_and_replace_race_test();
     cancel_without_fib_lookup_test();
     deterministic_observation_time_and_monotonic_guard_test();
+    execution_probe_slack_and_incremental_rollback_test();
     return 0;
 }
 
