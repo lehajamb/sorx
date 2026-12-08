@@ -1,5 +1,6 @@
 #pragma once
 
+#include "sorx/dataplane/route_kernel.hpp"
 #include "sorx/order_core.hpp"
 
 namespace sorx::detail {
@@ -51,10 +52,16 @@ public:
     [[nodiscard]] std::vector<std::byte> save_state() const;
     void save_state_into(std::vector<std::byte>& destination) const;
     [[nodiscard]] std::size_t maximum_saved_state_size() const;
+    [[nodiscard]] std::size_t maximum_active_head_size() const;
+    void save_active_head_into(std::vector<std::byte>& destination) const;
     [[nodiscard]] std::size_t completion_image_growth_bound() const noexcept;
     void restore_state(std::span<const std::byte> state);
     // Undo a forwarding transition against this owner's unchanged control configuration.
     void restore_committed_forwarding(std::span<const std::byte> state);
+    void begin_transition() noexcept;
+    void commit_transition() noexcept;
+    void rollback_forwarding_transition() noexcept;
+    [[nodiscard]] const dataplane::RouteKernel& route_kernel() const noexcept;
     void begin_recovery();
 
     // Recovery may enable new routing only when every uncertain dispatch has

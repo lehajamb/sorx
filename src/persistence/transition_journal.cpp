@@ -109,10 +109,49 @@ std::size_t TransitionJournal::slots_for_records(std::span<const RecordView> rec
     return slots_for_payload(records.size(), payload);
 }
 
+namespace {
+
+std::size_t slots_for_audit_and_base(
+    const std::span<const RecordView> audit_records,
+    const std::size_t base_payload_bytes,
+    const std::size_t additional_payload_bytes = 0U) noexcept {
+    if (base_payload_bytes > UINT32_MAX ||
+        additional_payload_bytes > UINT32_MAX - base_payload_bytes) {
+        return 0U;
+    }
+    std::size_t payload = base_payload_bytes + additional_payload_bytes;
+    for (const auto& record : audit_records) {
+        if (!record.type || !record.version || record.payload.size() > UINT32_MAX - payload) {
+            return 0U;
+        }
+        payload += record.payload.size();
+    }
+    if (audit_records.size() >= SIZE_MAX) return 0U;
+    return TransitionJournal::slots_for_payload(audit_records.size() + 1U, payload);
+}
+
+}  // namespace
+
 bool TransitionJournal::can_append(std::span<const RecordView> records, DurabilityLane lane,
                                    std::size_t held, bool base, std::size_t prior_held) const noexcept {
     const auto needed = slots_for_records(records);
     if (!needed || next_batch_ == UINT64_MAX || records.size() > UINT64_MAX - next_record_) return false;
+    if (file_) return true;
+    return fits(log_->metadata(), lane, needed, base, held, prior_held);
+}
+
+bool TransitionJournal::can_append_with_base_bytes(
+    const std::span<const RecordView> audit_records,
+    const std::size_t base_payload_bytes,
+    const DurabilityLane lane,
+    const std::size_t held,
+    const bool base,
+    const std::size_t prior_held) const noexcept {
+    const auto needed = slots_for_audit_and_base(audit_records, base_payload_bytes);
+    const std::size_t total_records = audit_records.size() + 1U;
+    if (!needed || next_batch_ == UINT64_MAX || total_records > UINT64_MAX - next_record_) {
+        return false;
+    }
     if (file_) return true;
     return fits(log_->metadata(), lane, needed, base, held, prior_held);
 }
@@ -128,6 +167,28 @@ bool TransitionJournal::can_admit_new(std::span<const RecordView> full_records, 
     // The projected terminal image must still be replaceable while its
     // predecessor is protected, including all promised normal dispatch slots.
     const auto future = slots_for_records(full_records, lifecycle_growth_bytes);
+    return future && future <= (meta.normal_capacity - held) / 2;
+}
+
+bool TransitionJournal::can_admit_new_with_base_bytes(
+    const std::span<const RecordView> audit_records,
+    const std::size_t base_payload_bytes,
+    const std::size_t held,
+    const std::size_t lifecycle_growth_bytes,
+    const std::size_t prior_held) const noexcept {
+    const auto full = slots_for_audit_and_base(audit_records, base_payload_bytes);
+    const std::size_t total_records = audit_records.size() + 1U;
+    if (!full || next_batch_ == UINT64_MAX || total_records > UINT64_MAX - next_record_) {
+        return false;
+    }
+    if (file_) return true;
+    const auto meta = log_->metadata();
+    if (!fits(meta, DurabilityLane::Normal, full, true, held, prior_held) ||
+        held > meta.normal_capacity) {
+        return false;
+    }
+    const auto future =
+        slots_for_audit_and_base(audit_records, base_payload_bytes, lifecycle_growth_bytes);
     return future && future <= (meta.normal_capacity - held) / 2;
 }
 
@@ -168,6 +229,46 @@ bool TransitionJournal::should_refresh_base(std::span<const RecordView> full_rec
         }
         if (free_for(projected, DurabilityLane::Normal) < full &&
             free_for(compacted, DurabilityLane::Normal) > free_for(projected, DurabilityLane::Normal)) return true;
+    }
+    return full >= free_for(projected, lane);
+}
+
+bool TransitionJournal::should_refresh_base_with_base_bytes(
+    const std::span<const RecordView> audit_records,
+    const std::size_t base_payload_bytes,
+    const std::span<const RecordView> delta_records,
+    const DurabilityLane lane,
+    const std::size_t held,
+    const std::size_t prior_held,
+    const std::size_t lifecycle_growth_bytes) const noexcept {
+    if (file_) return false;
+    if (next_batch_ == 1) return true;
+    const auto full = slots_for_audit_and_base(audit_records, base_payload_bytes);
+    const auto delta = slots_for_records(delta_records);
+    const auto meta = log_->metadata();
+    if (!fits(meta, lane, delta, false, held)) return true;
+    if (!fits(meta, lane, full, true, held, prior_held)) return false;
+    const auto projected = after_commit(meta, lane, delta, false);
+    const auto compacted = after_commit(meta, lane, full, true);
+    const auto future =
+        slots_for_audit_and_base(audit_records, base_payload_bytes, lifecycle_growth_bytes);
+    if (future && !fits(projected, DurabilityLane::Normal, future, true, held, held) &&
+        fits(compacted, DurabilityLane::Normal, future, true, held, held)) {
+        if (free_for(compacted, DurabilityLane::Cancel) >=
+                std::min(meta.cancel_reserved_capacity, free_for(projected, DurabilityLane::Cancel)) &&
+            free_for(compacted, DurabilityLane::Reconciliation) >=
+                std::min(meta.reconciliation_reserved_capacity, free_for(projected, DurabilityLane::Reconciliation))) {
+            return true;
+        }
+    }
+    if (lane != DurabilityLane::Normal) {
+        for (auto scope : {DurabilityLane::Normal, DurabilityLane::Cancel, DurabilityLane::Reconciliation}) {
+            if (free_for(compacted, scope) < free_for(projected, scope)) return false;
+        }
+        if (free_for(projected, DurabilityLane::Normal) < full &&
+            free_for(compacted, DurabilityLane::Normal) > free_for(projected, DurabilityLane::Normal)) {
+            return true;
+        }
     }
     return full >= free_for(projected, lane);
 }

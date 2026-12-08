@@ -101,5 +101,7 @@ ctest --test-dir build --output-on-failure
 validation. For the Docker/QuickFIX exchange workflow and its reconciliation
 artifacts, see [the exchange fixture](../tests/exchange_mockx/README.md).
 
-[Hardware qualification](HARDWARE_QUALIFICATION.md) defines the measurement
-boundary and release criteria.
+[Hardware qualification](HARDWARE_QUALIFICATION.md) defines the bare-metal
+measurement boundary and release criteria. For portable `/O2` software
+persistence and retained-history scaling measurements across `RingFRAM` and
+`FileJournal`, see [the Verdin software performance baseline](VERDIN_PERFORMANCE_BASELINE.md).

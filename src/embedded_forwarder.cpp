@@ -214,7 +214,20 @@ struct EmbeddedForwarder::Impl {
     std::uint64_t last_dispatch{};
     std::uint64_t last_observation_time_ns{};
     mutable std::vector<std::byte> control_image;
+    mutable std::vector<CoreEvent> control_events_scratch;
     mutable bool control_changed{true};
+
+    struct SavedVenueCredits final {
+        VenueId venue{};
+        std::uint64_t credit_generation{1U};
+        std::uint32_t normal_credits{};
+        std::uint32_t cancel_credits{};
+    };
+    bool transition_active{};
+    std::uint64_t saved_sequence{};
+    std::uint64_t saved_last_dispatch{};
+    std::uint64_t saved_last_observation_time_ns{};
+    std::vector<SavedVenueCredits> saved_credits;
 
     // The input, a route decision, two records per child, and the optional
     // release/canonicalization pair cover even a trade which triggers replacement.
@@ -292,6 +305,12 @@ struct EmbeddedForwarder::Impl {
             cancel.cancel_wire_order_id.reserve(adapters::kMaximumWireOrderIdLength);
             cancel.wire_symbol.reserve(longest_symbol);
         }
+        std::size_t total_control_events = connections.size();
+        for (const auto& entry : candidates->entries()) {
+            total_control_events += entry.candidates.size();
+        }
+        control_events_scratch.reserve(total_control_events);
+        saved_credits.reserve(connections.size());
         kernel = std::make_unique<RouteKernel>(config, *candidates, WireIdentityMode::RequireRegistered, bindings);
     }
 
@@ -802,24 +821,32 @@ struct EmbeddedForwarder::Impl {
 
     void refresh_control_image() const {
         if (!control_changed) return;
-        std::vector<CoreEvent> events;
+        control_events_scratch.clear();
         for (const auto& [id, c] : connections)
-            if (c.published) events.push_back({events.size() + 1U, OrderEntrySessionEvent{id, c.epoch, c.state}});
+            if (c.published) control_events_scratch.push_back({control_events_scratch.size() + 1U, OrderEntrySessionEvent{id, c.epoch, c.state}});
         for (const auto& [id, books] : control)
             for (const auto& view : books.publications)
-                events.push_back({events.size() + 1U, RuntimeViewPublishedEvent{id, view}});
-        control_image = CoreEventTranscriptCodec::encode(events);
+                control_events_scratch.push_back({control_events_scratch.size() + 1U, RuntimeViewPublishedEvent{id, view}});
+        control_image = CoreEventTranscriptCodec::encode(control_events_scratch);
         control_changed = false;
     }
 
-    std::size_t maximum_saved_state_size() const {
+    std::size_t control_state_size_bound() const {
         std::size_t control_bound = 1024 + connections.size() * 256 + control.size() * 32;
         for (const auto& entry : candidates->entries())
             control_bound += entry.candidates.size() * (sizeof(BookSlotView) + 592);
-        return control_bound + kernel->maximum_saved_state_size();
+        return control_bound;
     }
 
-    void save_state_into(Bytes& image) const {
+    std::size_t maximum_saved_state_size() const {
+        return control_state_size_bound() + kernel->maximum_saved_state_size();
+    }
+
+    std::size_t maximum_active_head_size() const {
+        return control_state_size_bound() + (20U + connections.size() * 9U) * sizeof(std::uint64_t);
+    }
+
+    void write_forwarder_prefix_into(Bytes& image) const {
         refresh_control_image();
         append_u64(image, 0x335244574653ULL);
         append_u64(image, sequence);
@@ -844,15 +871,65 @@ struct EmbeddedForwarder::Impl {
                 append_u64(image, books.session_intervened[i] ? 1U : 0U);
             }
         }
+    }
+
+    void save_active_head_into(Bytes& image) const {
+        write_forwarder_prefix_into(image);
+        kernel->save_active_header_into(image);
+    }
+
+    void save_state_into(Bytes& image) const {
+        write_forwarder_prefix_into(image);
         kernel->save_state_into(image);
+    }
+
+    void begin_transition() noexcept {
+        saved_sequence = sequence;
+        saved_last_dispatch = last_dispatch;
+        saved_last_observation_time_ns = last_observation_time_ns;
+        saved_credits.clear();
+        for (const auto& [id, c] : connections) {
+            saved_credits.push_back(SavedVenueCredits{
+                id, c.credit_generation, c.normal_credits, c.cancel_credits});
+        }
+        kernel->begin_transition();
+        transition_active = true;
+    }
+
+    void commit_transition() noexcept {
+        transition_active = false;
+        kernel->commit_transition();
+    }
+
+    void rollback_forwarding_transition() noexcept {
+        if (!transition_active) return;
+        transition_active = false;
+        sequence = saved_sequence;
+        last_dispatch = saved_last_dispatch;
+        last_observation_time_ns = saved_last_observation_time_ns;
+        for (const auto& saved : saved_credits) {
+            auto& c = connections.at(saved.venue);
+            c.credit_generation = saved.credit_generation;
+            c.normal_credits = saved.normal_credits;
+            c.cancel_credits = saved.cancel_credits;
+            for (auto& [_, instrument] : control) {
+                for (auto& slot : instrument.views) {
+                    if (slot.venue != saved.venue) continue;
+                    slot.tx_credit_generation = saved.credit_generation;
+                    slot.normal_tx_credits = saved.normal_credits;
+                    slot.cancel_reserved_tx_credits = saved.cancel_credits;
+                }
+            }
+        }
+        kernel->rollback_transition();
     }
 
     void restore_state(std::span<const std::byte> bytes, bool forwarding_only = false) {
         if (!forwarding_only) control_changed = true;
         if (take_u64(bytes) != 0x335244574653ULL) throw std::invalid_argument("invalid forwarding checkpoint");
-        auto saved_sequence = take_u64(bytes);
-        auto saved_dispatch = take_u64(bytes);
-        auto saved_observation_time_ns = take_u64(bytes);
+        auto restored_sequence = take_u64(bytes);
+        auto restored_dispatch = take_u64(bytes);
+        auto restored_observation_time_ns = take_u64(bytes);
         if (take_u64(bytes) != connections.size()) throw std::invalid_argument("changed venue bindings");
         for (auto& [id, c] : connections) {
             if (take_u64(bytes) != id.value()) throw std::invalid_argument("changed venue binding");
@@ -897,9 +974,9 @@ struct EmbeddedForwarder::Impl {
                 }
             }
             kernel->restore_committed_state(bytes);
-            sequence = saved_sequence;
-            last_dispatch = saved_dispatch;
-            last_observation_time_ns = saved_observation_time_ns;
+            sequence = restored_sequence;
+            last_dispatch = restored_dispatch;
+            last_observation_time_ns = restored_observation_time_ns;
             return;
         }
         auto events = CoreEventTranscriptCodec::decode(control_payload);
@@ -937,9 +1014,9 @@ struct EmbeddedForwarder::Impl {
             }
         }
         kernel->restore_state(bytes);
-        sequence = saved_sequence;
-        last_dispatch = saved_dispatch;
-        last_observation_time_ns = saved_observation_time_ns;
+        sequence = restored_sequence;
+        last_dispatch = restored_dispatch;
+        last_observation_time_ns = restored_observation_time_ns;
     }
 
     void begin_recovery() {
@@ -1039,6 +1116,14 @@ std::size_t EmbeddedForwarder::maximum_saved_state_size() const {
     return impl_->maximum_saved_state_size();
 }
 
+std::size_t EmbeddedForwarder::maximum_active_head_size() const {
+    return impl_->maximum_active_head_size();
+}
+
+void EmbeddedForwarder::save_active_head_into(Bytes& destination) const {
+    impl_->save_active_head_into(destination);
+}
+
 std::size_t EmbeddedForwarder::completion_image_growth_bound() const noexcept {
     return impl_->kernel->completion_image_growth_bound();
 }
@@ -1049,6 +1134,22 @@ void EmbeddedForwarder::restore_state(const std::span<const std::byte> state) {
 
 void EmbeddedForwarder::restore_committed_forwarding(std::span<const std::byte> state) {
     impl_->restore_state(state, true);
+}
+
+void EmbeddedForwarder::begin_transition() noexcept {
+    impl_->begin_transition();
+}
+
+void EmbeddedForwarder::commit_transition() noexcept {
+    impl_->commit_transition();
+}
+
+void EmbeddedForwarder::rollback_forwarding_transition() noexcept {
+    impl_->rollback_forwarding_transition();
+}
+
+const dataplane::RouteKernel& EmbeddedForwarder::route_kernel() const noexcept {
+    return *impl_->kernel;
 }
 
 void EmbeddedForwarder::begin_recovery() {

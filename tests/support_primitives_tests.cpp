@@ -41,6 +41,62 @@ void test_crc32c_vectors() {
     assert(sorx::support::crc32c(std::span<const std::byte>{}) == 0x00000000U);
 }
 
+consteval std::array<std::byte, 135U> make_pattern_bytes() {
+    std::array<std::byte, 135U> out{};
+    for (std::size_t i = 0U; i < out.size(); ++i) {
+        out[i] = static_cast<std::byte>((i * 73U + 19U) & 0xffU);
+    }
+    return out;
+}
+
+inline constexpr std::array<std::size_t, 16U> kBoundaryLengths{
+    0U, 1U, 3U, 7U, 8U, 9U, 15U, 31U, 55U, 56U, 57U, 63U, 64U, 65U, 127U, 135U};
+
+consteval std::array<std::uint32_t, kBoundaryLengths.size()> compile_time_crc32c_table() {
+    constexpr auto pattern = make_pattern_bytes();
+    std::array<std::uint32_t, kBoundaryLengths.size()> out{};
+    for (std::size_t i = 0U; i < kBoundaryLengths.size(); ++i) {
+        out[i] = sorx::support::crc32c(
+            std::span<const std::byte>{pattern.data(), kBoundaryLengths[i]});
+    }
+    return out;
+}
+
+consteval std::array<sorx::support::Sha256Bytes, kBoundaryLengths.size()> compile_time_sha256_table() {
+    constexpr auto pattern = make_pattern_bytes();
+    std::array<sorx::support::Sha256Bytes, kBoundaryLengths.size()> out{};
+    for (std::size_t i = 0U; i < kBoundaryLengths.size(); ++i) {
+        out[i] = sorx::support::sha256(
+            std::span<const std::byte>{pattern.data(), kBoundaryLengths[i]});
+    }
+    return out;
+}
+
+void test_constexpr_vs_runtime_hash_parity() {
+    constexpr auto pattern = make_pattern_bytes();
+    constexpr auto expected_crc = compile_time_crc32c_table();
+    constexpr auto expected_sha = compile_time_sha256_table();
+
+    for (std::size_t i = 0U; i < kBoundaryLengths.size(); ++i) {
+        const std::size_t len = kBoundaryLengths[i];
+        const std::span<const std::byte> slice{pattern.data(), len};
+        assert(sorx::support::crc32c(slice) == expected_crc[i]);
+        assert(sorx::support::sha256(slice) == expected_sha[i]);
+
+        // Also verify multi-chunk unaligned streaming updates match single-shot.
+        const std::size_t split = len / 3U;
+        sorx::support::Crc32c crc_stream;
+        crc_stream.update(slice.first(split));
+        crc_stream.update(slice.subspan(split));
+        assert(crc_stream.finish() == expected_crc[i]);
+
+        sorx::support::Sha256 sha_stream;
+        sha_stream.update(slice.first(split));
+        sha_stream.update(slice.subspan(split));
+        assert(sha_stream.finish() == expected_sha[i]);
+    }
+}
+
 void test_span_and_fixed_endian_io() {
     std::array<std::byte, 25U> raw{};
     sorx::support::SpanWriter writer{raw};
@@ -97,6 +153,7 @@ void test_span_and_fixed_endian_io() {
 int main() {
     test_sha256_nist_vectors();
     test_crc32c_vectors();
+    test_constexpr_vs_runtime_hash_parity();
     test_span_and_fixed_endian_io();
     return 0;
 }

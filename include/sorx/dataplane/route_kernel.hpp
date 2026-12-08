@@ -602,6 +602,33 @@ public:
     void restore_committed_state(std::span<const std::byte> bytes);
     void resume_recovery() noexcept;
 
+    // Incremental transition tracking and per-section durable serialization for
+    // single-owner O(delta) persistence and allocation-free forwarding rollback.
+    void begin_transition() noexcept;
+    void commit_transition() noexcept;
+    void rollback_transition() noexcept;
+    [[nodiscard]] std::size_t parent_slot_capacity() const noexcept;
+    [[nodiscard]] std::size_t archived_child_count() const noexcept;
+    [[nodiscard]] std::size_t completed_parent_count() const noexcept;
+    [[nodiscard]] std::size_t execution_table_slot_capacity() const noexcept;
+    [[nodiscard]] std::size_t occupied_execution_count() const noexcept;
+    [[nodiscard]] std::span<const std::size_t> dirty_parent_slots() const noexcept;
+    [[nodiscard]] std::span<const std::size_t> dirty_execution_slots() const noexcept;
+    [[nodiscard]] std::size_t transition_archived_base() const noexcept;
+    [[nodiscard]] std::size_t transition_completed_base() const noexcept;
+    void save_active_header_into(std::vector<std::byte>& destination) const;
+    void save_parent_slot_into(std::size_t slot, std::vector<std::byte>& destination) const;
+    void save_archived_range_into(
+        std::size_t begin_index,
+        std::size_t end_index,
+        std::vector<std::byte>& destination) const;
+    void save_completed_range_into(
+        std::size_t begin_index,
+        std::size_t end_index,
+        std::vector<std::byte>& destination) const;
+    void save_execution_slot_into(std::size_t slot, std::vector<std::byte>& destination) const;
+    void save_account_risk_into(std::vector<std::byte>& destination) const;
+
     // Install signed account/client limits once, before the first admission.
     risk::RiskKernel& configure_account_risk(risk::RiskKernelConfig,
         std::span<const risk::AccountRiskConfig>, std::span<const risk::ClientRiskConfig>,
