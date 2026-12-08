@@ -1286,11 +1286,14 @@ int main() {
                 std::chrono::steady_clock::now().time_since_epoch()).count();
             return raw <= 0 ? 1U : static_cast<std::uint64_t>(raw);
         };
-        // Anchor t_base slightly ahead of real steady_clock so automatic coordinator
-        // timestamps deterministically exercise clamping >= last_observation_time_ns.
-        const std::uint64_t t_base = host_now_ns() + 200'000'000ULL;
+        constexpr std::uint64_t kClampingLeadNs = 3'600'000'000'000ULL;  // 1 hour
+        std::uint64_t t_base = 0U;
         {
             SorRuntime rt(cfg, runtime_test_wire_factory());
+            // Anchor t_base well ahead of real steady_clock after runtime startup so
+            // automatic coordinator timestamps deterministically exercise clamping
+            // >= last_observation_time_ns even under virtualized CI disk flush stalls.
+            t_base = host_now_ns() + kClampingLeadNs;
             // Supplied timestamp on session event, followed by EQUAL supplied timestamp
             // on finite-age market-data publication.
             assert(rt.publish(
