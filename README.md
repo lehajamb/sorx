@@ -277,3 +277,12 @@ python -m pytest -q
 CI runs the default build and its in-process integration tests on Linux and
 Windows. A separate Linux job enables the adapter against a pinned QuickFIX
 1.16.0 build.
+
+## License
+
+SORX is source-available under the [PolyForm Noncommercial License 1.0.0](LICENSE),
+which permits free noncommercial use.
+
+To request permission for commercial use, [open a GitHub issue](https://github.com/lehajamb/sorx/issues/new).
+Opening an issue starts the request. Wait for separate written approval from the
+rights holder before using SORX commercially.
