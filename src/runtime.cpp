@@ -263,29 +263,37 @@ struct SavedRuntimeState final {
     std::vector<std::byte> core_state;
 };
 
-std::vector<std::byte> runtime_state_prefix(
+void write_runtime_state_prefix_into(
     const RouteRib& rib,
-    const CandidateTable& candidates) {
-    std::map<VenueId, AdminState> venue_admin;
+    const CandidateTable& candidates,
+    std::vector<std::pair<VenueId, AdminState>>& venue_admin_scratch,
+    std::vector<std::byte>& output) {
+    venue_admin_scratch.clear();
     for (const auto& route : rib.routes()) {
-        const auto [found, inserted] =
-            venue_admin.emplace(route.venue, route.admin_state);
-        if (!inserted && found->second != route.admin_state) {
+        const auto found = std::lower_bound(
+            venue_admin_scratch.begin(),
+            venue_admin_scratch.end(),
+            route.venue,
+            [](const auto& entry, const VenueId id) {
+                return entry.first < id;
+            });
+        if (found == venue_admin_scratch.end() || found->first != route.venue) {
+            venue_admin_scratch.insert(found, {route.venue, route.admin_state});
+        } else if (found->second != route.admin_state) {
             throw std::logic_error(
                 "RIB venue has inconsistent administrative state");
         }
     }
-    std::vector<std::byte> output;
+    output.clear();
     put_u32(output, runtime_state_magic);
     put_u16(output, runtime_state_version);
     put_u64(output, rib.revision());
     put_u64(output, candidates.generation());
-    put_u32(output, static_cast<std::uint32_t>(venue_admin.size()));
-    for (const auto& [venue, state] : venue_admin) {
+    put_u32(output, static_cast<std::uint32_t>(venue_admin_scratch.size()));
+    for (const auto& [venue, state] : venue_admin_scratch) {
         put_u32(output, venue.value());
         put_u8(output, static_cast<std::uint8_t>(state));
     }
-    return output;
 }
 
 SavedRuntimeState decode_runtime_state(const std::span<const std::byte> bytes) {
@@ -466,6 +474,7 @@ struct SorRuntime::Impl final {
     std::size_t pending_normal_dispatches{};
     std::size_t dispatch_slots_per_child{};
     std::vector<std::byte> image_prefix;
+    std::vector<std::pair<VenueId, AdminState>> venue_admin_scratch;
     std::uint64_t image_fib_generation{};
     std::map<VenueId, std::size_t> cancel_counts;
     persistence::TransitionJournal journal;
@@ -752,6 +761,9 @@ struct SorRuntime::Impl final {
         inc_caps.max_account_risk_bytes = 64U;
         state_tracker.reserve(inc_caps);
 
+        compiler.reserve_standby(rib);
+        image_prefix.reserve(prefix_bound);
+        venue_admin_scratch.reserve(egress.size());
         active_head_scratch.reserve(active_head_max + 128U);
         slot_scratch.reserve(persistence::IncrementalStateTracker::kMaxRawParentSlotBytes + 128U);
         committed_image.reserve(maximum);
@@ -912,9 +924,9 @@ struct SorRuntime::Impl final {
                 return true;
             }
             if (restored_record_id != replay.last_record_id) return false;
-            std::vector<std::byte> image;
-            if (!recovery_image.materialize_sxrs(image)) return false;
-            const SavedRuntimeState saved = decode_runtime_state(image);
+            committed_image.clear();
+            if (!recovery_image.materialize_sxrs(committed_image)) return false;
+            const SavedRuntimeState saved = decode_runtime_state(committed_image);
             for (const auto& [venue, state] : saved.venue_admin) {
                 if (!rib.set_admin(venue, state)) return false;
             }
@@ -928,7 +940,7 @@ struct SorRuntime::Impl final {
             if (was_recovering && core->snapshot().routing_enabled == false) {
                 // Keep recovery state consistent with durable image.
             }
-            if (!state_tracker.seed_from_sxrs(image, runtime_state_version)) return false;
+            if (!state_tracker.seed_from_sxrs(committed_image, runtime_state_version)) return false;
             committed_image.clear();
             has_durable_base = true;
             pending_post_recovery_parent_sync = false;
@@ -941,43 +953,15 @@ struct SorRuntime::Impl final {
 
     void rollback_core(
         std::shared_ptr<const CandidateTable> previous_candidates,
-        const std::uint64_t sequence, const CoreEventPayload& payload) noexcept {
+        const std::uint64_t sequence) noexcept {
         require_coordinator();
         state_tracker.discard_stage();
-        try {
-            if (!has_durable_base) {
-                candidates = std::move(previous_candidates);
-                image_fib_generation = 0;
-                core = std::make_unique<detail::EmbeddedForwarder>(
-                    core_configuration, candidates, wire_identity_factory);
-                core->begin_recovery();
-                committed_image.clear();
-                next_ingress_sequence = sequence;
-                return;
-            }
-            if (std::holds_alternative<RuntimeViewPublishedEvent>(payload) ||
-                std::holds_alternative<OrderEntrySessionEvent>(payload) ||
-                std::holds_alternative<CandidateTablePublishedEvent>(payload)) {
-                if (!state_tracker.materialize_committed_sxrs(committed_image)) {
-                    fail_stopped = true;
-                    next_ingress_sequence = sequence;
-                    return;
-                }
-                const SavedRuntimeState saved = decode_runtime_state(committed_image);
-                candidates = std::move(previous_candidates);
-                image_fib_generation = 0;
-                core = std::make_unique<detail::EmbeddedForwarder>(
-                    core_configuration, candidates, wire_identity_factory);
-                core->restore_state(saved.core_state);
-                committed_image.clear();
-            } else {
-                core->rollback_forwarding_transition();
-            }
-            next_ingress_sequence = sequence;
-        } catch (...) {
-            fail_stopped = true;
-            next_ingress_sequence = sequence;
+        candidates = std::move(previous_candidates);
+        if (!candidates || image_fib_generation != candidates->generation()) {
+            image_fib_generation = 0U;
         }
+        core->rollback_transition();
+        next_ingress_sequence = sequence;
     }
 
     void publish_credits() {
@@ -1025,7 +1009,7 @@ struct SorRuntime::Impl final {
         core->begin_transition();
         publish_credits();
         const auto previous_candidates = candidates;
-        const auto rollback = [&] { rollback_core(previous_candidates, sequence, payload); };
+        const auto rollback = [&] { rollback_core(previous_candidates, sequence); };
         auto lane = recorder::DurabilityLane::Normal;
         const auto* started = std::get_if<DispatchStartedEvent>(&payload);
         const auto* dispatched = std::get_if<LocalDispatchEvent>(&payload);
@@ -1135,7 +1119,8 @@ struct SorRuntime::Impl final {
             }
 
             if (image_fib_generation != candidates->generation()) {
-                image_prefix = runtime_state_prefix(rib, *candidates);
+                write_runtime_state_prefix_into(
+                    rib, *candidates, venue_admin_scratch, image_prefix);
                 image_fib_generation = candidates->generation();
             }
             active_head_scratch.clear();
@@ -1496,8 +1481,16 @@ struct SorRuntime::Impl final {
         const AdminState state) {
         require_coordinator();
         Processed processed;
-        const std::vector<RouteConfig> previous_routes(
-            rib.routes().begin(), rib.routes().end());
+        const auto routes = rib.routes();
+        const auto existing = std::find_if(
+            routes.begin(),
+            routes.end(),
+            [venue](const RouteConfig& route) { return route.venue == venue; });
+        if (existing == routes.end()) {
+            processed.receipt.error = CommandError::InvalidCommand;
+            return processed.receipt;
+        }
+        const AdminState previous_admin = existing->admin_state;
         const std::uint64_t previous_revision = rib.revision();
         if (!rib.set_admin(venue, state)) {
             processed.receipt.error = CommandError::InvalidCommand;
@@ -1507,12 +1500,12 @@ struct SorRuntime::Impl final {
         processed = process_on_coordinator(
             CandidateTablePublishedEvent{published}, false);
         if (!processed.receipt.accepted()) {
-            std::vector<RouteValidationError> errors;
-            if (!rib.replace_all(previous_routes, errors) ||
+            if (!rib.set_admin(venue, previous_admin) ||
                 !rib.restore_revision(previous_revision)) {
                 fail_stopped = true;
                 processed.receipt.error = CommandError::JournalFailure;
             }
+            compiler.rollback_to(candidates);
         }
         enqueue_reports(processed.reports);
         return processed.receipt;

@@ -60,6 +60,7 @@ public:
     void restore_committed_forwarding(std::span<const std::byte> state);
     void begin_transition() noexcept;
     void commit_transition() noexcept;
+    void rollback_transition() noexcept;
     void rollback_forwarding_transition() noexcept;
     [[nodiscard]] const dataplane::RouteKernel& route_kernel() const noexcept;
     void begin_recovery();

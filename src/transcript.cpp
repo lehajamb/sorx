@@ -1122,19 +1122,53 @@ std::optional<CoreEvent> CoreEventTranscriptCodec::decode_audit_record(
     return event;
 }
 
+void CoreEventTranscriptCodec::encode_into(
+    const std::span<const CoreEvent> events,
+    std::vector<std::byte>& output) {
+    if (events.size() > std::numeric_limits<std::uint32_t>::max()) {
+        throw std::length_error("too many transcript events");
+    }
+
+    Writer writer(output, std::numeric_limits<std::size_t>::max());
+    for (const std::byte item : magic) {
+        writer.u8(std::to_integer<std::uint8_t>(item));
+    }
+    writer.u16(schema_version);
+    writer.u32(static_cast<std::uint32_t>(events.size()));
+
+    std::uint64_t previous = 0U;
+    bool first = true;
+    for (const CoreEvent& event : events) {
+        require_strict_sequence(previous, event.ingress_sequence, first);
+        first = false;
+        previous = event.ingress_sequence;
+
+        const std::size_t frame_start = output.size();
+        writer.u64(event.ingress_sequence);
+        const std::size_t kind_offset = output.size();
+        writer.u16(0U);
+        const std::size_t size_offset = output.size();
+        writer.u32(0U);
+        const std::size_t payload_start = output.size();
+
+        const auto raw_kind =
+            static_cast<std::uint16_t>(write_core_event(event, writer));
+        if (raw_kind == 0U) {
+            throw std::invalid_argument("transcript event kind must be nonzero");
+        }
+        const std::uint32_t payload_size = checked_u32(
+            output.size() - payload_start, "transcript event payload");
+        support::put_be16(output.data() + kind_offset, raw_kind);
+        support::put_be32(output.data() + size_offset, payload_size);
+        writer.u32(crc32c(std::span<const std::byte>{output}.subspan(frame_start)));
+    }
+}
+
 std::vector<std::byte> CoreEventTranscriptCodec::encode(
     const std::span<const CoreEvent> events) {
-    std::vector<TranscriptEvent> frames;
-    frames.reserve(events.size());
-    for (const CoreEvent& event : events) {
-        auto [kind, payload] = encode_core_event(event);
-        frames.push_back(TranscriptEvent{
-            event.ingress_sequence,
-            static_cast<std::uint16_t>(kind),
-            std::move(payload),
-        });
-    }
-    return TranscriptCodec::encode(frames);
+    Bytes output;
+    encode_into(events, output);
+    return output;
 }
 
 std::vector<CoreEvent> CoreEventTranscriptCodec::decode(

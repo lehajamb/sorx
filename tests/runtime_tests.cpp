@@ -1652,6 +1652,314 @@ int main() {
         }
     }
 
+    // Issue #38 regression:
+    // 1. !has_durable_base rollback when initial startup base exceeds bounded FRAM normal lane.
+    {
+        std::vector<std::byte> tiny_fram(4U * recorder::kRingFramSlotBytes);
+        auto tiny_log = std::make_unique<recorder::RingFramCommitLog>(
+            tiny_fram, 2U, 1U, false);
+        bool threw_startup_io = false;
+        try {
+            SorRuntime undersized(
+                configuration({}), runtime_test_wire_factory(), std::move(tiny_log));
+        } catch (const persistence::JournalIoError&) {
+            threw_startup_io = true;
+        }
+        assert(threw_startup_io);
+    }
+
+    // 2. Bounded RingFRAM Normal-lane saturation rollback across RuntimeViewPublishedEvent,
+    // OrderEntrySessionEvent, and CandidateTablePublishedEvent (set_venue_admin), preserving
+    // priority Cancel/Reconciliation lane progress and FibCompiler revision-reuse coherency.
+    {
+        auto make_two_venue_cfg = []() {
+            auto cfg = configuration({});
+            cfg.validated.core.maximum_aggressive_venues = 2U;
+            cfg.validated.core.capacities.parents = 16U;
+            cfg.validated.core.capacities.completed_parents = 32U;
+            cfg.validated.core.capacities.archived_children = 32U;
+            cfg.validated.core.capacities.executions = 128U;
+            cfg.validated.core.capacities.audit_payload_bytes = 1024U;
+            cfg.validated.venues.front().normal_egress_capacity = 16U;
+            cfg.validated.venues.front().cancel_egress_capacity = 16U;
+            cfg.validated.venues.front().market_data_ingress_capacity = 16U;
+            cfg.validated.venues.front().order_entry_ingress_capacity = 16U;
+
+            const VenueRiskLimit v2_limit{VenueId{2U}, true, Quantity{1'000U}};
+            cfg.validated.core.risk.venues.push_back(v2_limit);
+            auto v2 = cfg.validated.venues.front();
+            v2.id = VenueId{2U};
+            v2.name = "VENUE_2";
+            v2.risk = v2_limit;
+            v2.market_data_channel_id = ChannelId{2U};
+            v2.market_data_session_identity = "MD-SESSION-2";
+            v2.order_entry_session_identity = "OE-SESSION-2";
+            v2.target_comp_id = "MOCKX2";
+            cfg.validated.venues.push_back(v2);
+
+            auto r2 = cfg.validated.routes.front();
+            r2.venue = VenueId{2U};
+            r2.venue_name = "VENUE_2";
+            r2.wire_symbol = "ALPHA_2_LONG_WIRE_SYMBOL_BEYOND_SSO";
+            r2.aggressive_priority = 2U;
+            r2.passive_priority = 2U;
+            cfg.validated.routes.front().wire_symbol = "ALPHA_1_LONG_WIRE_SYMBOL_BEYOND_SSO";
+            cfg.validated.routes.push_back(r2);
+
+            cfg.validated.route_critical_hash =
+                config::compute_route_critical_hash(cfg.validated);
+            cfg.validated.route_critical_hash_hex =
+                config::sha256_hex(cfg.validated.route_critical_hash);
+            return cfg;
+        };
+
+        // Compact 160-slot RingFRAM: 32 cancel + 32 reconciliation reserved -> 96 normal slots.
+        class NormalSaturableFramLog final : public recorder::ICommitLog {
+        public:
+            explicit NormalSaturableFramLog(std::span<std::byte> storage, const bool existing)
+                : inner_(storage, 32U, 32U, existing) {}
+
+            std::atomic<bool> saturate_normal{false};
+
+            [[nodiscard]] recorder::CommitStatus try_commit_sync(
+                const recorder::DurabilityLane lane,
+                const std::uint64_t producer_sequence,
+                const std::uint64_t leadership_epoch,
+                const std::uint64_t configuration_generation,
+                const std::span<const std::byte> intent_bytes,
+                recorder::CommitReceipt& receipt) noexcept override {
+                if (lane == recorder::DurabilityLane::Normal &&
+                    saturate_normal.load(std::memory_order_acquire)) {
+                    return recorder::CommitStatus::CapacityReserved;
+                }
+                return inner_.try_commit_sync(
+                    lane, producer_sequence, leadership_epoch,
+                    configuration_generation, intent_bytes, receipt);
+            }
+            [[nodiscard]] recorder::CommitSeq durable_high_water() const noexcept override {
+                return inner_.durable_high_water();
+            }
+            [[nodiscard]] recorder::ReadStatus read_intent(
+                const recorder::CommitSeq seq,
+                const std::span<std::byte> destination,
+                std::size_t& actual_size,
+                recorder::CommitReceipt& receipt) const noexcept override {
+                return inner_.read_intent(seq, destination, actual_size, receipt);
+            }
+            [[nodiscard]] recorder::ReplayStatus replay(
+                const recorder::ReplayRange range,
+                recorder::ICommitReplaySink& sink) const noexcept override {
+                return inner_.replay(range, sink);
+            }
+            [[nodiscard]] recorder::AcknowledgeStatus acknowledge(
+                const recorder::CommitSeq through_seq) noexcept override {
+                return inner_.acknowledge(through_seq);
+            }
+            [[nodiscard]] recorder::CommitLogMetadata metadata() const noexcept override {
+                auto meta = inner_.metadata();
+                if (saturate_normal.load(std::memory_order_acquire)) {
+                    meta.protected_normal_records = meta.normal_capacity;
+                }
+                return meta;
+            }
+
+        private:
+            recorder::RingFramCommitLog inner_;
+        };
+
+        constexpr std::size_t kSlots = 160U;
+        std::vector<std::byte> fram_buf(kSlots * recorder::kRingFramSlotBytes);
+        auto open_raw_log = [&](const bool existing) {
+            return std::make_unique<recorder::RingFramCommitLog>(
+                fram_buf, 32U, 32U, existing);
+        };
+
+        auto make_book_view = [](const std::uint32_t venue_num,
+                                 const std::uint64_t seq,
+                                 const std::int64_t ask_px,
+                                 const std::size_t levels = 1U) {
+            md::BookView book;
+            book.venue = VenueId{venue_num};
+            book.channel = ChannelId{venue_num};
+            book.profile = ProfileId{1U};
+            book.instrument = InstrumentId{7U};
+            book.feed_session_epoch = 1U;
+            book.recovery_generation = 1U;
+            book.view_generation = seq;
+            book.last_applied_sequence = 100U + seq;
+            book.next_sequence = 101U + seq;
+            book.exchange_timestamp_ns = static_cast<std::int64_t>(1'000U + seq);
+            book.local_receive_time_ns = 2'000U + seq;
+            book.local_publication_time_ns = 2'001U + seq;
+            book.feed_state = MarketDataState::Live;
+            book.trading_state = InstrumentState::Trading;
+            for (std::size_t lvl = 0U; lvl < levels; ++lvl) {
+                assert(book.push_bid(md::Level{
+                    Price{ask_px - 2 - static_cast<std::int64_t>(lvl)}, Quantity{50U}, 1U}));
+                assert(book.push_ask(md::Level{
+                    Price{ask_px + static_cast<std::int64_t>(lvl)}, Quantity{50U}, 1U}));
+            }
+            assert(book.valid());
+            return CandidateRuntimeView{
+                VenueId{venue_num},
+                seq,
+                book,
+                MarketDataState::Live,
+                OrderEntryState::Ready,
+                EgressState::Ready,
+                InstrumentState::Trading,
+                true,
+                true,
+                true,
+            };
+        };
+
+        {
+            auto log = std::make_unique<NormalSaturableFramLog>(fram_buf, false);
+            auto* ring = log.get();
+            SorRuntime runtime(
+                make_two_venue_cfg(),
+                std::make_shared<RuntimeTestWireIdentityFactory>(true),
+                std::move(log));
+
+            std::uint64_t pub_gen_1 = 1U;
+            std::uint64_t pub_gen_2 = 1U;
+            std::uint64_t epoch_1 = 10U;
+            assert(runtime.publish(OrderEntrySessionEvent{VenueId{1U}, epoch_1, OrderEntryState::Ready}));
+            assert(runtime.publish(OrderEntrySessionEvent{VenueId{2U}, 10U, OrderEntryState::Ready}));
+            assert(runtime.publish(RuntimeViewPublishedEvent{
+                InstrumentId{7U}, make_book_view(1U, pub_gen_1, 100)}));
+            assert(runtime.publish(RuntimeViewPublishedEvent{
+                InstrumentId{7U}, make_book_view(2U, pub_gen_2, 101)}));
+            assert(runtime.complete_recovery());
+
+            // Admit one acknowledged resting PassiveGTC order on Venue 1.
+            const ParentOrder resting{
+                ParentOrderId{1U}, InstrumentId{7U}, Side::Buy,
+                Quantity{4U}, Price{97U}, RoutingIntent::PassiveGTC};
+            assert(runtime.submit(resting).accepted());
+            const auto resting_eff = runtime.poll_egress(VenueId{1U});
+            assert(resting_eff.has_value());
+            const auto& resting_new = std::get<DispatchNewEffect>(*resting_eff).intent;
+            assert(runtime.publish(LocalDispatchEvent{accepted_new(resting_new)}));
+            adapters::NormalizedExecutionReport ack;
+            ack.venue = VenueId{1U};
+            ack.session_epoch = epoch_1;
+            ack.wire_order_id = resting_new.wire_order_id;
+            ack.execution_id = "RESTING-ACK-38";
+            ack.durable_report_key = ack.execution_id;
+            ack.kind = adapters::ExecutionKind::Acknowledged;
+            ack.status = adapters::NormalizedOrderStatus::Working;
+            ack.cumulative_quantity = Quantity{};
+            ack.leaves_quantity = Quantity{4U};
+            assert(runtime.publish(ExecutionReportEvent{ack}));
+
+            // Verify pure RingFRAM !admission_fits rejection on an oversized order (leaving held == 0
+            // with only the acknowledged working resting order open), then engage full FRAM Normal-lane
+            // !can_commit saturation (protected_normal_records == normal_capacity) across all 3 control events.
+            const ParentOrder oversized_for_fram{
+                ParentOrderId{2U}, InstrumentId{7U}, Side::Buy,
+                Quantity{90U}, Price{97U}, RoutingIntent::PassiveGTC};
+            const auto denied_submit = runtime.submit(oversized_for_fram);
+            assert(!denied_submit.accepted() &&
+                   denied_submit.error == CommandError::IngressSaturated);
+            ring->saturate_normal.store(true, std::memory_order_release);
+
+            const ParentOrder trace_probe{
+                ParentOrderId{900U}, InstrumentId{7U}, Side::Buy,
+                Quantity{2U}, Price{102U}, RoutingIntent::AggressiveIOC};
+            const auto snap_before = runtime.inspect();
+            const auto trace_before = runtime.trace(trace_probe);
+            const auto hwm_before = ring->durable_high_water();
+
+            // All 3 control-event transitions must now reject & roll back cleanly in O(1)!
+            assert(!runtime.publish(RuntimeViewPublishedEvent{
+                InstrumentId{7U}, make_book_view(1U, pub_gen_1 + 50U, 99, 8U)}));
+            assert(!runtime.publish(OrderEntrySessionEvent{
+                VenueId{1U}, epoch_1 + 10U, OrderEntryState::Degraded}));
+            const auto admin_down_v2 = runtime.set_venue_admin(VenueId{2U}, AdminState::Down);
+            assert(!admin_down_v2.accepted() &&
+                   admin_down_v2.error == CommandError::IngressSaturated &&
+                   admin_down_v2.ingress_sequence == 0U);
+
+            assert(ring->durable_high_water() == hwm_before);
+            const auto snap_after = runtime.inspect();
+            const auto trace_after = runtime.trace(trace_probe);
+            assert(snap_after.last_ingress_sequence == snap_before.last_ingress_sequence);
+            assert(snap_after.parents.size() == snap_before.parents.size());
+            assert(trace_after.decision.candidate_table_generation ==
+                   trace_before.decision.candidate_table_generation);
+            assert(trace_after.decision.candidate_pins ==
+                   trace_before.decision.candidate_pins);
+            assert(trace_after.decision.allocations ==
+                   trace_before.decision.allocations);
+
+            // Priority Cancel & Reconciliation lanes remain completely isolated and make progress
+            // while FRAM Normal lane stays saturated!
+            assert(runtime.cancel(resting.id).accepted());
+            const auto cancel_eff = runtime.poll_egress(VenueId{1U});
+            assert(cancel_eff.has_value() &&
+                   std::holds_alternative<DispatchCancelEffect>(*cancel_eff));
+            const auto& cancel_wire = std::get<DispatchCancelEffect>(*cancel_eff).intent;
+            adapters::LocalDispatchResult cancel_ld{};
+            cancel_ld.child = cancel_wire.child;
+            cancel_ld.state = adapters::LocalDispatchState::AcceptedLocally;
+            cancel_ld.kind = adapters::DispatchAttemptKind::Cancel;
+            cancel_ld.attempt_id = cancel_wire.dispatch_attempt_id;
+            cancel_ld.venue = VenueId{1U};
+            cancel_ld.session_epoch = cancel_wire.session_epoch;
+            cancel_ld.wire_order_id = cancel_wire.cancel_wire_order_id;
+            assert(runtime.publish(LocalDispatchEvent{cancel_ld}));
+
+            adapters::NormalizedExecutionReport canceled_rep;
+            canceled_rep.venue = VenueId{1U};
+            canceled_rep.session_epoch = cancel_wire.session_epoch;
+            canceled_rep.wire_order_id = cancel_wire.cancel_wire_order_id;
+            canceled_rep.execution_id = "RESTING-CXL-38";
+            canceled_rep.durable_report_key = canceled_rep.execution_id;
+            canceled_rep.kind = adapters::ExecutionKind::Canceled;
+            canceled_rep.status = adapters::NormalizedOrderStatus::Canceled;
+            canceled_rep.cumulative_quantity = Quantity{};
+            canceled_rep.leaves_quantity = Quantity{};
+            assert(runtime.publish(ExecutionReportEvent{canceled_rep}));
+            // Poll once more to drop the locally-canceled unpolled normal queue items.
+            assert(!runtime.poll_egress(VenueId{1U}).has_value());
+
+            // Release FRAM Normal-lane backpressure and verify Venue 1 AdminState::Down
+            // compiles FIB generation 2 with Venue 1 Down and Venue 2 still Up (not the rolled-back Venue 2 Down!).
+            ring->saturate_normal.store(false, std::memory_order_release);
+            const auto admin_down_v1 = runtime.set_venue_admin(VenueId{1U}, AdminState::Down);
+            assert(admin_down_v1.accepted());
+            assert(runtime.publish(RuntimeViewPublishedEvent{
+                InstrumentId{7U}, make_book_view(1U, pub_gen_1 + 60U, 99, 1U)}));
+            assert(runtime.publish(RuntimeViewPublishedEvent{
+                InstrumentId{7U}, make_book_view(2U, pub_gen_2 + 60U, 101, 1U)}));
+            const auto trace_v1_down = runtime.trace(trace_probe);
+            assert(trace_v1_down.decision.candidate_table_generation == 2U);
+            assert(trace_v1_down.decision.allocations.size() == 1U &&
+                   trace_v1_down.decision.allocations.front().venue == VenueId{2U});
+        }
+
+        // Restart from the same raw RingFRAM image and verify recovered FIB generation == 2 (Venue 1 Down, Venue 2 Up).
+        {
+            SorRuntime recovered(
+                make_two_venue_cfg(),
+                std::make_shared<RuntimeTestWireIdentityFactory>(true),
+                open_raw_log(true));
+            assert(recovered.publish(OrderEntrySessionEvent{VenueId{2U}, 20U, OrderEntryState::Ready}));
+            assert(recovered.publish(RuntimeViewPublishedEvent{
+                InstrumentId{7U}, make_book_view(2U, 200U, 101, 1U)}));
+            assert(recovered.complete_recovery());
+            const ParentOrder trace_probe{
+                ParentOrderId{901U}, InstrumentId{7U}, Side::Buy,
+                Quantity{2U}, Price{102U}, RoutingIntent::AggressiveIOC};
+            const auto recovered_trace = recovered.trace(trace_probe);
+            assert(recovered_trace.decision.candidate_table_generation == 2U);
+            assert(recovered_trace.decision.allocations.size() == 1U &&
+                   recovered_trace.decision.allocations.front().venue == VenueId{2U});
+        }
+    }
+
     std::filesystem::remove(restart_path, ignored);
     std::filesystem::remove(
         restart_path.string() + ".lock", ignored);

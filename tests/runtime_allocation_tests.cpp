@@ -120,6 +120,52 @@ void publish_live(SorRuntime& runtime, const config::VenueConfiguration& venue, 
         true, true, true}}));
 }
 
+CandidateRuntimeView make_allocation_view(
+    const config::VenueConfiguration& venue,
+    const InstrumentId instrument,
+    const std::uint64_t generation,
+    const Price ask,
+    const std::size_t depth_levels,
+    const bool live = true) {
+    md::BookView book;
+    book.venue = venue.id;
+    book.instrument = instrument;
+    book.channel = venue.market_data_channel_id;
+    book.profile = venue.market_data_profile_id;
+    book.feed_session_epoch = 1U;
+    book.recovery_generation = 1U;
+    book.view_generation = generation;
+    book.last_applied_sequence = 100U + generation;
+    book.next_sequence = 101U + generation;
+    book.local_receive_time_ns = 100U + generation;
+    book.local_publication_time_ns = 101U + generation;
+    book.feed_state = live ? MarketDataState::Live : MarketDataState::Failed;
+    book.trading_state = InstrumentState::Trading;
+    for (std::size_t lvl = 0U; lvl < depth_levels; ++lvl) {
+        assert(book.push_bid({
+            Price{ask.units - 2 - static_cast<std::int64_t>(lvl)},
+            Quantity{1000U},
+            1U}));
+        assert(book.push_ask({
+            Price{ask.units + static_cast<std::int64_t>(lvl)},
+            Quantity{1000U},
+            1U}));
+    }
+    assert(book.valid());
+    return CandidateRuntimeView{
+        venue.id,
+        generation,
+        book,
+        live ? MarketDataState::Live : MarketDataState::Failed,
+        OrderEntryState::Ready,
+        EgressState::Ready,
+        InstrumentState::Trading,
+        live,
+        true,
+        true,
+    };
+}
+
 ExecutionReportEvent fill(const adapters::NewOrderIntent& intent, std::string id,
                           unsigned last, unsigned cumulative, unsigned leaves) {
     const std::array<mx::FixField, 8> fields{{{11, intent.wire_order_id}, {17, std::move(id)},
@@ -316,10 +362,269 @@ bool exercise_medium(bool fram) {
     }
     return probe.passed;
 }
+
+bool exercise_fram_control_saturation() {
+    auto parsed = config::ConfigurationLoader::load_yaml_file(SORX_TEST_CONFIG);
+    assert(parsed);
+    RuntimeConfiguration config;
+    config.validated = std::move(*parsed.configuration);
+    config.validated.core.capacities.parents = 16U;
+    config.validated.core.capacities.completed_parents = 32U;
+    config.validated.core.capacities.archived_children = 32U;
+    config.validated.core.capacities.executions = 128U;
+    config.validated.core.capacities.audit_payload_bytes = 1024U;
+    for (auto& configured_venue : config.validated.venues) {
+        configured_venue.normal_egress_capacity = 16U;
+        configured_venue.cancel_egress_capacity = 16U;
+    }
+    for (auto& route : config.validated.routes) {
+        route.wire_symbol =
+            "TEST-EXCHANGE-SYMBOL-LONGER-THAN-SSO-" + std::to_string(route.venue.value());
+    }
+    config.validated.route_critical_hash =
+        config::compute_route_critical_hash(config.validated);
+    config.validated.route_critical_hash_hex =
+        config::sha256_hex(config.validated.route_critical_hash);
+    config.checkpoint_interval_batches = 64U;
+
+    const auto venues = config.validated.venues;
+    assert(venues.size() >= 2U);
+    const auto& venue_one = venues[0];
+    const auto& venue_two = venues[1];
+    const auto instrument = config.validated.instruments.front().id;
+    auto factory = std::make_shared<mx::MockXFix44WireIdentityFactory>(bindings(config.validated));
+
+    // Compact bounded RingFRAM with reserved Cancel & Reconciliation lanes so
+    // both lifecycle (!admission_fits) and full Normal-lane (!can_commit) saturation
+    // are exercised deterministically under the global allocation probe.
+    class NormalSaturableFramCommitLog final : public recorder::ICommitLog {
+    public:
+        explicit NormalSaturableFramCommitLog(
+            std::span<std::byte> storage,
+            const std::size_t cancel_reserved,
+            const std::size_t reconciliation_reserved)
+            : inner_(storage, cancel_reserved, reconciliation_reserved, false) {}
+
+        std::atomic<bool> saturate_normal{false};
+
+        [[nodiscard]] recorder::CommitStatus try_commit_sync(
+            const recorder::DurabilityLane lane,
+            const std::uint64_t producer_sequence,
+            const std::uint64_t leadership_epoch,
+            const std::uint64_t configuration_generation,
+            const std::span<const std::byte> intent_bytes,
+            recorder::CommitReceipt& receipt) noexcept override {
+            if (lane == recorder::DurabilityLane::Normal &&
+                saturate_normal.load(std::memory_order_acquire)) {
+                return recorder::CommitStatus::CapacityReserved;
+            }
+            return inner_.try_commit_sync(
+                lane, producer_sequence, leadership_epoch,
+                configuration_generation, intent_bytes, receipt);
+        }
+        [[nodiscard]] recorder::CommitSeq durable_high_water() const noexcept override {
+            return inner_.durable_high_water();
+        }
+        [[nodiscard]] recorder::ReadStatus read_intent(
+            const recorder::CommitSeq seq,
+            const std::span<std::byte> destination,
+            std::size_t& actual_size,
+            recorder::CommitReceipt& receipt) const noexcept override {
+            return inner_.read_intent(seq, destination, actual_size, receipt);
+        }
+        [[nodiscard]] recorder::ReplayStatus replay(
+            const recorder::ReplayRange range,
+            recorder::ICommitReplaySink& sink) const noexcept override {
+            return inner_.replay(range, sink);
+        }
+        [[nodiscard]] recorder::AcknowledgeStatus acknowledge(
+            const recorder::CommitSeq through_seq) noexcept override {
+            return inner_.acknowledge(through_seq);
+        }
+        [[nodiscard]] recorder::CommitLogMetadata metadata() const noexcept override {
+            auto meta = inner_.metadata();
+            if (saturate_normal.load(std::memory_order_acquire)) {
+                meta.protected_normal_records = meta.normal_capacity;
+            }
+            return meta;
+        }
+
+    private:
+        recorder::RingFramCommitLog inner_;
+    };
+
+    constexpr recorder::CommitLogConfiguration compact_fram{192U, 32U, 32U, false};
+    std::vector<std::byte> medium(compact_fram.capacity * recorder::kRingFramSlotBytes);
+    auto storage = std::make_unique<NormalSaturableFramCommitLog>(
+        medium,
+        compact_fram.cancel_reserved_capacity,
+        compact_fram.reconciliation_reserved_capacity);
+    auto* ring = storage.get();
+
+    SorRuntime runtime(std::move(config), factory, std::move(storage));
+    auto buffer = runtime.prepare_egress(venue_one.id);
+    for (const auto& configured : venues) {
+        publish_live(
+            runtime,
+            configured,
+            instrument,
+            configured.id == venue_one.id ? Price{100} : Price{101});
+    }
+    assert(runtime.complete_recovery());
+    runtime.clear_report_sink();
+
+    Measurements probe{"FRAM-control-saturation"};
+    probe.enabled = true;
+
+    // 1. Verify accepted steady-state control transitions & rejections are 0-allocation.
+    std::uint64_t epoch_one = 600'000'000'000'000'038ULL;
+    std::uint64_t view_gen_one = 2U;
+    std::uint64_t view_gen_two = 2U;
+    assert(probe.run("steady-state OrderEntrySessionEvent", [&] {
+        return runtime.publish(OrderEntrySessionEvent{
+            venue_one.id, epoch_one, OrderEntryState::Ready});
+    }));
+    const auto full_depth_view_one =
+        make_allocation_view(venue_one, instrument, view_gen_one, Price{100}, md::kMaxDepthLevels);
+    assert(probe.run("steady-state 32-level RuntimeViewPublishedEvent", [&] {
+        return runtime.publish(RuntimeViewPublishedEvent{instrument, full_depth_view_one});
+    }));
+    assert(probe.run("steady-state set_venue_admin Down", [&] {
+        return runtime.set_venue_admin(venue_two.id, AdminState::Down);
+    }).accepted());
+    assert(probe.run("steady-state set_venue_admin Up", [&] {
+        return runtime.set_venue_admin(venue_two.id, AdminState::Up);
+    }).accepted());
+
+    // Rejected stale control transitions must also allocate 0 bytes.
+    const auto stale_view =
+        make_allocation_view(venue_one, instrument, 1U, Price{100}, 1U);
+    assert(!probe.run("rejected stale RuntimeViewPublishedEvent", [&] {
+        return runtime.publish(RuntimeViewPublishedEvent{instrument, stale_view});
+    }));
+    assert(!probe.run("rejected stale OrderEntrySessionEvent", [&] {
+        return runtime.publish(OrderEntrySessionEvent{
+            venue_one.id, epoch_one - 1U, OrderEntryState::Ready});
+    }));
+
+    // 2. Establish one working partially-filled child on Venue 1, then
+    // saturate the FRAM Normal lane (all while allocation counting stays active!).
+    const ParentOrder resting{
+        ParentOrderId{700U}, instrument, Side::Buy,
+        Quantity{5U}, Price{100}, RoutingIntent::AggressiveIOC};
+    assert(probe.run("resting order submit", [&] {
+        return runtime.submit(resting);
+    }).accepted());
+    const auto* effect = probe.run("resting order dispatch start", [&] {
+        return runtime.poll_egress_into(buffer);
+    });
+    assert(effect && std::holds_alternative<DispatchNewEffect>(*effect));
+    const adapters::NewOrderIntent resting_intent =
+        std::get<DispatchNewEffect>(*effect).intent;
+    {
+        adapters::LocalDispatchResult accepted;
+        accepted.child = resting_intent.child;
+        accepted.state = adapters::LocalDispatchState::AcceptedLocally;
+        accepted.kind = adapters::DispatchAttemptKind::New;
+        accepted.attempt_id = resting_intent.dispatch_attempt_id;
+        accepted.venue = venue_one.id;
+        accepted.session_epoch = resting_intent.session_epoch;
+        accepted.wire_order_id = resting_intent.wire_order_id;
+        assert(probe.run("resting order local dispatch", [&] {
+            return runtime.publish(LocalDispatchEvent{std::move(accepted)});
+        }));
+    }
+    auto partial_fill =
+        fill(resting_intent, "exchange-partial-fill-control-sat-700", 2U, 2U, 3U);
+    assert(probe.run("resting order partial fill", [&] {
+        return runtime.publish(std::move(partial_fill));
+    }));
+
+    // Exercise pure RingFRAM !admission_fits rollback on an oversized lifecycle order
+    // (keeping held == 0 with only the live partially-filled working order active), then
+    // engage full FRAM Normal-lane !can_commit saturation across all 3 control events.
+    const ParentOrder oversized{
+        ParentOrderId{701U}, instrument, Side::Buy,
+        Quantity{120U}, Price{100}, RoutingIntent::AggressiveIOC};
+    const auto denied_submit = probe.run("FRAM lifecycle admission rollback", [&] {
+        return runtime.submit(oversized);
+    });
+    assert(!denied_submit.accepted() &&
+           denied_submit.error == CommandError::IngressSaturated &&
+           denied_submit.ingress_sequence == 0U);
+    ring->saturate_normal.store(true, std::memory_order_release);
+
+    // 3. FRAM Normal lane is now saturated: assert 0 heap allocations across all
+    // threads for RuntimeViewPublishedEvent, OrderEntrySessionEvent, and
+    // CandidateTablePublishedEvent (set_venue_admin) rollbacks!
+    const auto prior_hwm = ring->durable_high_water();
+    const auto saturated_live_view =
+        make_allocation_view(venue_one, instrument, view_gen_one + 10U, Price{99}, md::kMaxDepthLevels, true);
+    const auto saturated_failed_view =
+        make_allocation_view(venue_one, instrument, view_gen_one + 11U, Price{99}, 1U, false);
+
+    assert(!probe.run("saturated live RuntimeViewPublishedEvent rollback", [&] {
+        return runtime.publish(RuntimeViewPublishedEvent{instrument, saturated_live_view});
+    }));
+    assert(!probe.run("saturated critical RuntimeViewPublishedEvent rollback", [&] {
+        return runtime.publish(RuntimeViewPublishedEvent{instrument, saturated_failed_view});
+    }));
+    assert(!probe.run("saturated Ready OrderEntrySessionEvent rollback", [&] {
+        return runtime.publish(OrderEntrySessionEvent{
+            venue_one.id, epoch_one + 10U, OrderEntryState::Ready});
+    }));
+    assert(!probe.run("saturated Degraded OrderEntrySessionEvent rollback", [&] {
+        return runtime.publish(OrderEntrySessionEvent{
+            venue_one.id, epoch_one + 11U, OrderEntryState::Degraded});
+    }));
+    const auto denied_admin_down = probe.run("saturated CandidateTablePublishedEvent Down rollback", [&] {
+        return runtime.set_venue_admin(venue_two.id, AdminState::Down);
+    });
+    assert(!denied_admin_down.accepted() &&
+           denied_admin_down.error == CommandError::IngressSaturated &&
+           denied_admin_down.ingress_sequence == 0U);
+    const auto denied_admin_up = probe.run("saturated CandidateTablePublishedEvent Up rollback", [&] {
+        return runtime.set_venue_admin(venue_one.id, AdminState::Up);
+    });
+    assert(!denied_admin_up.accepted() &&
+           denied_admin_up.error == CommandError::IngressSaturated &&
+           denied_admin_up.ingress_sequence == 0U);
+    assert(ring->durable_high_water() == prior_hwm);
+
+    // 4. Reserved Cancel & Reconciliation lanes drain the working order with 0 allocations
+    // while FRAM Normal lane remains saturated!
+    cancel_remaining(runtime, buffer, resting_intent, probe);
+    assert(!probe.run("post-cancel queue drain poll", [&] {
+        return runtime.poll_egress_into(buffer);
+    }));
+
+    // 5. After Normal-lane pressure clears, all 3 control events commit again with 0 allocations!
+    ring->saturate_normal.store(false, std::memory_order_release);
+    assert(probe.run("post-recovery CandidateTablePublishedEvent Down", [&] {
+        return runtime.set_venue_admin(venue_two.id, AdminState::Down);
+    }).accepted());
+    assert(probe.run("post-recovery OrderEntrySessionEvent", [&] {
+        return runtime.publish(OrderEntrySessionEvent{
+            venue_one.id, epoch_one + 1U, OrderEntryState::Ready});
+    }));
+    const auto compact_view_one =
+        make_allocation_view(venue_one, instrument, view_gen_one + 1U, Price{100}, 1U);
+    const auto compact_view_two =
+        make_allocation_view(venue_two, instrument, view_gen_two + 100U, Price{101}, 1U);
+    assert(probe.run("post-recovery RuntimeViewPublishedEvent v2 shrink", [&] {
+        return runtime.publish(RuntimeViewPublishedEvent{instrument, compact_view_two});
+    }));
+    assert(probe.run("post-recovery RuntimeViewPublishedEvent v1", [&] {
+        return runtime.publish(RuntimeViewPublishedEvent{instrument, compact_view_one});
+    }));
+
+    return probe.passed;
+}
 } // namespace
 
 int main() {
     const bool file_passed = exercise_medium(false);
     const bool fram_passed = exercise_medium(true);
-    return file_passed && fram_passed ? EXIT_SUCCESS : EXIT_FAILURE;
+    const bool control_sat_passed = exercise_fram_control_saturation();
+    return file_passed && fram_passed && control_sat_passed ? EXIT_SUCCESS : EXIT_FAILURE;
 }

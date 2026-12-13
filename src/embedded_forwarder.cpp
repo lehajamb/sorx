@@ -181,10 +181,18 @@ ParentReportKind report_kind(const LiveParent& p) {
     }
 }
 
+static_assert(std::is_trivially_copyable_v<CandidateRuntimeView>);
+static_assert(std::is_trivially_copyable_v<dataplane::BookSlotView>);
+
 struct InstrumentControl {
     std::vector<CandidateRuntimeView> publications;
     std::vector<BookSlotView> views;
-    std::vector<bool> session_intervened;
+    std::vector<std::uint8_t> session_intervened;
+
+    bool touched{};
+    std::vector<CandidateRuntimeView> saved_publications;
+    std::vector<BookSlotView> saved_views;
+    std::vector<std::uint8_t> saved_session_intervened;
 };
 
 using Bytes = std::vector<std::byte>;
@@ -217,17 +225,41 @@ struct EmbeddedForwarder::Impl {
     mutable std::vector<CoreEvent> control_events_scratch;
     mutable bool control_changed{true};
 
-    struct SavedVenueCredits final {
+    struct SavedVenueState final {
         VenueId venue{};
+        std::uint64_t epoch{1U};
+        OrderEntryState state{OrderEntryState::Disconnected};
+        bool published{};
         std::uint64_t credit_generation{1U};
         std::uint32_t normal_credits{};
         std::uint32_t cancel_credits{};
     };
     bool transition_active{};
+    bool transition_control_mutated{};
     std::uint64_t saved_sequence{};
     std::uint64_t saved_last_dispatch{};
     std::uint64_t saved_last_observation_time_ns{};
-    std::vector<SavedVenueCredits> saved_credits;
+    std::shared_ptr<const CandidateTable> saved_candidates;
+    std::vector<SavedVenueState> saved_venues;
+    std::vector<InstrumentControl*> dirty_controls;
+
+    void touch_instrument_control(InstrumentControl& inst) noexcept {
+        if (!transition_active || inst.touched) return;
+        inst.saved_publications.assign(
+            inst.publications.begin(), inst.publications.end());
+        inst.saved_views.assign(inst.views.begin(), inst.views.end());
+        inst.saved_session_intervened.assign(
+            inst.session_intervened.begin(), inst.session_intervened.end());
+        inst.touched = true;
+        dirty_controls.push_back(&inst);
+    }
+
+    void clear_dirty_controls() noexcept {
+        for (InstrumentControl* inst : dirty_controls) {
+            inst->touched = false;
+        }
+        dirty_controls.clear();
+    }
 
     // The input, a route decision, two records per child, and the optional
     // release/canonicalization pair cover even a trade which triggers replacement.
@@ -280,6 +312,9 @@ struct EmbeddedForwarder::Impl {
             instrument.views.reserve(entry.candidates.size());
             instrument.publications.reserve(entry.candidates.size());
             instrument.session_intervened.reserve(entry.candidates.size());
+            instrument.saved_views.reserve(entry.candidates.size());
+            instrument.saved_publications.reserve(entry.candidates.size());
+            instrument.saved_session_intervened.reserve(entry.candidates.size());
             for (const auto& route : entry.candidates) {
                 if (!connections.contains(route.venue))
                     throw std::invalid_argument("route has no order-entry binding");
@@ -289,7 +324,16 @@ struct EmbeddedForwarder::Impl {
         maximum_input_bytes = config.capacities.audit_payload_bytes;
         if (!maximum_input_bytes || maximum_input_bytes > KernelCapacities::maximum_audit_payload_bytes)
             throw std::invalid_argument("invalid forwarding audit payload capacity");
-        audit.front().payload.reserve(maximum_input_bytes);
+        std::size_t fib_payload_bytes = 0U;
+        if (CoreEventTranscriptCodec::encode_payload_into(
+                CoreEvent{1U, CandidateTablePublishedEvent{candidates}, 0U},
+                audit.front().payload,
+                std::numeric_limits<std::size_t>::max())) {
+            fib_payload_bytes = audit.front().payload.size();
+        }
+        audit.front().payload.clear();
+        audit.front().payload.reserve(
+            std::max({maximum_input_bytes, std::size_t{2048U}, fib_payload_bytes + 64U}));
         for (std::size_t i = 1; i < audit.size(); ++i)
             audit[i].payload.reserve(40U + adapters::kMaximumWireOrderIdLength);
         std::size_t longest_symbol{};
@@ -310,7 +354,9 @@ struct EmbeddedForwarder::Impl {
             total_control_events += entry.candidates.size();
         }
         control_events_scratch.reserve(total_control_events);
-        saved_credits.reserve(connections.size());
+        control_image.reserve(control_state_size_bound());
+        saved_venues.reserve(connections.size());
+        dirty_controls.reserve(control.size());
         kernel = std::make_unique<RouteKernel>(config, *candidates, WireIdentityMode::RequireRegistered, bindings);
     }
 
@@ -375,7 +421,6 @@ struct EmbeddedForwarder::Impl {
     }
 
     AppliedTransaction publish(const RuntimeViewPublishedEvent& event) {
-        control_changed = true;
         auto view = event.view;
         const auto session = connections.find(view.venue);
         const auto inst = control.find(event.instrument);
@@ -387,13 +432,14 @@ struct EmbeddedForwarder::Impl {
         for (std::size_t i = 0; i < current.views.size(); ++i) {
             const auto& prev = current.publications[i];
             if (prev.venue != view.venue) continue;
-            const bool stale_publisher = current.session_intervened[i]
+            const bool intervened = current.session_intervened[i] != 0U;
+            const bool stale_publisher = intervened
                 ? (view.adjacency_generation <= prev.adjacency_generation)
                 : (view.adjacency_generation < prev.adjacency_generation);
             if (stale_publisher ||
                 (view.book && prev.book && view.book->version() < prev.book->version())) return rejected();
             const bool advance_slot =
-                current.session_intervened[i] || view.adjacency_generation > prev.adjacency_generation;
+                intervened || view.adjacency_generation > prev.adjacency_generation;
             if (advance_slot &&
                 current.views[i].adjacency_generation == std::numeric_limits<std::uint64_t>::max()) {
                 return rejected();
@@ -407,9 +453,12 @@ struct EmbeddedForwarder::Impl {
                 session->second.credit_generation, session->second.normal_credits,
                 session->second.cancel_credits, slot_gen, cap);
             if (!slot.valid()) return rejected();
+            touch_instrument_control(current);
+            control_changed = true;
+            transition_control_mutated = transition_active;
             current.views[i] = slot;
             current.publications[i] = std::move(view);
-            current.session_intervened[i] = false;
+            current.session_intervened[i] = 0U;
             return {};
         }
         auto slot = make_book_slot_view(event.instrument, view, view.maximum_quote_age_ns,
@@ -417,14 +466,16 @@ struct EmbeddedForwarder::Impl {
             session->second.credit_generation, session->second.normal_credits, session->second.cancel_credits,
             view.adjacency_generation, cap);
         if (!slot.valid()) return rejected();
+        touch_instrument_control(current);
+        control_changed = true;
+        transition_control_mutated = transition_active;
         current.publications.push_back(std::move(view));
         current.views.push_back(slot);
-        current.session_intervened.push_back(false);
+        current.session_intervened.push_back(0U);
         return {};
     }
 
     AppliedTransaction session(const OrderEntrySessionEvent& event) {
-        control_changed = true;
         auto found = connections.find(event.venue);
         if (found == connections.end() || !event.session_epoch || event.state > OrderEntryState::Degraded ||
             (found->second.published && event.session_epoch < found->second.epoch)) return rejected();
@@ -433,6 +484,8 @@ struct EmbeddedForwarder::Impl {
                 if (view.venue == event.venue &&
                     view.adjacency_generation == std::numeric_limits<std::uint64_t>::max()) return rejected();
         if (!kernel->bind_session(event.venue, event.venue.value(), event.session_epoch)) return rejected();
+        control_changed = true;
+        transition_control_mutated = transition_active;
         found->second.published = true;
         found->second.epoch = event.session_epoch;
         found->second.state = event.state;
@@ -440,11 +493,12 @@ struct EmbeddedForwarder::Impl {
             static_cast<void>(instrument);
             for (std::size_t i = 0; i < books.views.size(); ++i) {
                 if (books.views[i].venue == event.venue) {
+                    touch_instrument_control(books);
                     ++books.views[i].adjacency_generation;
                     ++books.views[i].source_health_generation;
                     books.views[i].order_entry_state = event.state;
                     books.publications[i].order_entry_state = event.state;
-                    books.session_intervened[i] = true;
+                    books.session_intervened[i] = 1U;
                 }
             }
         }
@@ -827,7 +881,7 @@ struct EmbeddedForwarder::Impl {
         for (const auto& [id, books] : control)
             for (const auto& view : books.publications)
                 control_events_scratch.push_back({control_events_scratch.size() + 1U, RuntimeViewPublishedEvent{id, view}});
-        control_image = CoreEventTranscriptCodec::encode(control_events_scratch);
+        CoreEventTranscriptCodec::encode_into(control_events_scratch, control_image);
         control_changed = false;
     }
 
@@ -868,7 +922,7 @@ struct EmbeddedForwarder::Impl {
             for (std::size_t i = 0; i < books.views.size(); ++i) {
                 append_u64(image, books.views[i].venue.value());
                 append_u64(image, books.views[i].adjacency_generation);
-                append_u64(image, books.session_intervened[i] ? 1U : 0U);
+                append_u64(image, books.session_intervened[i] != 0U ? 1U : 0U);
             }
         }
     }
@@ -884,13 +938,22 @@ struct EmbeddedForwarder::Impl {
     }
 
     void begin_transition() noexcept {
+        clear_dirty_controls();
+        transition_control_mutated = false;
         saved_sequence = sequence;
         saved_last_dispatch = last_dispatch;
         saved_last_observation_time_ns = last_observation_time_ns;
-        saved_credits.clear();
+        saved_candidates = candidates;
+        saved_venues.clear();
         for (const auto& [id, c] : connections) {
-            saved_credits.push_back(SavedVenueCredits{
-                id, c.credit_generation, c.normal_credits, c.cancel_credits});
+            saved_venues.push_back(SavedVenueState{
+                id,
+                c.epoch,
+                c.state,
+                c.published,
+                c.credit_generation,
+                c.normal_credits,
+                c.cancel_credits});
         }
         kernel->begin_transition();
         transition_active = true;
@@ -898,17 +961,36 @@ struct EmbeddedForwarder::Impl {
 
     void commit_transition() noexcept {
         transition_active = false;
+        transition_control_mutated = false;
+        saved_candidates.reset();
+        clear_dirty_controls();
         kernel->commit_transition();
     }
 
-    void rollback_forwarding_transition() noexcept {
+    void rollback_transition() noexcept {
         if (!transition_active) return;
         transition_active = false;
         sequence = saved_sequence;
         last_dispatch = saved_last_dispatch;
         last_observation_time_ns = saved_last_observation_time_ns;
-        for (const auto& saved : saved_credits) {
+        if (saved_candidates) {
+            candidates = std::move(saved_candidates);
+        }
+        for (InstrumentControl* inst : dirty_controls) {
+            inst->publications.assign(
+                inst->saved_publications.begin(), inst->saved_publications.end());
+            inst->views.assign(inst->saved_views.begin(), inst->saved_views.end());
+            inst->session_intervened.assign(
+                inst->saved_session_intervened.begin(),
+                inst->saved_session_intervened.end());
+            inst->touched = false;
+        }
+        dirty_controls.clear();
+        for (const auto& saved : saved_venues) {
             auto& c = connections.at(saved.venue);
+            c.epoch = saved.epoch;
+            c.state = saved.state;
+            c.published = saved.published;
             c.credit_generation = saved.credit_generation;
             c.normal_credits = saved.normal_credits;
             c.cancel_credits = saved.cancel_credits;
@@ -920,6 +1002,10 @@ struct EmbeddedForwarder::Impl {
                     slot.cancel_reserved_tx_credits = saved.cancel_credits;
                 }
             }
+        }
+        if (transition_control_mutated) {
+            control_changed = true;
+            transition_control_mutated = false;
         }
         kernel->rollback_transition();
     }
@@ -1010,7 +1096,8 @@ struct EmbeddedForwarder::Impl {
                 }
                 books.views[i].adjacency_generation = slot_gen;
                 books.views[i].source_health_generation = slot_gen;
-                books.session_intervened[i] = intervened != 0U;
+                books.session_intervened[i] =
+                    intervened != 0U ? std::uint8_t{1U} : std::uint8_t{0U};
             }
         }
         kernel->restore_state(bytes);
@@ -1144,8 +1231,12 @@ void EmbeddedForwarder::commit_transition() noexcept {
     impl_->commit_transition();
 }
 
+void EmbeddedForwarder::rollback_transition() noexcept {
+    impl_->rollback_transition();
+}
+
 void EmbeddedForwarder::rollback_forwarding_transition() noexcept {
-    impl_->rollback_forwarding_transition();
+    impl_->rollback_transition();
 }
 
 const dataplane::RouteKernel& EmbeddedForwarder::route_kernel() const noexcept {

@@ -2,6 +2,7 @@
 
 #include "sorx/types.hpp"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -132,10 +133,18 @@ public:
     [[nodiscard]] std::shared_ptr<const CandidateTable> compile_at_generation(
         const RouteRib& rib,
         std::uint64_t generation);
+    void reserve_standby(const RouteRib& rib);
+    void rollback_to(std::shared_ptr<const CandidateTable> committed) noexcept;
 
 private:
+    static void update_in_place(
+        CandidateTable& table,
+        std::uint64_t generation,
+        const RouteRib& rib) noexcept;
+
     std::uint64_t next_generation_{1};
     std::shared_ptr<const CandidateTable> current_;
+    std::array<std::shared_ptr<CandidateTable>, 2U> pool_{};
 };
 
 }  // namespace sorx
