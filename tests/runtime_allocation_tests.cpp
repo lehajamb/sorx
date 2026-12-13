@@ -40,18 +40,26 @@ void free_aligned(void* memory) noexcept {
 }
 }  // namespace
 
-void* operator new(std::size_t size) {
+#if defined(_MSC_VER)
+#define SORX_NOINLINE_ALLOC_HOOK __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define SORX_NOINLINE_ALLOC_HOOK __attribute__((noinline))
+#else
+#define SORX_NOINLINE_ALLOC_HOOK
+#endif
+
+SORX_NOINLINE_ALLOC_HOOK void* operator new(std::size_t size) {
     count_allocation();
     if (void* memory = std::malloc(size ? size : 1)) return memory;
     throw std::bad_alloc{};
 }
-void* operator new[](std::size_t size) { return ::operator new(size); }
-void operator delete(void* memory) noexcept { std::free(memory); }
-void operator delete[](void* memory) noexcept { std::free(memory); }
-void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
-void operator delete[](void* memory, std::size_t) noexcept { std::free(memory); }
+SORX_NOINLINE_ALLOC_HOOK void* operator new[](std::size_t size) { return ::operator new(size); }
+SORX_NOINLINE_ALLOC_HOOK void operator delete(void* memory) noexcept { std::free(memory); }
+SORX_NOINLINE_ALLOC_HOOK void operator delete[](void* memory) noexcept { std::free(memory); }
+SORX_NOINLINE_ALLOC_HOOK void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
+SORX_NOINLINE_ALLOC_HOOK void operator delete[](void* memory, std::size_t) noexcept { std::free(memory); }
 
-void* operator new(std::size_t size, std::align_val_t align) {
+SORX_NOINLINE_ALLOC_HOOK void* operator new(std::size_t size, std::align_val_t align) {
     count_allocation();
     const auto alignment = static_cast<std::size_t>(align);
     size = size ? size : 1;
@@ -63,11 +71,11 @@ void* operator new(std::size_t size, std::align_val_t align) {
 #endif
     throw std::bad_alloc{};
 }
-void* operator new[](std::size_t size, std::align_val_t align) { return ::operator new(size, align); }
-void operator delete(void* memory, std::align_val_t) noexcept { free_aligned(memory); }
-void operator delete[](void* memory, std::align_val_t) noexcept { free_aligned(memory); }
-void operator delete(void* memory, std::size_t, std::align_val_t) noexcept { free_aligned(memory); }
-void operator delete[](void* memory, std::size_t, std::align_val_t) noexcept { free_aligned(memory); }
+SORX_NOINLINE_ALLOC_HOOK void* operator new[](std::size_t size, std::align_val_t align) { return ::operator new(size, align); }
+SORX_NOINLINE_ALLOC_HOOK void operator delete(void* memory, std::align_val_t) noexcept { free_aligned(memory); }
+SORX_NOINLINE_ALLOC_HOOK void operator delete[](void* memory, std::align_val_t) noexcept { free_aligned(memory); }
+SORX_NOINLINE_ALLOC_HOOK void operator delete(void* memory, std::size_t, std::align_val_t) noexcept { free_aligned(memory); }
+SORX_NOINLINE_ALLOC_HOOK void operator delete[](void* memory, std::size_t, std::align_val_t) noexcept { free_aligned(memory); }
 
 namespace {
 using namespace sorx;
