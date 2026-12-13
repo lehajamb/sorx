@@ -5,6 +5,7 @@
 #include <cassert>
 
 #include "sorx/order_core.hpp"
+#include "sorx/transcript.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -942,6 +943,238 @@ void execution_probe_slack_and_incremental_rollback_test() {
     assert(rk.execution_table_slot_capacity() == 32U);
 }
 
+void control_event_rollback_and_fib_standby_test() {
+    // 1. Verify FibCompiler standby pool reuse, immutable retained snapshots,
+    // and rollback_to cache coherency when a different venue updates next.
+    RouteRib rib;
+    std::vector<RouteValidationError> errors;
+    RouteConfig r1 = route(1U, 0U);
+    RouteConfig r2 = route(2U, 1U);
+    r1.wire_symbol = "LONG-WIRE-SYMBOL-BEYOND-SSO-CAPACITY-VENUE-1";
+    r2.wire_symbol = "LONG-WIRE-SYMBOL-BEYOND-SSO-CAPACITY-VENUE-2";
+    assert(rib.replace_all({r1, r2}, errors));
+    assert(rib.revision() == 1U);
+
+    FibCompiler compiler;
+    auto fib_v1 = compiler.compile(rib);
+    compiler.reserve_standby(rib);
+    assert(fib_v1->generation() == 1U);
+    assert(fib_v1->source_rib_revision() == 1U);
+
+    assert(rib.set_admin(VenueId{2U}, AdminState::Down));
+    assert(rib.revision() == 2U);
+    auto fib_speculative = compiler.compile(rib);
+    assert(fib_speculative->generation() == 2U);
+    assert(fib_speculative.get() != fib_v1.get());
+    assert(fib_v1->find(InstrumentId{7U})->candidates[1].admin_state == AdminState::Up);
+    assert(fib_speculative->find(InstrumentId{7U})->candidates[1].admin_state == AdminState::Down);
+
+    // Simulate coordinator rollback of venue 2 Down, then set venue 1 Down (reusing revision 2).
+    assert(rib.set_admin(VenueId{2U}, AdminState::Up));
+    assert(rib.restore_revision(1U));
+    compiler.rollback_to(fib_v1);
+    fib_speculative.reset();
+
+    assert(rib.set_admin(VenueId{1U}, AdminState::Down));
+    assert(rib.revision() == 2U);
+    const auto fib_v2 = compiler.compile(rib);
+    assert(fib_v2->generation() == 2U);
+    assert(fib_v2->source_rib_revision() == 2U);
+    assert(fib_v2->find(InstrumentId{7U})->candidates[0].admin_state == AdminState::Down);
+    assert(fib_v2->find(InstrumentId{7U})->candidates[1].admin_state == AdminState::Up);
+
+    // Verify CoreEventTranscriptCodec::encode_into byte-for-byte parity with encode().
+    {
+        const std::vector<CoreEvent> sample_events{
+            CoreEvent{1U, OrderEntrySessionEvent{VenueId{1U}, 77U, OrderEntryState::Ready}, 100U},
+            CoreEvent{2U, RuntimeViewPublishedEvent{InstrumentId{7U}, runtime_view(book(1U, 99, 100, 50U))}, 101U},
+            CoreEvent{3U, CandidateTablePublishedEvent{fib_v2}, 102U},
+        };
+        std::vector<std::byte> into_buf;
+        into_buf.reserve(4096U);
+        CoreEventTranscriptCodec::encode_into(sample_events, into_buf);
+        const auto direct_buf = CoreEventTranscriptCodec::encode(sample_events);
+        assert(into_buf == direct_buf);
+    }
+
+    // 2. Verify EmbeddedForwarder::rollback_transition() bit-exact save_state()
+    // restoration across initial slot append, view update, session_intervened,
+    // speculative save_active_head_into() cache refresh, and FIB publication.
+    detail::EmbeddedForwarder core(configuration(2U), fib_v1);
+    std::vector<std::byte> head_scratch;
+    head_scratch.reserve(core.maximum_active_head_size());
+
+    // 2a. Initial empty control state rollback (session + first view slot append).
+    {
+        const auto before_empty = core.save_state();
+        core.begin_transition();
+        core.set_egress_credits(VenueId{1U}, 12U, 8U);
+        assert(core
+                   .apply_borrowed(CoreEvent{
+                       1U,
+                       OrderEntrySessionEvent{VenueId{1U}, 10U, OrderEntryState::Ready},
+                       500U})
+                   .command_accepted);
+        head_scratch.clear();
+        core.save_active_head_into(head_scratch);
+        core.rollback_transition();
+        assert(core.last_observation_time_ns() == 0U);
+        assert(core.save_state() == before_empty);
+
+        core.begin_transition();
+        core.set_egress_credits(VenueId{1U}, 12U, 8U);
+        assert(core
+                   .apply_borrowed(CoreEvent{
+                       1U,
+                       RuntimeViewPublishedEvent{
+                           InstrumentId{7U}, runtime_view(book(1U, 99, 100, 25U))},
+                       500U})
+                   .command_accepted);
+        head_scratch.clear();
+        core.save_active_head_into(head_scratch);
+        core.rollback_transition();
+        assert(core.last_observation_time_ns() == 0U);
+        assert(core.save_state() == before_empty);
+    }
+
+    std::uint64_t sequence = 0U;
+    std::uint64_t obs_ns = 1'000U;
+    for (const std::uint32_t v : {1U, 2U}) {
+        core.begin_transition();
+        assert(core
+                   .apply_borrowed(CoreEvent{
+                       ++sequence,
+                       OrderEntrySessionEvent{VenueId{v}, 10U, OrderEntryState::Ready},
+                       ++obs_ns})
+                   .command_accepted);
+        core.commit_transition();
+
+        core.begin_transition();
+        assert(core
+                   .apply_borrowed(CoreEvent{
+                       ++sequence,
+                       RuntimeViewPublishedEvent{
+                           InstrumentId{7U},
+                           runtime_view(book(v, 98, v == 1U ? 100 : 101, 40U))},
+                       ++obs_ns})
+                   .command_accepted);
+        core.commit_transition();
+    }
+
+    const ParentOrder probe_order{
+        ParentOrderId{950U}, InstrumentId{7U}, Side::Buy,
+        Quantity{5U}, Price{101U}, RoutingIntent::AggressiveIOC};
+
+    // 2b. Full-depth 32x32 RuntimeViewPublishedEvent rollback + rejected stale view rollback.
+    {
+        const auto before_view = core.save_state();
+        const auto trace_before = core.trace(probe_order, obs_ns);
+
+        md::BookView deep_book = book(1U, 99, 100, 10U);
+        deep_book.clear_depth();
+        deep_book.view_generation = 250U;
+        deep_book.last_applied_sequence = 90U;
+        deep_book.next_sequence = 91U;
+        for (std::size_t lvl = 0U; lvl < md::kMaxDepthLevels; ++lvl) {
+            assert(deep_book.push_bid(md::Level{
+                Price{static_cast<std::int64_t>(98 - lvl)}, Quantity{10U}, 1U}));
+            assert(deep_book.push_ask(md::Level{
+                Price{static_cast<std::int64_t>(99 + lvl)}, Quantity{10U}, 1U}));
+        }
+        assert(deep_book.valid());
+        CandidateRuntimeView deep_view = runtime_view(deep_book);
+        deep_view.adjacency_generation = 99U;
+
+        core.begin_transition();
+        core.set_egress_credits(VenueId{1U}, 4U, 8U);
+        assert(core
+                   .apply_borrowed(CoreEvent{
+                       sequence + 1U,
+                       RuntimeViewPublishedEvent{InstrumentId{7U}, deep_view},
+                       obs_ns + 50U})
+                   .command_accepted);
+        head_scratch.clear();
+        core.save_active_head_into(head_scratch);
+        core.rollback_transition();
+        assert(core.last_observation_time_ns() == obs_ns);
+        assert(core.save_state() == before_view);
+        assert(core.trace(probe_order, obs_ns).decision.candidate_pins ==
+               trace_before.decision.candidate_pins);
+
+        // Stale publisher adjacency generation rejected inside publish() also rolls back cleanly.
+        CandidateRuntimeView stale_view = deep_view;
+        stale_view.adjacency_generation = 1U;
+        core.begin_transition();
+        const auto stale_res = core.apply_borrowed(CoreEvent{
+            sequence + 1U,
+            RuntimeViewPublishedEvent{InstrumentId{7U}, stale_view},
+            obs_ns + 60U});
+        assert(!stale_res.command_accepted);
+        core.rollback_transition();
+        assert(core.save_state() == before_view);
+    }
+
+    // 2c. OrderEntrySessionEvent rollback restores session_intervened, epoch, and slot generations.
+    {
+        const auto before_session = core.save_state();
+        core.begin_transition();
+        assert(core
+                   .apply_borrowed(CoreEvent{
+                       sequence + 1U,
+                       OrderEntrySessionEvent{VenueId{1U}, 25U, OrderEntryState::Degraded},
+                       obs_ns + 100U})
+                   .command_accepted);
+        head_scratch.clear();
+        core.save_active_head_into(head_scratch);
+        core.rollback_transition();
+        assert(core.save_state() == before_session);
+
+        // Because session_intervened rolled back to 0, a view update at the same
+        // publisher adjacency_generation (41) with higher book view_generation is accepted,
+        // and a submitted child binds session_epoch == 10 (not 25).
+        md::BookView next_book = book(1U, 98, 100, 45U);
+        next_book.view_generation = 260U;
+        next_book.last_applied_sequence = 95U;
+        next_book.next_sequence = 96U;
+        CandidateRuntimeView same_adj_view = runtime_view(next_book);
+        same_adj_view.adjacency_generation = 41U;
+        core.begin_transition();
+        assert(core
+                   .apply_borrowed(CoreEvent{
+                       ++sequence,
+                       RuntimeViewPublishedEvent{InstrumentId{7U}, same_adj_view},
+                       ++obs_ns})
+                   .command_accepted);
+        core.commit_transition();
+    }
+
+    // 2d. CandidateTablePublishedEvent rollback restores FIB pointer, candidate_generation, and trace.
+    {
+        const auto before_fib = core.save_state();
+        assert(core.route_kernel().candidate_table_generation() == 1U);
+        core.begin_transition();
+        assert(core
+                   .apply_borrowed(CoreEvent{
+                       sequence + 1U,
+                       CandidateTablePublishedEvent{fib_v2},
+                       obs_ns + 200U})
+                   .command_accepted);
+        assert(core.route_kernel().candidate_table_generation() == 2U);
+        const auto trace_down = core.trace(probe_order, obs_ns);
+        assert(trace_down.decision.candidate_table_generation == 2U);
+        assert(trace_down.decision.allocations.size() == 1U &&
+               trace_down.decision.allocations.front().venue == VenueId{2U});
+        core.rollback_transition();
+
+        assert(core.route_kernel().candidate_table_generation() == 1U);
+        assert(core.save_state() == before_fib);
+        const auto trace_restored = core.trace(probe_order, obs_ns);
+        assert(trace_restored.decision.candidate_table_generation == 1U);
+        assert(trace_restored.decision.allocations.size() == 1U &&
+               trace_restored.decision.allocations.front().venue == VenueId{1U});
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -953,6 +1186,7 @@ int main() {
     cancel_without_fib_lookup_test();
     deterministic_observation_time_and_monotonic_guard_test();
     execution_probe_slack_and_incremental_rollback_test();
+    control_event_rollback_and_fib_standby_test();
     return 0;
 }
 

@@ -234,14 +234,36 @@ const CandidateSet* CandidateTable::find(const InstrumentId instrument) const no
     return &*found;
 }
 
-std::shared_ptr<const CandidateTable> FibCompiler::compile(const RouteRib& rib) {
-    if (current_ && current_->source_rib_revision() == rib.revision()) {
-        return current_;
-    }
-    if (next_generation_ == 0) {
-        throw std::overflow_error("CandidateTable generation counter exhausted");
-    }
+namespace {
 
+[[nodiscard]] bool matches_topology(
+    const CandidateTable& table,
+    const RouteRib& rib) noexcept {
+    const auto routes = rib.routes();
+    const auto entries = table.entries();
+    std::size_t route_index = 0U;
+    for (const CandidateSet& entry : entries) {
+        if (entry.candidates.empty()) {
+            return false;
+        }
+        for (const CandidateHandle& candidate : entry.candidates) {
+            if (route_index >= routes.size()) {
+                return false;
+            }
+            const RouteConfig& route = routes[route_index++];
+            if (route.instrument != entry.instrument ||
+                route.canonical_symbol != entry.canonical_symbol ||
+                route.venue != candidate.venue ||
+                route.venue_name != candidate.venue_name ||
+                route.wire_symbol != candidate.wire_symbol) {
+                return false;
+            }
+        }
+    }
+    return route_index == routes.size();
+}
+
+[[nodiscard]] std::vector<CandidateSet> build_entries(const RouteRib& rib) {
     std::vector<CandidateSet> entries;
     for (const auto& route : rib.routes()) {
         if (entries.empty() || entries.back().instrument != route.instrument) {
@@ -265,10 +287,62 @@ std::shared_ptr<const CandidateTable> FibCompiler::compile(const RouteRib& rib) 
             route.admin_state,
         });
     }
+    return entries;
+}
 
+}  // namespace
+
+void FibCompiler::update_in_place(
+    CandidateTable& table,
+    const std::uint64_t generation,
+    const RouteRib& rib) noexcept {
+    const auto routes = rib.routes();
+    std::size_t route_index = 0U;
+    table.generation_ = generation;
+    table.source_rib_revision_ = rib.revision();
+    for (CandidateSet& entry : table.entries_) {
+        for (CandidateHandle& candidate : entry.candidates) {
+            const RouteConfig& route = routes[route_index++];
+            candidate.price_conversion = route.price_conversion;
+            candidate.quantity_conversion = route.quantity_conversion;
+            candidate.capabilities = route.capabilities;
+            candidate.allocation_cap = route.allocation_cap;
+            candidate.aggressive_priority = route.aggressive_priority;
+            candidate.passive_priority = route.passive_priority;
+            candidate.configured_latency_ns = route.configured_latency_ns;
+            candidate.admin_state = route.admin_state;
+        }
+    }
+}
+
+std::shared_ptr<const CandidateTable> FibCompiler::compile(const RouteRib& rib) {
+    if (current_ && current_->source_rib_revision() == rib.revision()) {
+        return current_;
+    }
+    if (next_generation_ == 0) {
+        throw std::overflow_error("CandidateTable generation counter exhausted");
+    }
+
+    for (auto& slot : pool_) {
+        if (slot && slot.use_count() == 1 && matches_topology(*slot, rib)) {
+            const auto generation = next_generation_++;
+            update_in_place(*slot, generation, rib);
+            current_ = slot;
+            return current_;
+        }
+    }
+
+    std::vector<CandidateSet> entries = build_entries(rib);
     const auto generation = next_generation_++;
-    current_ = std::shared_ptr<const CandidateTable>{
+    auto built = std::shared_ptr<CandidateTable>{
         new CandidateTable{generation, rib.revision(), std::move(entries)}};
+    for (auto& slot : pool_) {
+        if (!slot) {
+            slot = built;
+            break;
+        }
+    }
+    current_ = std::move(built);
     return current_;
 }
 
@@ -283,6 +357,29 @@ std::shared_ptr<const CandidateTable> FibCompiler::compile_at_generation(
     current_.reset();
     next_generation_ = generation;
     return compile(rib);
+}
+
+void FibCompiler::reserve_standby(const RouteRib& rib) {
+    for (auto& slot : pool_) {
+        if (!slot || (slot.use_count() == 1 && !matches_topology(*slot, rib))) {
+            std::vector<CandidateSet> entries = build_entries(rib);
+            slot = std::shared_ptr<CandidateTable>{
+                new CandidateTable{0U, 0U, std::move(entries)}};
+        }
+    }
+}
+
+void FibCompiler::rollback_to(
+    std::shared_ptr<const CandidateTable> committed) noexcept {
+    current_ = std::move(committed);
+    if (current_) {
+        next_generation_ =
+            current_->generation() == std::numeric_limits<std::uint64_t>::max()
+                ? 0U
+                : (current_->generation() + 1U);
+    } else {
+        next_generation_ = 1U;
+    }
 }
 
 }  // namespace sorx

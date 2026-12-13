@@ -70,6 +70,7 @@ public:
         std::uint64_t ingress_sequence,
         std::span<const std::byte> payload);
     static std::vector<std::byte> encode(std::span<const CoreEvent> events);
+    static void encode_into(std::span<const CoreEvent> events, std::vector<std::byte>& output);
     static std::vector<CoreEvent> decode(std::span<const std::byte> bytes);
 };
 
