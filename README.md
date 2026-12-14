@@ -38,6 +38,11 @@ Then open `http://127.0.0.1:8000/doc/`.
 
 ## Architecture and contracts
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/readme/architecture_planes_dark.svg">
+  <img src="docs/img/readme/architecture_planes_light.svg" width="860" alt="SORX three-plane router architecture, SorRuntime coordinator, protocol adapters, and MockX venues">
+</picture>
+
 | Plane / boundary | Implemented responsibility |
 | --- | --- |
 | Management | Strict `sorx_version: 1` YAML configuration and canonical SHA-256 route-critical digest (`ConfigurationLoader`), `RouteRib`, immutable compiled `CandidateTable` generations (`FibCompiler`), venue administration, kill switch, and generation-pinned hard risk (`RiskKernel`) and adaptive policy (`AdaptivePolicy`) inputs. |
@@ -47,6 +52,11 @@ Then open `http://127.0.0.1:8000/doc/`.
 
 The active CMake build exports four cohesive static library targets plus two
 appliance CLI executables:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/readme/cmake_targets_dark.svg">
+  <img src="docs/img/readme/cmake_targets_light.svg" width="860" alt="SORX four-target CMake dependency graph and plane responsibilities">
+</picture>
 
 | Target (`sorx::*` export) | Active scope |
 | --- | --- |
@@ -260,6 +270,11 @@ authorization, while `Cancel` and `Reconciliation` lanes have reserved capacity
 and normal-lane saturation or startup rollbacks restore forwarding and
 control-plane state in `O(1)` / `O(Δ)` with zero heap allocations (`#38`).
 Recovery tests reopen committed file and FRAM bytes after an ambiguous send.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/readme/execid_credits_dark.svg">
+  <img src="docs/img/readme/execid_credits_light.svg" width="860" alt="SORX non-evicting ExecID credit reservation and post-restart replay deduplication">
+</picture>
 
 Startup acquires the journal lock, validates the route-critical hash, replays
 durable state and ID/session counters, restores session stores, and remains in
