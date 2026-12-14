@@ -64,6 +64,13 @@ int main() {
         bad_str.c_str(),
     };
     assert(run_appliance_app(AppKind::ControlCli, 3, bad_check) == 2);
+
+    const char* const sorxd_help[]{"sorxd", "--help"};
+    assert(run_appliance_app(AppKind::DataPlane, 2, sorxd_help) == 0);
+
+    const char* const sorxd_no_args[]{"sorxd"};
+    assert(run_appliance_app(AppKind::DataPlane, 1, sorxd_no_args) == 78);
+
     std::error_code ec;
     fs::remove(bad_cfg, ec);
     return 0;

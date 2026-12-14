@@ -51,6 +51,25 @@ struct VenueConfiguration final {
     std::optional<std::string> credential_reference{};
     std::optional<std::string> market_data_endpoint{};
     std::optional<std::string> order_entry_endpoint{};
+    std::optional<std::string> glimpse_endpoint{};
+    std::optional<std::string> glimpse_username{};
+    std::optional<std::string> glimpse_password{};
+    std::optional<std::string> glimpse_password_env{};
+    std::optional<std::string> multicast_interface{};
+    std::optional<std::uint64_t> maximum_quote_age_ms{};
+    std::optional<std::string> quickfix_settings_path{};
+    std::optional<std::string> quickfix_store_path{};
+    std::optional<std::string> quickfix_dictionary_path{};
+    std::optional<std::uint64_t> order_entry_session_epoch{};
+};
+
+// Optional per-route operational feed locator bindings (excluded from
+// compute_route_critical_hash so feed stock-locate renumbering or defaults do
+// not alter existing route-critical digests).
+struct RouteOperationalBinding final {
+    InstrumentId instrument{};
+    VenueId venue{};
+    std::optional<std::uint16_t> market_data_locate{};
 };
 
 // Right-sized persistence bounds suitable for Embedded Linux / Verdin SoM
@@ -67,6 +86,12 @@ struct PersistenceConfiguration final {
 struct DaemonConfiguration final {
     std::string ingress_listen;
     std::optional<std::string> metrics_listen;
+    std::optional<std::string> management_listen;
+    std::optional<std::string> state_directory;
+    std::optional<std::uint32_t> coordinator_cpu;
+    std::optional<std::uint32_t> io_cpu;
+    std::optional<std::uint32_t> socket_busy_poll_us;
+    std::uint32_t shutdown_drain_timeout_ms{2'000U};
 };
 
 struct ValidatedConfiguration final {
@@ -78,6 +103,7 @@ struct ValidatedConfiguration final {
     std::vector<InstrumentConfiguration> instruments;
     std::vector<VenueConfiguration> venues;
     std::vector<RouteConfig> routes;
+    std::vector<RouteOperationalBinding> route_bindings;
     std::optional<PersistenceConfiguration> persistence;
     std::optional<DaemonConfiguration> daemon;
     Sha256Digest route_critical_hash{};

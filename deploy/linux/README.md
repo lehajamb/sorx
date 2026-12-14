@@ -5,16 +5,22 @@ host. The production image builder renders CPU IDs, PCI identities, hugepage
 counts, firmware digests, and service credentials from the signed hardware
 profile selected by Phase 0.
 
-The systemd files in the adjacent directory are supervision blueprints. The
-currently built process shells validate configuration but deliberately reject
-`--config` runtime activation, so an image build must not enable `sorx.target`
-until the qualified backends and supervisors replace that fail-closed shell.
+The systemd files in the adjacent directory are supervision blueprints.
+`sorxd --config <path> [--ready-file <path>]` runs the portable unified router
+daemon (SOBP v1 northbound ingress, loopback `SRXM` v1 management IPC,
+exclusive journal/WAL locking, recovery-only startup reconciliation, optional
+Linux `sched_setaffinity` / `SO_BUSY_POLL` tuning, and MockX venue sessions),
+while `sorxctl` remains offline `--check-config` only until `#18` lands. An
+appliance image build must still not enable `sorx.target` for production
+trading until target-qualified persistence/network backends and hardware
+readiness verification are completed (`docs/HARDWARE_QUALIFICATION.md`).
 
 The checked-in command line assumes a provisional single-socket 16-physical-
 core topology: CPUs 2–13 are isolated and CPUs 0–1/14–15 are housekeeping.
-It must not be shipped unchanged on another topology. `sorxd` remains
-recovery-only unless `sorx::platform::evaluate_readiness` accepts a complete
-fact snapshot against the signed production profile.
+It must not be shipped unchanged on another topology. Target platform
+attestation (`sorx::platform::evaluate_readiness`, archived on
+`v0.2.0-experimental-archive` pending hardware qualification) is not active in
+portable builds.
 
 Image qualification must additionally verify locked and prefaulted hugepages,
 SMT state, performance governor and C-state bounds, IRQ placement, NUMA-local

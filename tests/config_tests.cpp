@@ -549,6 +549,84 @@ void semantic_rejection_tests() {
         ConfigurationErrorCode::InvalidValue);
 }
 
+void operational_daemon_and_venue_extension_tests() {
+    const auto baseline = ConfigurationLoader::parse_yaml(valid_yaml());
+    assert(baseline);
+    const std::string expanded_yaml = replace_once(
+        replace_once(
+            replace_once(
+                valid_yaml(),
+                "  metrics_listen: 127.0.0.1:9100\n",
+                "  metrics_listen: 127.0.0.1:9100\n"
+                "  management_listen: 127.0.0.1:9101\n"
+                "  state_directory: /var/lib/sorx/state\n"
+                "  coordinator_cpu: 2\n"
+                "  io_cpu: 3\n"
+                "  socket_busy_poll_us: 50\n"
+                "  shutdown_drain_timeout_ms: 1500\n"),
+            "    order_entry_endpoint: 203.0.113.10:19001\n",
+            "    market_data_endpoint: 239.0.0.1:18000\n"
+            "    order_entry_endpoint: 203.0.113.10:19001\n"
+            "    glimpse_endpoint: 127.0.0.1:18001\n"
+            "    glimpse_username: GLIMP\n"
+            "    glimpse_password_env: SORX_TEST_GLIMPSE_PW\n"
+            "    multicast_interface: 0.0.0.0\n"
+            "    maximum_quote_age_ms: 5000\n"
+            "    quickfix_settings_path: /etc/sorx/venue-a.cfg\n"
+            "    quickfix_store_path: /var/lib/sorx/qf-a\n"
+            "    quickfix_dictionary_path: /etc/sorx/FIX44.xml\n"
+            "    order_entry_session_epoch: 3\n"),
+        "    configured_latency_ns: 100\n",
+        "    configured_latency_ns: 100\n"
+        "    market_data_locate: 42\n");
+    const auto expanded = ConfigurationLoader::parse_yaml(expanded_yaml);
+    assert(expanded);
+    assert(expanded.configuration->route_critical_hash ==
+           baseline.configuration->route_critical_hash);
+    assert(expanded.configuration->daemon->management_listen == "127.0.0.1:9101");
+    assert(expanded.configuration->daemon->coordinator_cpu == 2U);
+    assert(expanded.configuration->daemon->io_cpu == 3U);
+    assert(expanded.configuration->daemon->socket_busy_poll_us == 50U);
+    assert(expanded.configuration->daemon->shutdown_drain_timeout_ms == 1500U);
+    assert(expanded.configuration->venues[0].glimpse_endpoint == "127.0.0.1:18001");
+    assert(expanded.configuration->venues[0].order_entry_session_epoch == 3U);
+    assert(expanded.configuration->route_bindings.size() == 1U);
+    assert(expanded.configuration->route_bindings[0].market_data_locate == 42U);
+
+    // Ephemeral port :0 is allowed on listen endpoints (including multiple 127.0.0.1:0).
+    const auto ephemeral = ConfigurationLoader::parse_yaml(replace_once(
+        valid_yaml(),
+        "  ingress_listen: 0.0.0.0:19000\n  metrics_listen: 127.0.0.1:9100\n",
+        "  ingress_listen: 127.0.0.1:0\n  management_listen: 127.0.0.1:0\n"));
+    assert(ephemeral);
+
+    // Non-loopback management_listen must fail closed.
+    expect_failure(
+        replace_once(
+            valid_yaml(),
+            "  metrics_listen: 127.0.0.1:9100\n",
+            "  metrics_listen: 127.0.0.1:9100\n  management_listen: 0.0.0.0:9101\n"),
+        ConfigurationErrorCode::InvalidValue);
+
+    // Duplicate fixed management_listen / metrics_listen must fail closed.
+    expect_failure(
+        replace_once(
+            valid_yaml(),
+            "  metrics_listen: 127.0.0.1:9100\n",
+            "  metrics_listen: 127.0.0.1:9100\n  management_listen: 127.0.0.1:9100\n"),
+        ConfigurationErrorCode::DuplicateIdentity);
+
+    // Setting both glimpse_password and glimpse_password_env must fail closed.
+    expect_failure(
+        replace_once(
+            valid_yaml(),
+            "    order_entry_endpoint: 203.0.113.10:19001\n",
+            "    order_entry_endpoint: 203.0.113.10:19001\n"
+            "    glimpse_password: SECRET\n"
+            "    glimpse_password_env: SECRET_ENV\n"),
+        ConfigurationErrorCode::InvalidValue);
+}
+
 }  // namespace
 
 int main() {
@@ -556,5 +634,6 @@ int main() {
     canonical_hash_and_journal_enforcement_tests();
     structural_rejection_tests();
     semantic_rejection_tests();
+    operational_daemon_and_venue_extension_tests();
     return 0;
 }
