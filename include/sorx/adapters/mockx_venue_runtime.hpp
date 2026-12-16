@@ -150,6 +150,12 @@ public:
     // has a LIVE book and this exact QuickFIX session is Ready.
     [[nodiscard]] bool attempt_complete_recovery();
 
+    // Switches egress polling to cancel-only mode and drains pending cancel
+    // effects + local dispatch callbacks while order-entry remains Ready.
+    void begin_shutdown_cancel_drain() noexcept;
+    [[nodiscard]] bool drain_pending_cancels(
+        std::chrono::milliseconds timeout) noexcept;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

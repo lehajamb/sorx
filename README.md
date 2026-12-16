@@ -61,9 +61,9 @@ appliance CLI executables:
 | Target (`sorx::*` export) | Active scope |
 | --- | --- |
 | `sorx_core` (`sorx::core`) | Self-contained deterministic router core (`RouteRib`, `FibCompiler`, `RouteKernel`, `EmbeddedForwarder`, `AdaptivePolicy`, `RiskKernel`, `FixedL3Book`, `FeedArbiter`, `CoreEventTranscriptCodec`, and `support/{endian_io,crc32c,sha256}`) with zero external link dependencies (`sorx_core_protocol_boundary`). |
-| `sorx_runtime` (`sorx::runtime`) | `SorRuntime` coordinator, strict v1 YAML loader, `Journal` / `TransitionJournal` / `IncrementalStateTracker` (`"SRD2"` `O(Δ)` deltas and lazy `"SBP2"` packed recovery bases), synchronous `ICommitLog` (`RingFramCommitLog`, `FileCommitLog`, `InMemoryCommitLog`), `DispatchPipeline`, `CancelPipeline`, `RecoveryLedger`, neutral `md::FeedEngine`, lock-free `telemetry::SnapshotPublisher`, and offline CLI validation scaffold (`sorxd`, `sorxctl`; live daemon activation is tracked in `#17`). |
-| `sorx_adapters` (`sorx::adapters`) | Northbound SOBP v1 and `SessionAuthenticator`, southbound `MockXFix44Profile` and `MockXFix44WireIdentityFactory`, and native `MockXMdAdapter` / `MockXMdSession`. |
-| `sorx_quickfix` (`sorx::quickfix`) | Optional (`-DSORX_ENABLE_QUICKFIX=ON`): `QuickFixSessionAdapter` (`FileStoreFactory` sequence/message persistence) and concrete per-venue `MockXVenueRuntime` (plus `sorx_exchange_runner` when `BUILD_TESTING=ON`). |
+| `sorx_runtime` (`sorx::runtime`) | `SorRuntime` coordinator, strict v1 YAML loader, cross-process `ExclusiveFileLock`, `Journal` / `TransitionJournal` / `IncrementalStateTracker` (`"SRD2"` `O(Δ)` deltas and lazy `"SBP2"` packed recovery bases), synchronous `ICommitLog` (`RingFramCommitLog`, `FileCommitLog`, `InMemoryCommitLog`), `DispatchPipeline`, `CancelPipeline`, `RecoveryLedger`, neutral `md::FeedEngine`, lock-free `telemetry::SnapshotPublisher`, and offline `--check-config` CLI validation (`sorxd`, `sorxctl`). |
+| `sorx_adapters` (`sorx::adapters`) | Northbound SOBP v1 (`sobp_v1`, `SessionAuthenticator`, pre-allocated `SobpIngressServer`, and `SobpClient`), loopback-only `SRXM` v1 management IPC (`ManagementServer`, `ManagementClient` for `#18`), portable host affinity/busy-poll tuning (`host_tuning`), live `SorDaemon` orchestrator (`sorxd --config`), southbound `MockXFix44Profile` and `MockXFix44WireIdentityFactory`, and native `MockXMdAdapter` / `MockXMdSession`. |
+| `sorx_quickfix` (`sorx::quickfix`) | Optional (`-DSORX_ENABLE_QUICKFIX=ON`): `QuickFixSessionAdapter` (`FileStoreFactory` sequence/message persistence), concrete per-venue `MockXVenueRuntime`, and `make_quickfix_daemon_venue_factory()` for live `sorxd` FIX 4.4 order entry (plus `sorx_exchange_runner` and `sorx_exchange_daemon_client` when `BUILD_TESTING=ON`). |
 
 Experimental uncertified Nasdaq OUCH 5.0/Soup and Cboe EDGX BOE venue codecs,
 standalone Nasdaq ITCH 5.0 and Cboe EDGX PITCH decoders, the fixed-buffer
@@ -156,9 +156,13 @@ ctest --test-dir build --output-on-failure
 ```
 
 Use `-DBUILD_TESTING=OFF` at configure time to omit the tests. Both appliance
-commands are still built. The appliance commands support
-`--help`, `--version`, and offline validation of a strict v1 YAML file. For
-example, from the Windows build above, run
+commands are still built. Both `sorxd` and `sorxctl` support `--help`,
+`--version`, and offline `--check-config` validation of a strict v1 YAML file;
+`sorxd --config <path> [--ready-file <path>]` launches the live router daemon
+(binding northbound TCP SOBP v1 order ingress on `daemon.ingress_listen` and
+optional loopback-only `SRXM` v1 management IPC on `daemon.management_listen`;
+live `sorxctl` inspection and administrative subcommands against that endpoint
+are tracked in `#18`). For example, from the Windows build above, run
 
 ```powershell
 .\build\Release\sorxctl.exe --check-config configs\appliance\sorx-verdin.yaml
@@ -215,12 +219,17 @@ strict two-venue configuration example used by the acceptance tests.
 
 ## Exchange-backed verification
 
-The [MockX exchange fixture](tests/exchange_mockx/README.md) runs an A-only
-round trip, a protected IOC across A and B (including forced `A-first` and
-`B-first` terminal-report orderings), and withdrawal and fresh snapshot
-recovery after a dropped MoldUDP64 message. Each run captures the exchange's
-FIX traffic and depth snapshots, reconciles the final SORX parent, children
-and open risk, and tears down its Compose project. Preserved pre- and
+The [MockX exchange fixture](tests/exchange_mockx/README.md) verifies both the
+embedded `SorRuntime` runner (`run.py`) and the live `sorxd` daemon process
+(`run_daemon.py`, submitting northbound TCP SOBP v1 orders/cancels over
+`daemon.ingress_listen` while inspecting readiness, books, and durable state
+over loopback `daemon.management_listen`). It runs an A-only round trip, a
+protected IOC across A and B (including forced `A-first` and `B-first`
+terminal-report orderings), withdrawal and fresh snapshot recovery after a
+dropped MoldUDP64 message, and a live `sorxd` passive-cancel, orderly-shutdown,
+and process-restart lifecycle case. Each run captures the exchange's FIX
+traffic and depth snapshots, reconciles the final SORX parent, children and
+open risk, and tears down its Compose project. Preserved pre- and
 post-cutover Dockerized MockX transcripts, books, reconciliations, and the
 exchange round-trip illustration live on tag
 [`mockx-verdin-cutover-evidence`](https://github.com/lehajamb/sorx/tree/mockx-verdin-cutover-evidence) (`#34`).

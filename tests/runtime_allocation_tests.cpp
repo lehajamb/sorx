@@ -14,6 +14,7 @@
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 #ifdef _WIN32
 #include <malloc.h>
@@ -628,11 +629,117 @@ bool exercise_fram_control_saturation() {
 
     return probe.passed;
 }
+
+struct NonAllocatingReportSink final : IParentReportSink {
+    std::atomic<std::size_t> delivered{0U};
+    std::atomic<ParentState> latest_state{ParentState::Routing};
+
+    void on_parent_report(const ParentReport& report) override {
+        latest_state.store(report.state, std::memory_order_release);
+        delivered.fetch_add(1U, std::memory_order_release);
+    }
+};
+
+bool exercise_active_report_sink() {
+    JournalDirectory directory;
+    auto parsed = config::ConfigurationLoader::load_yaml_file(SORX_TEST_CONFIG);
+    assert(parsed);
+    RuntimeConfiguration config;
+    config.validated = std::move(*parsed.configuration);
+    for (auto& route : config.validated.routes) {
+        route.wire_symbol =
+            "TEST-EXCHANGE-SYMBOL-LONGER-THAN-SSO-" +
+            std::to_string(route.venue.value());
+    }
+    config.validated.route_critical_hash =
+        config::compute_route_critical_hash(config.validated);
+    config.validated.route_critical_hash_hex =
+        config::sha256_hex(config.validated.route_critical_hash);
+    config.journal_path = directory.path / "sink-orders.journal";
+    const auto venues = config.validated.venues;
+    const auto venue = venues.front().id;
+    const auto instrument = config.validated.instruments.front().id;
+    auto factory = std::make_shared<mx::MockXFix44WireIdentityFactory>(
+        bindings(config.validated));
+
+    constexpr recorder::CommitLogConfiguration verdin{2048, 128, 64, false};
+    std::vector<std::byte> medium(
+        verdin.capacity * recorder::kRingFramSlotBytes);
+    auto storage = std::make_unique<recorder::RingFramCommitLog>(
+        medium,
+        verdin.cancel_reserved_capacity,
+        verdin.reconciliation_reserved_capacity);
+    const auto* ring = storage.get();
+
+    SorRuntime runtime(std::move(config), factory, std::move(storage));
+    auto buffer = runtime.prepare_egress(venue);
+    auto alt_buffer = runtime.prepare_egress(venues.back().id);
+    for (const auto& configured : venues) {
+        publish_live(
+            runtime,
+            configured,
+            instrument,
+            configured.id == venue ? Price{100} : Price{101});
+    }
+    assert(runtime.complete_recovery());
+
+    NonAllocatingReportSink sink;
+    runtime.set_report_sink(sink);
+    const std::string preallocated_long_reason{
+        "simulated dispatch timeout reason longer than 15-byte SSO cap"};
+
+    Measurements probe{"FRAM-active-report-sink"};
+    probe.enabled = true;
+    round_trip(runtime, buffer, venue, instrument, ParentOrderId{50}, probe, false, ring);
+
+    // Passive order entering DispatchStarted followed by DispatchTimeoutEvent
+    // carrying a >15-byte reason string through QueuedParentReport.
+    const ParentOrder passive{
+        ParentOrderId{51},
+        instrument,
+        Side::Buy,
+        Quantity{2},
+        Price{99},
+        RoutingIntent::PassiveGTC,
+    };
+    assert(probe.run("passive submit with sink", [&] {
+        return runtime.submit(passive);
+    }).accepted());
+    const auto* dispatched = probe.run("passive poll_egress_into", [&] {
+        const auto* first = runtime.poll_egress_into(buffer);
+        return first != nullptr ? first : runtime.poll_egress_into(alt_buffer);
+    });
+    assert(dispatched != nullptr);
+    const ChildOrderId child_id =
+        std::get<DispatchNewEffect>(*dispatched).intent.child;
+    probe.enabled = false;
+    DispatchTimeoutEvent prepared_timeout{child_id, preallocated_long_reason};
+    probe.enabled = true;
+    assert(probe.run("long-reason DispatchTimeoutEvent with sink", [&] {
+        return runtime.publish(std::move(prepared_timeout));
+    }));
+    for (std::size_t spin = 0U;
+         sink.latest_state.load(std::memory_order_acquire) !=
+             ParentState::Suspended &&
+         spin < 1'000'000U;
+         ++spin) {
+        std::this_thread::yield();
+    }
+    probe.enabled = false;
+    runtime.clear_report_sink();
+    assert(sink.delivered.load(std::memory_order_acquire) >= 4U);
+    assert(sink.latest_state.load(std::memory_order_acquire) ==
+           ParentState::Suspended);
+    return probe.passed;
+}
 } // namespace
 
 int main() {
     const bool file_passed = exercise_medium(false);
     const bool fram_passed = exercise_medium(true);
     const bool control_sat_passed = exercise_fram_control_saturation();
-    return file_passed && fram_passed && control_sat_passed ? EXIT_SUCCESS : EXIT_FAILURE;
+    const bool sink_passed = exercise_active_report_sink();
+    return file_passed && fram_passed && control_sat_passed && sink_passed
+               ? EXIT_SUCCESS
+               : EXIT_FAILURE;
 }

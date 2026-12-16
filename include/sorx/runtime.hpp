@@ -1,11 +1,14 @@
 #pragma once
 
+#include "sorx/book_view.hpp"
 #include "sorx/config.hpp"
 #include "sorx/order_core.hpp"
 #include "sorx/persistence/journal.hpp"
 
+#include <array>
 #include <cstddef>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -44,6 +47,87 @@ struct RuntimeConfiguration final {
     std::filesystem::path journal_path;
     std::filesystem::path checkpoint_path;
     std::size_t checkpoint_interval_batches{64U};
+    std::function<void()> on_coordinator_thread_start{};
+};
+
+struct InstrumentControlSnapshot final {
+    InstrumentId instrument{};
+    std::string canonical_symbol;
+    RoutingAlgorithm algorithm{RoutingAlgorithm::Unassigned};
+    InstrumentRiskLimit risk;
+    Quantity gross_outstanding{};
+    std::uint64_t open_parents{};
+    std::uint64_t open_children{};
+};
+
+struct ForwardingAdjacencySlotSnapshot final {
+    InstrumentId instrument{};
+    VenueId venue{};
+    std::uint64_t adjacency_generation{};
+    std::uint64_t source_health_generation{};
+    MarketDataState market_data_state{MarketDataState::Snapshotting};
+    OrderEntryState order_entry_state{OrderEntryState::Disconnected};
+    EgressState egress_state{EgressState::Ready};
+    InstrumentState instrument_state{InstrumentState::Unknown};
+    bool has_book{};
+    bool source_healthy{};
+    bool fresh{};
+    bool session_intervened{};
+    bool risk_allowed{};
+    std::uint64_t book_recovery_generation{};
+    std::uint64_t book_next_sequence{};
+    std::size_t bid_count{};
+    std::size_t ask_count{};
+    Price best_bid_price{};
+    Quantity best_bid_quantity{};
+    Price best_ask_price{};
+    Quantity best_ask_quantity{};
+    std::array<md::Level, md::kMaxDepthLevels> bids{};
+    std::array<md::Level, md::kMaxDepthLevels> asks{};
+    std::uint32_t normal_tx_credits{};
+    std::uint32_t cancel_reserved_tx_credits{};
+};
+
+struct VenueControlSnapshot final {
+    VenueId venue{};
+    std::string name;
+    AdminState configured_admin_state{AdminState::Up};
+    AdminState active_rib_admin_state{AdminState::Up};
+    VenueRiskLimit risk;
+    Quantity outstanding{};
+    bool session_published{};
+    std::uint64_t session_epoch{1U};
+    OrderEntryState coordinator_order_entry_state{OrderEntryState::Disconnected};
+    std::size_t pending_normal_egress{};
+    std::size_t pending_cancel_egress{};
+    std::size_t available_normal_egress_credits{};
+    std::size_t available_cancel_egress_credits{};
+};
+
+struct RouterControlSnapshot final {
+    std::uint64_t observation_time_ns{};
+    std::uint64_t last_ingress_sequence{};
+    std::uint64_t last_dispatch_attempt_id{};
+    std::uint64_t rib_revision{};
+    std::uint64_t candidate_table_generation{};
+    std::uint64_t candidate_table_source_rib_revision{};
+    std::uint64_t risk_generation{};
+    bool recovery_pending{true};
+    std::size_t recovery_unreconciled_children{};
+    bool routing_enabled{};
+    bool kill_switch{};
+    bool failed{};
+    std::size_t execution_dedup_capacity{};
+    std::size_t execution_dedup_occupied{};
+    std::size_t execution_dedup_reserved{};
+    std::uint64_t execution_capacity_refusals{};
+    std::vector<RouteConfig> rib_routes;
+    std::vector<CandidateSet> fib_entries;
+    std::vector<InstrumentControlSnapshot> instruments;
+    std::vector<VenueControlSnapshot> venues;
+    std::vector<ForwardingAdjacencySlotSnapshot> adjacency_slots;
+    std::vector<ParentSnapshot> parents;
+    std::vector<ChildSnapshot> children;
 };
 
 using AdapterEventPayload = std::variant<
@@ -105,6 +189,7 @@ public:
     // against the recorded CoreEvent observation_time_ns instead.
     [[nodiscard]] RouteTrace trace(const ParentOrder& order) const;
     [[nodiscard]] SorSnapshot inspect() const;
+    [[nodiscard]] RouterControlSnapshot inspect_control() const;
 
     // Reports are delivered by a dedicated worker. A referenced sink must
     // outlive this runtime or be detached with clear_report_sink() before its
@@ -133,6 +218,12 @@ public:
     // Returns nullptr for an empty queue. A successful poll borrows its result
     // from buffer until the next successful poll or destruction of that buffer.
     [[nodiscard]] const CoreEffect* poll_egress_into(EgressBuffer& buffer);
+    // Cancel-only poll used during orderly daemon shutdown so pending cancels
+    // drain without transmitting queued unsent new/replacement dispatches.
+    [[nodiscard]] const CoreEffect* poll_cancel_egress_into(EgressBuffer& buffer);
+    [[nodiscard]] std::size_t pending_cancel_egress_count() const;
+    [[nodiscard]] std::size_t pending_cancel_egress_count(VenueId venue) const;
+    [[nodiscard]] bool flush_checkpoint();
 
     // Startup remains recovery-only until every caller-performed reconciliation
     // is complete and the accounting/market gates are known consistent.

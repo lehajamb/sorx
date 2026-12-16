@@ -16,6 +16,24 @@ struct AppliedTransaction {
     bool rejected_before_mutation{};
 };
 
+struct ForwarderVenueSessionView final {
+    VenueId venue{};
+    bool published{};
+    std::uint64_t session_epoch{1U};
+    OrderEntryState state{OrderEntryState::Disconnected};
+};
+
+struct ForwarderAdjacencySlotView final {
+    dataplane::BookSlotView slot{};
+    bool session_intervened{};
+    bool fresh{};
+};
+
+struct ForwarderControlView final {
+    std::vector<ForwarderVenueSessionView> sessions;
+    std::vector<ForwarderAdjacencySlotView> slots;
+};
+
 class EmbeddedForwarder final {
 public:
     // Deterministic fixture constructor. Connectors must
@@ -44,6 +62,8 @@ public:
         const ParentOrder& order,
         std::uint64_t observed_at_ns = 0U) const;
     [[nodiscard]] SorSnapshot snapshot() const;
+    [[nodiscard]] ForwarderControlView control_view(
+        std::uint64_t observed_at_ns = 0U) const;
     [[nodiscard]] std::uint64_t last_observation_time_ns() const noexcept;
 
     // Canonical deterministic state reconstructed from committed bases and

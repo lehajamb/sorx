@@ -4,19 +4,23 @@ The embedded `SorRuntime` coordinator and the native fastpath dispatch
 components share a single startup-sized forwarding owner (`RouteKernel` inside
 `sorx_core`) across a four-target CMake tree (`sorx_core`, `sorx_runtime`,
 `sorx_adapters`, and optional `sorx_quickfix`). `SorRuntime` is the embedding
-interface exercised by the in-process acceptance suite and the Dockerized MockX
-exchange fixture. Live network daemon activation for `sorxd` and `sorxctl` is
-tracked in `#17`–`#19`. Physical power-loss durability and bare-metal latency
-SLAs require target hardware qualification.
+interface exercised by the in-process acceptance suite, and `SorDaemon`
+(`sorxd --config <path> [--ready-file <path>]`, `#17`) runs the unified router
+as a standalone daemon with northbound TCP SOBP v1 client order ingress
+separated from loopback-only `SRXM` v1 local management IPC. Live `sorxctl`
+CLI inspection/administration subcommands (`#18`) and daemon/end-to-end
+software latency benchmarking (`#19`) follow next in Milestone 4. Physical
+power-loss durability and bare-metal latency SLAs require target hardware
+qualification.
 
 ## Active target graph and three-plane boundaries
 
 | Target (`sorx::*` export) | Cisco router plane / boundary | Active responsibility |
 | --- | --- | --- |
 | `sorx_core` (`sorx::core`) | Management, Control primitives, Forwarding | Self-contained, protocol-, socket-, thread-, and clock-free router core (`sorx_core_protocol_boundary`): `RouteRib` and `FibCompiler` (`CandidateTable`), `RouteKernel` and `EmbeddedForwarder`, integer `AdaptivePolicy`, pre-trade `RiskKernel`, `FixedL3Book`, two-phase A/B `FeedArbiter`, `CoreEventTranscriptCodec`, and `support/{endian_io,crc32c,sha256}`. |
-| `sorx_runtime` (`sorx::runtime`) | Management loader, Control feed/telemetry, Forwarding coordinator | `SorRuntime` single-owner coordinator, strict `sorx_version: 1` YAML loader and canonical SHA-256 route-critical hash (`ConfigurationLoader`), `Journal` / `TransitionJournal` / `IncrementalStateTracker` (`"SRD2"` `O(Δ)` deltas and lazy `"SBP2"` packed recovery bases), synchronous `ICommitLog` (`RingFramCommitLog`, `FileCommitLog`, `InMemoryCommitLog`), `DispatchPipeline`, `CancelPipeline`, `RecoveryLedger`, protocol-neutral `md::FeedEngine`, lock-free `telemetry::SnapshotPublisher`, and the offline `sorxd` / `sorxctl` `--check-config` scaffold. |
-| `sorx_adapters` (`sorx::adapters`) | Protocol & session adapters | Northbound fixed big-endian SOBP v1 (`sobp_v1`) and verified-logon `SessionAuthenticator` (`session_auth`), southbound `MockXFix44Profile` and `MockXFix44WireIdentityFactory`, and native MockX ITCH/MoldUDP64 + SoupBinTCP/GLIMPSE market-data adapter and session (`MockXMdAdapter`, `MockXMdSession`). |
-| `sorx_quickfix` (`sorx::quickfix`) | Control & venue transport (`SORX_ENABLE_QUICKFIX=ON`) | `QuickFixSessionAdapter` (with persistent `FileStoreFactory` sequence/message recovery) and concrete per-venue `MockXVenueRuntime` (plus `sorx_exchange_runner` when `BUILD_TESTING=ON`). |
+| `sorx_runtime` (`sorx::runtime`) | Management loader, Control feed/telemetry, Forwarding coordinator | `SorRuntime` single-owner coordinator, strict `sorx_version: 1` YAML loader and canonical SHA-256 route-critical hash (`ConfigurationLoader`), cross-process `ExclusiveFileLock`, `Journal` / `TransitionJournal` / `IncrementalStateTracker` (`"SRD2"` `O(Δ)` deltas and lazy `"SBP2"` packed recovery bases), synchronous `ICommitLog` (`RingFramCommitLog`, `FileCommitLog`, `InMemoryCommitLog`), `DispatchPipeline`, `CancelPipeline`, `RecoveryLedger`, protocol-neutral `md::FeedEngine`, lock-free `telemetry::SnapshotPublisher`, and offline `sorxd` / `sorxctl` `--check-config` validation. |
+| `sorx_adapters` (`sorx::adapters`) | Protocol, session & daemon adapters | Northbound fixed big-endian SOBP v1 (`sobp_v1`, `SessionAuthenticator`, pre-allocated `SobpIngressServer` implementing `IParentReportSink`, and `SobpClient`), loopback-only CRC32C-framed `SRXM` v1 management IPC (`ManagementServer`, `ManagementClient`), portable Linux CPU affinity / `SO_BUSY_POLL` tuning (`host_tuning`), live `SorDaemon` orchestrator (`daemon`), southbound `MockXFix44Profile` and `MockXFix44WireIdentityFactory`, and native MockX ITCH/MoldUDP64 + SoupBinTCP/GLIMPSE market-data adapter and session (`MockXMdAdapter`, `MockXMdSession`). |
+| `sorx_quickfix` (`sorx::quickfix`) | Control & venue transport (`SORX_ENABLE_QUICKFIX=ON`) | `QuickFixSessionAdapter` (with persistent `FileStoreFactory` sequence/message recovery), concrete per-venue `MockXVenueRuntime`, and `make_quickfix_daemon_venue_factory()` for live `sorxd` FIX 4.4 order entry (plus `sorx_exchange_runner` and `sorx_exchange_daemon_client` when `BUILD_TESTING=ON`). |
 
 ## Implemented foundation
 
@@ -32,7 +36,7 @@ SLAs require target hardware qualification.
 | Synchronous commit log & `O(Δ)` recovery (`sorx_runtime`) | `ICommitLog` (`RingFramCommitLog` 176-byte slots, `FileCommitLog`, `InMemoryCommitLog`) and `Journal` / `TransitionJournal` enforce distinct `Normal`, `Cancel`, and `Reconciliation` durability reserves. `IncrementalStateTracker` and `SegmentedRuntimeImage` decompose canonical `"SXRS"` v3 state (`"SFWDR3"` + `"SXRK"` v2) into six sections, emitting compact `"SRD2"` `O(Δ)` section deltas on steady-state batches and assembling `"SBP2"` packed recovery bases lazily on initial commit or bounded `RingFRAM` base rotation via `O(1)` pre-computed byte bounds (`#36`). An optional atomic `.checkpoint` file accelerates startup, and `RecoveryLedger` verifies commit receipts against v2 dispatch records and v2 checkpoints. |
 | Client protocol (`sorx_adapters`) | Fixed big-endian SOBP v1 messages (`sobp_v1`), caller-owned encode buffers, strict decode/CRC32C/semantic checks, heartbeat state, idempotent request cache, and independent normal/cancel credits. `SessionAuthenticator` (`session_auth`) can be created only from a single-use verified-logon capability; its fixed envelope binds session, epoch, direction, key generation, and sequence, consuming sequence numbers consistently on credit exhaustion. Production `IAuthenticationKeyProvider` and `IMacProvider` backends remain external integration gates. |
 | MockX FIX 4.4 & QuickFIX venue runtime (`sorx_adapters`, `sorx_quickfix`) | `MockXFix44Profile` and route-time `MockXFix44WireIdentityFactory` (`sorx_adapters`) build outbound FIX 4.4 `NewOrderSingle`/`OrderCancelRequest` messages and normalize inbound execution and cancel-reject reports (populating protocol-neutral `cancel_wire_order_id`). Optional `QuickFixSessionAdapter` (`FileStoreFactory` sequence/message persistence) and concrete per-venue `MockXVenueRuntime` (`sorx_quickfix`) publish immutable venue adjacency generations, bridge callbacks through bounded queues, and keep `SorRuntime` recovery-only until feed, session, and `Prepared`-only unsent child reconciliation agree. |
-| Configuration & CLI scaffold (`sorx_runtime`, `sorxd`, `sorxctl`) | `ConfigurationLoader` validates strict `sorx_version: 1` YAML (`#12`) and computes the canonical SHA-256 route-critical digest. `sorxd` and `sorxctl` support `--help`, `--version`, and offline `--check-config` validation without opening sockets. |
+| Configuration, live `sorxd` daemon & CLI boundary (`sorx_runtime`, `sorx_adapters`, `sorx_quickfix`, `sorxd`, `sorxctl`) | `ConfigurationLoader` validates strict `sorx_version: 1` YAML (`#12`) and computes the canonical SHA-256 route-critical digest (keeping operational `daemon.*` and venue transport locators outside the route-critical hash). Both `sorxd` and `sorxctl` support `--help`, `--version`, and offline `--check-config`. `sorxd --config <path> [--ready-file <path>]` (`#17`) acquires exclusive cross-process state/journal/WAL locks, boots `SorRuntime` in `RecoveryOnly` mode, reconciles `Prepared` children as `DefinitelyUnsent` while keeping other nonterminal recovered children `Ambiguous` across reconnects until definitive venue execution reports arrive, runs native MockX ITCH/GLIMPSE + QuickFIX 4.4 venue sessions, serves northbound TCP SOBP v1 orders/cancels on `daemon.ingress_listen` separated from loopback-only `SRXM` v1 management IPC on `daemon.management_listen`, applies optional Linux `sched_setaffinity`/`SO_BUSY_POLL` tuning with non-fatal portable fallback, and performs cancel-draining checkpoint-flushing shutdown. Live `sorxctl` operator CLI subcommands are queued for `#18`. |
 | Telemetry & packaging (`sorx_runtime`, CMake) | Lock-free-copy `telemetry::SnapshotPublisher` publishes queue watermarks, readiness, per-venue feed/TX/credit metrics, active parent/child/risk counters, Tier-0/Tier-1/PTP/NIC/thermal fields, and fixed stage latency histograms; `SorRuntime::trace()` and `inspect()` query the serialized coordinator deterministically. CMake installs and exports `sorx::core`, `sorx::runtime`, `sorx::adapters`, optional `sorx::quickfix`, `sorxd`, `sorxctl`, appliance YAML/deploy assets, and documentation (`sorx_install_consumer_smoke`). |
 
 The embedded exchange uses the following order path.
@@ -150,9 +154,9 @@ The following work cannot be represented honestly by portable host memory or OS
 filesystem backends and remains outside the active software tree or pending
 target hardware qualification:
 
-- live `sorxd` network daemon activation, northbound order-submission and
-  operator listeners, and live `sorxctl` inspection/administration RPCs
-  (`#17`–`#19`);
+- live `sorxctl` CLI inspection/administration subcommands against `sorxd`'s
+  loopback `SRXM` v1 management endpoint (`#18`) and reproducible end-to-end
+  daemon latency benchmarking (`#19`);
 - physical Verdin SPI/FRAM (or mirrored STT-MRAM/PCIe) persistence barriers,
   destructive cold power-loss testing, peer-to-peer or kernel-bypass NIC
   datapaths (`ef_vi`/TCPDirect/Onload, registered-buffer RX/TX, queue/core
@@ -201,8 +205,10 @@ ctest --test-dir build --output-on-failure
 ```
 
 `sorxd` and `sorxctl` provide help, version reporting, and offline YAML
-validation. For the Docker/QuickFIX exchange workflow, its reconciliation
-artifacts, and the `mockx-verdin-cutover-evidence` archive links, see
+validation, and `sorxd --config <path> [--ready-file <path>]` launches the live
+router daemon. For the Docker/QuickFIX embedded and live `sorxd` exchange
+workflows, their reconciliation artifacts, and the
+`mockx-verdin-cutover-evidence` archive links, see
 [the exchange fixture](../tests/exchange_mockx/README.md).
 
 [Hardware qualification](HARDWARE_QUALIFICATION.md) defines the bare-metal

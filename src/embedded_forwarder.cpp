@@ -1184,6 +1184,37 @@ SorSnapshot EmbeddedForwarder::snapshot() const {
     return impl_->snapshot();
 }
 
+ForwarderControlView EmbeddedForwarder::control_view(
+    const std::uint64_t observed_at_ns) const {
+    ForwarderControlView output;
+    output.sessions.reserve(impl_->connections.size());
+    for (const auto& [venue, connection] : impl_->connections) {
+        output.sessions.push_back(ForwarderVenueSessionView{
+            venue,
+            connection.published,
+            connection.epoch,
+            connection.state,
+        });
+    }
+    for (const auto& [instrument, inst_control] : impl_->control) {
+        static_cast<void>(instrument);
+        const std::uint64_t timestamp = impl_->inspection_observation_time(
+            inst_control.views, observed_at_ns);
+        for (std::size_t index = 0U; index < inst_control.views.size(); ++index) {
+            const auto& slot = inst_control.views[index];
+            const bool intervened = index < inst_control.session_intervened.size() &&
+                                    inst_control.session_intervened[index] != 0U;
+            const bool fresh = timestamp != 0U && slot.fresh_at(timestamp);
+            output.slots.push_back(ForwarderAdjacencySlotView{
+                slot,
+                intervened,
+                fresh,
+            });
+        }
+    }
+    return output;
+}
+
 std::uint64_t EmbeddedForwarder::last_observation_time_ns() const noexcept {
     return impl_->last_observation_time_ns;
 }

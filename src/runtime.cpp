@@ -433,12 +433,47 @@ struct SorRuntime::Impl final {
         std::size_t effect_index{};
     };
 
+    struct QueuedParentReport final {
+        static constexpr std::size_t kMaximumReasonBytes = 128U;
+        ParentOrderId parent{};
+        ParentReportKind kind{ParentReportKind::Accepted};
+        ParentState state{ParentState::Routing};
+        Quantity cumulative_filled{};
+        Quantity explicit_remainder{};
+        std::array<char, kMaximumReasonBytes> reason{};
+        std::uint8_t reason_length{};
+
+        void assign(const ParentReport& source) noexcept {
+            parent = source.parent;
+            kind = source.kind;
+            state = source.state;
+            cumulative_filled = source.cumulative_filled;
+            explicit_remainder = source.explicit_remainder;
+            const std::size_t copied =
+                std::min(source.reason.size(), reason.size());
+            std::copy(
+                source.reason.begin(),
+                source.reason.begin() + static_cast<std::ptrdiff_t>(copied),
+                reason.begin());
+            reason_length = static_cast<std::uint8_t>(copied);
+        }
+
+        void write_into(ParentReport& destination) const {
+            destination.parent = parent;
+            destination.kind = kind;
+            destination.state = state;
+            destination.cumulative_filled = cumulative_filled;
+            destination.explicit_remainder = explicit_remainder;
+            destination.reason.assign(reason.data(), reason_length);
+        }
+    };
+
     struct SinkChange final {
         IParentReportSink* sink{};
         std::shared_ptr<std::promise<void>> completed;
     };
 
-    using ReportWork = std::variant<ParentReport, SinkChange>;
+    using ReportWork = std::variant<QueuedParentReport, SinkChange>;
 
     struct VenueIngress final {
         std::unique_ptr<runtime::CapacityGate> market_data;
@@ -454,6 +489,9 @@ struct SorRuntime::Impl final {
     RouteRib rib;
     FibCompiler compiler;
     CoreConfiguration core_configuration;
+    std::vector<config::InstrumentConfiguration> configured_instruments;
+    std::vector<config::VenueConfiguration> configured_venues;
+    std::function<void()> coordinator_thread_start;
     std::shared_ptr<const adapters::WireIdentityFactory>
         wire_identity_factory;
     std::shared_ptr<const CandidateTable> candidates;
@@ -462,6 +500,8 @@ struct SorRuntime::Impl final {
     std::optional<persistence::CheckpointWriter> checkpoint_writer;
     std::size_t checkpoint_interval_batches{};
     std::size_t batches_since_checkpoint{};
+    std::uint64_t last_committed_record_id{};
+    std::uint64_t last_committed_batch_id{};
     std::vector<std::byte> committed_image;
     std::vector<std::byte> state_image;
     persistence::IncrementalStateTracker state_tracker;
@@ -503,6 +543,10 @@ struct SorRuntime::Impl final {
             input_wire_identity_factory,
         std::unique_ptr<recorder::ICommitLog> transition_log)
         : core_configuration(configuration.validated.core),
+          configured_instruments(configuration.validated.instruments),
+          configured_venues(configuration.validated.venues),
+          coordinator_thread_start(
+              std::move(configuration.on_coordinator_thread_start)),
           wire_identity_factory(validate_wire_identity_factory(
               configuration.validated,
               std::move(input_wire_identity_factory))),
@@ -615,6 +659,8 @@ struct SorRuntime::Impl final {
         }
         if (restored_record_id != replay.last_record_id || (!restored && !replay.records.empty()))
             throw persistence::IncompatibleJournal("journal has no complete final runtime state");
+        last_committed_record_id = replay.last_record_id;
+        last_committed_batch_id = replay.last_batch_id;
 
         auto routes = std::move(configuration.validated.routes);
         report_thread = std::thread([this] { report_loop(); });
@@ -647,6 +693,12 @@ struct SorRuntime::Impl final {
 
     void coordinator_loop() noexcept {
         coordinator_thread_id = std::this_thread::get_id();
+        if (coordinator_thread_start) {
+            try {
+                coordinator_thread_start();
+            } catch (...) {
+            }
+        }
         while (auto work = coordinator_queue->wait_pop()) {
             work->run(work->context);
         }
@@ -654,9 +706,11 @@ struct SorRuntime::Impl final {
 
     void report_loop() noexcept {
         IParentReportSink* sink = nullptr;
+        ParentReport delivered;
+        delivered.reason.reserve(QueuedParentReport::kMaximumReasonBytes);
         while (auto work = report_queue->wait_pop()) {
             std::visit(
-                [this, &sink](auto& item) {
+                [this, &sink, &delivered](auto& item) {
                     using T = std::decay_t<decltype(item)>;
                     if constexpr (std::is_same_v<T, SinkChange>) {
                         sink = item.sink;
@@ -664,7 +718,8 @@ struct SorRuntime::Impl final {
                         item.completed->set_value();
                     } else if (sink) {
                         try {
-                            sink->on_parent_report(item);
+                            item.write_into(delivered);
+                            sink->on_parent_report(delivered);
                         } catch (...) {
                             report_callback_failure_count.fetch_add(1, std::memory_order_relaxed);
                         }
@@ -1315,6 +1370,8 @@ struct SorRuntime::Impl final {
                 });
         }
         processed.receipt.journal_record_id = commit.last_record_id;
+        last_committed_record_id = commit.last_record_id;
+        last_committed_batch_id = commit.batch_id;
         ++batches_since_checkpoint;
         if (checkpoint_writer && batches_since_checkpoint >= checkpoint_interval_batches) {
             try {
@@ -1364,7 +1421,9 @@ struct SorRuntime::Impl final {
             return;
         }
         for (const auto& report : reports) {
-            if (!report_queue->wait_push(ReportWork{report})) {
+            QueuedParentReport queued;
+            queued.assign(report);
+            if (!report_queue->wait_push(ReportWork{queued})) {
                 fail_stopped = true;
                 throw std::runtime_error("runtime report worker is stopped");
             }
@@ -1512,14 +1571,15 @@ struct SorRuntime::Impl final {
     }
 
     std::optional<QueuedEffect> poll_egress_on_coordinator(
-        const VenueId venue) {
+        const VenueId venue,
+        const bool cancel_only = false) {
         require_coordinator();
         const auto found = egress.find(venue);
         if (found == egress.end() || fail_stopped) {
             return std::nullopt;
         }
         auto& queue = *found->second;
-        auto pending = queue.try_peek();
+        auto pending = cancel_only ? queue.try_peek_cancel() : queue.try_peek();
         // A prepared new can be canceled locally. A queued cancel can also
         // race a terminal fill. Neither needs another venue transmission.
         while (pending && core->child_terminal(pending->value.child)) {
@@ -1534,7 +1594,7 @@ struct SorRuntime::Impl final {
                 }
                 --pending_normal_dispatches;
             }
-            pending = queue.try_peek();
+            pending = cancel_only ? queue.try_peek_cancel() : queue.try_peek();
         }
         if (!pending.has_value()) {
             return std::nullopt;
@@ -1557,6 +1617,180 @@ struct SorRuntime::Impl final {
         effect.attempt = started.dispatch_attempt_id;
         enqueue_reports(started.reports);
         return effect;
+    }
+
+    RouterControlSnapshot inspect_control_on_coordinator() {
+        require_coordinator();
+        publish_credits();
+        const std::uint64_t observed_at_ns = sample_observation_time_ns();
+        const SorSnapshot snap = core->snapshot();
+        const auto forwarder_ctrl = core->control_view(observed_at_ns);
+        const auto& rk = core->route_kernel();
+
+        RouterControlSnapshot out;
+        out.observation_time_ns = observed_at_ns;
+        out.last_ingress_sequence = snap.last_ingress_sequence;
+        out.last_dispatch_attempt_id = snap.last_dispatch_attempt_id;
+        out.rib_revision = rib.revision();
+        out.candidate_table_generation =
+            candidates ? candidates->generation() : snap.candidate_table_generation;
+        out.candidate_table_source_rib_revision =
+            candidates ? candidates->source_rib_revision() : 0U;
+        out.risk_generation = snap.risk_generation;
+        out.recovery_pending = recovery_is_pending;
+        out.recovery_unreconciled_children = recovery_unreconciled.size();
+        out.routing_enabled = snap.routing_enabled;
+        out.kill_switch = snap.kill_switch;
+        out.failed = fail_stopped;
+        out.execution_dedup_capacity = snap.execution_dedup_capacity;
+        out.execution_dedup_occupied = snap.execution_dedup_occupied;
+        out.execution_dedup_reserved = snap.execution_dedup_reserved;
+        out.execution_capacity_refusals = snap.execution_capacity_refusals;
+
+        const auto routes_span = rib.routes();
+        out.rib_routes.assign(routes_span.begin(), routes_span.end());
+        if (candidates) {
+            const auto entries_span = candidates->entries();
+            out.fib_entries.assign(entries_span.begin(), entries_span.end());
+        }
+
+        out.instruments.reserve(configured_instruments.size());
+        for (const auto& inst : configured_instruments) {
+            RoutingAlgorithm algorithm = RoutingAlgorithm::Unassigned;
+            for (const auto& assigned : core_configuration.algorithms) {
+                if (assigned.instrument == inst.id) {
+                    algorithm = assigned.algorithm;
+                    break;
+                }
+            }
+            const auto counters = rk.instrument_counters(inst.id);
+            out.instruments.push_back(InstrumentControlSnapshot{
+                inst.id,
+                inst.canonical_symbol,
+                algorithm,
+                inst.risk,
+                counters.gross_outstanding,
+                counters.open_parents,
+                counters.open_children,
+            });
+        }
+
+        out.venues.reserve(configured_venues.size());
+        for (const auto& venue_cfg : configured_venues) {
+            AdminState active_admin = venue_cfg.admin_state;
+            for (const auto& route : routes_span) {
+                if (route.venue == venue_cfg.id) {
+                    active_admin = route.admin_state;
+                    break;
+                }
+            }
+            bool session_published = false;
+            std::uint64_t session_epoch = 1U;
+            OrderEntryState session_state = OrderEntryState::Disconnected;
+            for (const auto& session : forwarder_ctrl.sessions) {
+                if (session.venue == venue_cfg.id) {
+                    session_published = session.published;
+                    session_epoch = session.session_epoch;
+                    session_state = session.state;
+                    break;
+                }
+            }
+            std::size_t pending_normal = 0U;
+            std::size_t pending_cancel = 0U;
+            std::size_t avail_normal = 0U;
+            std::size_t avail_cancel = 0U;
+            if (const auto q = egress.find(venue_cfg.id); q != egress.end()) {
+                pending_normal = q->second->pending_normal();
+                pending_cancel = q->second->pending_cancel();
+                const auto credits = q->second->available_credits();
+                avail_normal = credits.first;
+                avail_cancel = credits.second;
+            }
+            const auto counters = rk.venue_counters(venue_cfg.id);
+            out.venues.push_back(VenueControlSnapshot{
+                venue_cfg.id,
+                venue_cfg.name,
+                venue_cfg.admin_state,
+                active_admin,
+                venue_cfg.risk,
+                counters.outstanding,
+                session_published,
+                session_epoch,
+                session_state,
+                pending_normal,
+                pending_cancel,
+                avail_normal,
+                avail_cancel,
+            });
+        }
+
+        out.adjacency_slots.reserve(forwarder_ctrl.slots.size());
+        for (const auto& item : forwarder_ctrl.slots) {
+            const auto& slot = item.slot;
+            ForwardingAdjacencySlotSnapshot adj;
+            adj.instrument = slot.instrument;
+            adj.venue = slot.venue;
+            adj.adjacency_generation = slot.adjacency_generation;
+            adj.source_health_generation = slot.source_health_generation;
+            adj.market_data_state = slot.market_data_state;
+            adj.order_entry_state = slot.order_entry_state;
+            adj.egress_state = slot.egress_state;
+            adj.instrument_state = slot.instrument_state;
+            adj.has_book = slot.has_book;
+            adj.source_healthy = slot.source_healthy;
+            adj.fresh = item.fresh;
+            adj.session_intervened = item.session_intervened;
+            adj.risk_allowed = slot.risk_allowed;
+            if (slot.has_book) {
+                adj.book_recovery_generation = slot.book.recovery_generation;
+                adj.book_next_sequence = slot.book.next_sequence;
+                adj.bid_count = slot.book.bid_count;
+                adj.ask_count = slot.book.ask_count;
+                adj.bids = slot.book.bids;
+                adj.asks = slot.book.asks;
+                if (slot.book.bid_count > 0U) {
+                    adj.best_bid_price = slot.book.bids[0].price;
+                    adj.best_bid_quantity = slot.book.bids[0].quantity;
+                }
+                if (slot.book.ask_count > 0U) {
+                    adj.best_ask_price = slot.book.asks[0].price;
+                    adj.best_ask_quantity = slot.book.asks[0].quantity;
+                }
+            }
+            adj.normal_tx_credits = slot.normal_tx_credits;
+            adj.cancel_reserved_tx_credits = slot.cancel_reserved_tx_credits;
+            out.adjacency_slots.push_back(adj);
+        }
+
+        out.parents = snap.parents;
+        out.children = snap.children;
+        return out;
+    }
+
+    bool flush_checkpoint_on_coordinator() {
+        require_coordinator();
+        if (fail_stopped) {
+            return false;
+        }
+        if (!checkpoint_writer || !has_durable_base ||
+            last_committed_record_id == 0U || last_committed_batch_id == 0U) {
+            return true;
+        }
+        if (batches_since_checkpoint == 0U &&
+            std::filesystem::exists(checkpoint_path)) {
+            return true;
+        }
+        try {
+            if (!state_tracker.materialize_committed_sxrs(state_image)) {
+                return false;
+            }
+            checkpoint_writer->write(
+                last_committed_record_id, last_committed_batch_id, state_image);
+            batches_since_checkpoint = 0U;
+            return true;
+        } catch (...) {
+            return false;
+        }
     }
 
     bool complete_recovery_on_coordinator() {
@@ -1670,6 +1904,12 @@ SorSnapshot SorRuntime::inspect() const {
     });
 }
 
+RouterControlSnapshot SorRuntime::inspect_control() const {
+    return impl_->invoke_wait([this] {
+        return impl_->inspect_control_on_coordinator();
+    });
+}
+
 void SorRuntime::set_report_sink(IParentReportSink& sink) {
     impl_->change_report_sink(&sink);
 }
@@ -1774,12 +2014,43 @@ SorRuntime::EgressBuffer SorRuntime::prepare_egress(const VenueId venue) const {
 const CoreEffect* SorRuntime::poll_egress_into(EgressBuffer& buffer) {
     if (buffer.runtime_ != impl_.get()) throw std::invalid_argument("egress buffer belongs to a different runtime");
     auto result = impl_->invoke_wait([this, venue = buffer.venue_] {
-        return impl_->poll_egress_on_coordinator(venue);
+        return impl_->poll_egress_on_coordinator(venue, false);
     });
     if (!result) return nullptr;
     auto& output = result->kind == adapters::DispatchAttemptKind::Cancel ? buffer.cancel_ : buffer.new_order_;
     result->write_into(output);
     return &output;
+}
+
+const CoreEffect* SorRuntime::poll_cancel_egress_into(EgressBuffer& buffer) {
+    if (buffer.runtime_ != impl_.get()) throw std::invalid_argument("egress buffer belongs to a different runtime");
+    auto result = impl_->invoke_wait([this, venue = buffer.venue_] {
+        return impl_->poll_egress_on_coordinator(venue, true);
+    });
+    if (!result) return nullptr;
+    auto& output = buffer.cancel_;
+    result->write_into(output);
+    return &output;
+}
+
+std::size_t SorRuntime::pending_cancel_egress_count() const {
+    std::size_t total = 0U;
+    for (const auto& [venue, queue] : impl_->egress) {
+        static_cast<void>(venue);
+        total += queue->pending_cancel();
+    }
+    return total;
+}
+
+std::size_t SorRuntime::pending_cancel_egress_count(const VenueId venue) const {
+    const auto found = impl_->egress.find(venue);
+    return found == impl_->egress.end() ? 0U : found->second->pending_cancel();
+}
+
+bool SorRuntime::flush_checkpoint() {
+    return impl_->invoke_wait([this] {
+        return impl_->flush_checkpoint_on_coordinator();
+    });
 }
 
 bool SorRuntime::complete_recovery() {

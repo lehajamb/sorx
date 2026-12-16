@@ -416,6 +416,14 @@ public:
         return std::nullopt;
     }
 
+    [[nodiscard]] std::optional<Head> try_peek_cancel() const {
+        std::scoped_lock lock(mutex_);
+        if (!cancel_.empty()) {
+            return Head{this, EgressClass::cancel_or_risk_off, cancel_generation_, cancel_.front()};
+        }
+        return std::nullopt;
+    }
+
     [[nodiscard]] bool consume(const Head& head) {
         std::scoped_lock lock(mutex_);
         if (head.queue != this) return false;

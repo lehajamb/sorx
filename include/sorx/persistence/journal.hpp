@@ -50,6 +50,26 @@ public:
     using PersistenceError::PersistenceError;
 };
 
+// Cross-process non-blocking exclusive OS file lock (LockFileEx on Windows,
+// flock LOCK_EX|LOCK_NB on POSIX). Throws JournalLockError if opening or
+// locking fails.
+class ExclusiveFileLock final {
+public:
+    explicit ExclusiveFileLock(const std::filesystem::path& path);
+    ~ExclusiveFileLock();
+
+    ExclusiveFileLock(const ExclusiveFileLock&) = delete;
+    ExclusiveFileLock& operator=(const ExclusiveFileLock&) = delete;
+    ExclusiveFileLock(ExclusiveFileLock&&) noexcept;
+    ExclusiveFileLock& operator=(ExclusiveFileLock&&) noexcept;
+
+    [[nodiscard]] const std::filesystem::path& path() const noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 // Canonical payload helpers. Integers are encoded in big-endian byte order and
 // variable-size fields carry an unsigned 32-bit byte length. They deliberately
 // never serialize object representations, padding, pointers, or native enums.

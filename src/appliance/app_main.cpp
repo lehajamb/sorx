@@ -19,6 +19,16 @@ namespace {
 
 void print_help(const AppKind kind) {
     const auto name = app_name(kind);
+    if (kind == AppKind::DataPlane) {
+        std::cout
+            << "usage: " << name
+            << " [--help] [--version] [--check-config PATH]"
+            << " [--config PATH [--ready-file PATH]]\n"
+            << "\n"
+            << "Runs the live SORX router daemon (--config) or validates strict\n"
+            << "SORX v1 YAML configuration offline (--check-config).\n";
+        return;
+    }
     std::cout
         << "usage: " << name << " [--help] [--version] [--check-config PATH]\n"
         << "\n"

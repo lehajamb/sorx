@@ -930,10 +930,70 @@ void validate_fields(
     return std::nullopt;
 }
 
+[[nodiscard]] bool is_ipv4_loopback_host(const std::string_view host) noexcept {
+    if (host == "localhost") {
+        return true;
+    }
+    std::array<std::uint64_t, 4U> octets{};
+    std::size_t start = 0U;
+    for (std::size_t index = 0U; index < 4U; ++index) {
+        const std::size_t dot =
+            index == 3U ? host.size() : host.find('.', start);
+        if (dot == std::string_view::npos || dot <= start ||
+            (index == 3U && host.find('.', start) != std::string_view::npos)) {
+            return false;
+        }
+        const auto part = host.substr(start, dot - start);
+        if (part.size() > 1U && part.front() == '0') {
+            return false;
+        }
+        const auto parsed = parse_unsigned_text(part);
+        if (!parsed.ok || parsed.value > 255U) {
+            return false;
+        }
+        octets[index] = parsed.value;
+        start = dot + 1U;
+    }
+    return octets[0] == 127U;
+}
+
+[[nodiscard]] bool is_ipv4_address_text(const std::string_view host) noexcept {
+    std::size_t start = 0U;
+    for (std::size_t index = 0U; index < 4U; ++index) {
+        const std::size_t dot =
+            index == 3U ? host.size() : host.find('.', start);
+        if (dot == std::string_view::npos || dot <= start ||
+            (index == 3U && host.find('.', start) != std::string_view::npos)) {
+            return false;
+        }
+        const auto part = host.substr(start, dot - start);
+        if (part.size() > 1U && part.front() == '0') {
+            return false;
+        }
+        const auto parsed = parse_unsigned_text(part);
+        if (!parsed.ok || parsed.value > 255U) {
+            return false;
+        }
+        start = dot + 1U;
+    }
+    return true;
+}
+
+[[nodiscard]] bool listen_endpoints_conflict(
+    const std::string_view lhs,
+    const std::string_view rhs) noexcept {
+    if (lhs != rhs) {
+        return false;
+    }
+    const auto colon = lhs.rfind(':');
+    return colon == std::string_view::npos || lhs.substr(colon + 1U) != "0";
+}
+
 [[nodiscard]] std::optional<std::string> parse_endpoint_field(
     const RawSection& section,
     const std::string_view name,
-    std::vector<ConfigurationError>& errors) {
+    std::vector<ConfigurationError>& errors,
+    const bool allow_ephemeral_port = false) {
     const auto text = parse_identity_field(section, name, errors);
     if (!text) {
         return std::nullopt;
@@ -953,7 +1013,8 @@ void validate_fields(
     }
     const auto port = parse_unsigned_text(
         std::string_view{*text}.substr(colon + 1U));
-    if (!port.ok || port.value == 0U || port.value > 65'535U) {
+    const std::uint64_t minimum_port = allow_ephemeral_port ? 0U : 1U;
+    if (!port.ok || port.value < minimum_port || port.value > 65'535U) {
         const auto* field = find_field(section, name);
         add_error(
             errors,
@@ -961,7 +1022,8 @@ void validate_fields(
             field == nullptr ? section.line : field->line,
             section.label,
             std::string{name},
-            "endpoint port must be in 1..65535");
+            allow_ephemeral_port ? "endpoint port must be in 0..65535"
+                                 : "endpoint port must be in 1..65535");
         return std::nullopt;
     }
     return text;
@@ -1030,6 +1092,12 @@ ConfigurationResult ConfigurationLoader::parse_yaml(const std::string_view text)
     };
     const std::initializer_list<std::string_view> daemon_optional{
         "metrics_listen",
+        "management_listen",
+        "state_directory",
+        "coordinator_cpu",
+        "io_cpu",
+        "socket_busy_poll_us",
+        "shutdown_drain_timeout_ms",
     };
     const std::initializer_list<std::string_view> instrument_required{
         "id",
@@ -1070,6 +1138,19 @@ ConfigurationResult ConfigurationLoader::parse_yaml(const std::string_view text)
         "credential_reference",
         "market_data_endpoint",
         "order_entry_endpoint",
+        "glimpse_endpoint",
+        "glimpse_username",
+        "glimpse_password",
+        "glimpse_password_env",
+        "multicast_interface",
+        "maximum_quote_age_ms",
+        "quickfix_settings_path",
+        "quickfix_store_path",
+        "quickfix_dictionary_path",
+        "order_entry_session_epoch",
+    };
+    const std::initializer_list<std::string_view> route_optional{
+        "market_data_locate",
     };
     const std::initializer_list<std::string_view> route_required{
         "instrument_id",
@@ -1106,7 +1187,7 @@ ConfigurationResult ConfigurationLoader::parse_yaml(const std::string_view text)
         validate_fields(section, venue_required, venue_optional, result.errors);
     }
     for (const auto& section : raw.routes) {
-        validate_fields(section, route_required, {}, result.errors);
+        validate_fields(section, route_required, route_optional, result.errors);
     }
 
     if (!raw.has_instruments_block || raw.instruments.empty()) {
@@ -1258,23 +1339,117 @@ ConfigurationResult ConfigurationLoader::parse_yaml(const std::string_view text)
     std::optional<DaemonConfiguration> daemon;
     if (raw.daemon.has_value()) {
         const auto& section = *raw.daemon;
-        const auto ingress_listen =
-            parse_endpoint_field(section, "ingress_listen", result.errors);
+        const auto ingress_listen = parse_endpoint_field(
+            section, "ingress_listen", result.errors, true);
         std::optional<std::string> metrics_listen;
         if (find_field(section, "metrics_listen") != nullptr) {
-            metrics_listen =
-                parse_endpoint_field(section, "metrics_listen", result.errors);
+            metrics_listen = parse_endpoint_field(
+                section, "metrics_listen", result.errors, true);
+        }
+        std::optional<std::string> management_listen;
+        if (find_field(section, "management_listen") != nullptr) {
+            management_listen = parse_endpoint_field(
+                section, "management_listen", result.errors, true);
+            if (management_listen.has_value()) {
+                const auto colon = management_listen->rfind(':');
+                const auto host =
+                    std::string_view{*management_listen}.substr(0U, colon);
+                if (!is_ipv4_loopback_host(host)) {
+                    add_semantic_error(
+                        result.errors,
+                        ConfigurationErrorCode::InvalidValue,
+                        section,
+                        "management_listen",
+                        "management_listen must bind a loopback address (127.x.x.x or localhost)");
+                }
+            }
+        }
+        std::optional<std::string> state_directory;
+        if (find_field(section, "state_directory") != nullptr) {
+            state_directory = parse_identity_field(
+                section, "state_directory", result.errors);
+        }
+        std::optional<std::uint32_t> coordinator_cpu;
+        if (find_field(section, "coordinator_cpu") != nullptr) {
+            if (const auto parsed = parse_unsigned_field(
+                    section, "coordinator_cpu", 0U, 1'023U, result.errors)) {
+                coordinator_cpu = static_cast<std::uint32_t>(*parsed);
+            }
+        }
+        std::optional<std::uint32_t> io_cpu;
+        if (find_field(section, "io_cpu") != nullptr) {
+            if (const auto parsed = parse_unsigned_field(
+                    section, "io_cpu", 0U, 1'023U, result.errors)) {
+                io_cpu = static_cast<std::uint32_t>(*parsed);
+            }
+        }
+        std::optional<std::uint32_t> socket_busy_poll_us;
+        if (find_field(section, "socket_busy_poll_us") != nullptr) {
+            if (const auto parsed = parse_unsigned_field(
+                    section,
+                    "socket_busy_poll_us",
+                    0U,
+                    1'000'000U,
+                    result.errors)) {
+                socket_busy_poll_us = static_cast<std::uint32_t>(*parsed);
+            }
+        }
+        std::uint32_t shutdown_drain_timeout_ms = 2'000U;
+        if (find_field(section, "shutdown_drain_timeout_ms") != nullptr) {
+            if (const auto parsed = parse_unsigned_field(
+                    section,
+                    "shutdown_drain_timeout_ms",
+                    1U,
+                    60'000U,
+                    result.errors)) {
+                shutdown_drain_timeout_ms = static_cast<std::uint32_t>(*parsed);
+            }
         }
         if (ingress_listen) {
-            if (metrics_listen && *metrics_listen == *ingress_listen) {
+            bool conflict = false;
+            if (metrics_listen &&
+                listen_endpoints_conflict(*metrics_listen, *ingress_listen)) {
                 add_semantic_error(
                     result.errors,
                     ConfigurationErrorCode::DuplicateIdentity,
                     section,
                     "metrics_listen",
                     "metrics_listen must differ from ingress_listen");
-            } else {
-                daemon = DaemonConfiguration{*ingress_listen, metrics_listen};
+                conflict = true;
+            }
+            if (management_listen &&
+                listen_endpoints_conflict(
+                    *management_listen, *ingress_listen)) {
+                add_semantic_error(
+                    result.errors,
+                    ConfigurationErrorCode::DuplicateIdentity,
+                    section,
+                    "management_listen",
+                    "management_listen must differ from ingress_listen");
+                conflict = true;
+            }
+            if (management_listen && metrics_listen &&
+                listen_endpoints_conflict(
+                    *management_listen, *metrics_listen)) {
+                add_semantic_error(
+                    result.errors,
+                    ConfigurationErrorCode::DuplicateIdentity,
+                    section,
+                    "management_listen",
+                    "management_listen must differ from metrics_listen");
+                conflict = true;
+            }
+            if (!conflict) {
+                daemon = DaemonConfiguration{
+                    *ingress_listen,
+                    metrics_listen,
+                    management_listen,
+                    state_directory,
+                    coordinator_cpu,
+                    io_cpu,
+                    socket_busy_poll_us,
+                    shutdown_drain_timeout_ms,
+                };
             }
         }
     }
@@ -1554,6 +1729,82 @@ ConfigurationResult ConfigurationLoader::parse_yaml(const std::string_view text)
             oe_endpoint = parse_endpoint_field(
                 section, "order_entry_endpoint", result.errors);
         }
+        std::optional<std::string> glimpse_endpoint;
+        if (find_field(section, "glimpse_endpoint") != nullptr) {
+            glimpse_endpoint = parse_endpoint_field(
+                section, "glimpse_endpoint", result.errors);
+        }
+        std::optional<std::string> glimpse_username;
+        if (find_field(section, "glimpse_username") != nullptr) {
+            glimpse_username = parse_identity_field(
+                section, "glimpse_username", result.errors);
+        }
+        std::optional<std::string> glimpse_password;
+        if (find_field(section, "glimpse_password") != nullptr) {
+            glimpse_password = parse_identity_field(
+                section, "glimpse_password", result.errors);
+        }
+        std::optional<std::string> glimpse_password_env;
+        if (find_field(section, "glimpse_password_env") != nullptr) {
+            glimpse_password_env = parse_identity_field(
+                section, "glimpse_password_env", result.errors);
+        }
+        if (find_field(section, "glimpse_password") != nullptr &&
+            find_field(section, "glimpse_password_env") != nullptr) {
+            add_semantic_error(
+                result.errors,
+                ConfigurationErrorCode::InvalidValue,
+                section,
+                "glimpse_password_env",
+                "glimpse_password and glimpse_password_env cannot both be set");
+        }
+        std::optional<std::string> multicast_interface;
+        if (find_field(section, "multicast_interface") != nullptr) {
+            multicast_interface = parse_identity_field(
+                section, "multicast_interface", result.errors);
+            if (multicast_interface &&
+                !is_ipv4_address_text(*multicast_interface)) {
+                add_semantic_error(
+                    result.errors,
+                    ConfigurationErrorCode::InvalidValue,
+                    section,
+                    "multicast_interface",
+                    "multicast_interface must be a valid IPv4 address");
+            }
+        }
+        std::optional<std::uint64_t> maximum_quote_age_ms;
+        if (find_field(section, "maximum_quote_age_ms") != nullptr) {
+            maximum_quote_age_ms = parse_unsigned_field(
+                section,
+                "maximum_quote_age_ms",
+                1U,
+                std::numeric_limits<std::uint64_t>::max() / 1'000'000ULL,
+                result.errors);
+        }
+        std::optional<std::string> quickfix_settings_path;
+        if (find_field(section, "quickfix_settings_path") != nullptr) {
+            quickfix_settings_path = parse_identity_field(
+                section, "quickfix_settings_path", result.errors);
+        }
+        std::optional<std::string> quickfix_store_path;
+        if (find_field(section, "quickfix_store_path") != nullptr) {
+            quickfix_store_path = parse_identity_field(
+                section, "quickfix_store_path", result.errors);
+        }
+        std::optional<std::string> quickfix_dictionary_path;
+        if (find_field(section, "quickfix_dictionary_path") != nullptr) {
+            quickfix_dictionary_path = parse_identity_field(
+                section, "quickfix_dictionary_path", result.errors);
+        }
+        std::optional<std::uint64_t> order_entry_session_epoch;
+        if (find_field(section, "order_entry_session_epoch") != nullptr) {
+            order_entry_session_epoch = parse_unsigned_field(
+                section,
+                "order_entry_session_epoch",
+                1U,
+                std::numeric_limits<std::uint64_t>::max(),
+                result.errors);
+        }
 
         if (!raw_id || !name || !admin || !risk_allowed.has_value() ||
             !maximum_outstanding || !md_ingress || !oe_ingress ||
@@ -1636,6 +1887,16 @@ ConfigurationResult ConfigurationLoader::parse_yaml(const std::string_view text)
             credential_reference,
             md_endpoint,
             oe_endpoint,
+            glimpse_endpoint,
+            glimpse_username,
+            glimpse_password,
+            glimpse_password_env,
+            multicast_interface,
+            maximum_quote_age_ms,
+            quickfix_settings_path,
+            quickfix_store_path,
+            quickfix_dictionary_path,
+            order_entry_session_epoch,
         };
         venue_indexes.emplace(id, venues.size());
         venue_sources.emplace(id, &section);
@@ -1643,6 +1904,7 @@ ConfigurationResult ConfigurationLoader::parse_yaml(const std::string_view text)
     }
 
     std::vector<RouteConfig> routes;
+    std::vector<RouteOperationalBinding> route_bindings;
     std::set<std::pair<InstrumentId, VenueId>> route_keys;
     std::set<InstrumentId> mapped_instruments;
     std::set<VenueId> mapped_venues;
@@ -1713,6 +1975,17 @@ ConfigurationResult ConfigurationLoader::parse_yaml(const std::string_view text)
             0,
             std::numeric_limits<std::uint64_t>::max(),
             result.errors);
+        std::optional<std::uint16_t> market_data_locate;
+        if (find_field(section, "market_data_locate") != nullptr) {
+            if (const auto parsed = parse_unsigned_field(
+                    section,
+                    "market_data_locate",
+                    1U,
+                    std::numeric_limits<std::uint16_t>::max(),
+                    result.errors)) {
+                market_data_locate = static_cast<std::uint16_t>(*parsed);
+            }
+        }
 
         if (!raw_instrument || !raw_venue) {
             continue;
@@ -1861,6 +2134,13 @@ ConfigurationResult ConfigurationLoader::parse_yaml(const std::string_view text)
             *configured_latency,
             venue_config.admin_state,
         });
+        if (market_data_locate.has_value()) {
+            route_bindings.push_back(RouteOperationalBinding{
+                instrument,
+                venue,
+                market_data_locate,
+            });
+        }
         mapped_instruments.insert(instrument);
         mapped_venues.insert(venue);
     }
@@ -1957,9 +2237,18 @@ ConfigurationResult ConfigurationLoader::parse_yaml(const std::string_view text)
         std::move(algorithms),
         capacities,
     };
+    std::sort(
+        route_bindings.begin(),
+        route_bindings.end(),
+        [](const RouteOperationalBinding& lhs,
+           const RouteOperationalBinding& rhs) {
+            return std::tie(lhs.instrument, lhs.venue) <
+                   std::tie(rhs.instrument, rhs.venue);
+        });
     configuration.instruments = std::move(instruments);
     configuration.venues = std::move(venues);
     configuration.routes = std::move(routes);
+    configuration.route_bindings = std::move(route_bindings);
     configuration.persistence = std::move(persistence);
     configuration.daemon = std::move(daemon);
     configuration.route_critical_hash =

@@ -403,83 +403,6 @@ void truncate_durable(
     }
 }
 
-class ExclusiveFileLock {
-public:
-    explicit ExclusiveFileLock(const std::filesystem::path& path) : path_(path) {
-#ifdef _WIN32
-        handle_ = CreateFileW(
-            path_.c_str(),
-            GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            nullptr,
-            OPEN_ALWAYS,
-            FILE_ATTRIBUTE_NORMAL,
-            nullptr);
-        if (handle_ == INVALID_HANDLE_VALUE) {
-            throw JournalLockError(
-                "cannot open journal lock " + path_string(path_) + ": "
-                + std::system_category().message(static_cast<int>(GetLastError())));
-        }
-        if (LockFileEx(
-                handle_,
-                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
-                0U,
-                1U,
-                0U,
-                &overlapped_)
-            == 0) {
-            const auto error = GetLastError();
-            CloseHandle(handle_);
-            handle_ = INVALID_HANDLE_VALUE;
-            throw JournalLockError(
-                "journal is already locked: " + path_string(path_) + ": "
-                + std::system_category().message(static_cast<int>(error)));
-        }
-#else
-        descriptor_ = open(path_.c_str(), O_RDWR | O_CREAT, S_IRUSR | S_IWUSR);
-        if (descriptor_ < 0) {
-            throw JournalLockError(
-                "cannot open journal lock " + path_string(path_) + ": "
-                + std::system_category().message(errno));
-        }
-        if (flock(descriptor_, LOCK_EX | LOCK_NB) != 0) {
-            const int error = errno;
-            close(descriptor_);
-            descriptor_ = -1;
-            throw JournalLockError(
-                "journal is already locked: " + path_string(path_) + ": "
-                + std::system_category().message(error));
-        }
-#endif
-    }
-
-    ~ExclusiveFileLock() {
-#ifdef _WIN32
-        if (handle_ != INVALID_HANDLE_VALUE) {
-            (void)UnlockFileEx(handle_, 0U, 1U, 0U, &overlapped_);
-            (void)CloseHandle(handle_);
-        }
-#else
-        if (descriptor_ >= 0) {
-            (void)flock(descriptor_, LOCK_UN);
-            (void)close(descriptor_);
-        }
-#endif
-    }
-
-    ExclusiveFileLock(const ExclusiveFileLock&) = delete;
-    ExclusiveFileLock& operator=(const ExclusiveFileLock&) = delete;
-
-private:
-    std::filesystem::path path_;
-#ifdef _WIN32
-    HANDLE handle_{INVALID_HANDLE_VALUE};
-    OVERLAPPED overlapped_{};
-#else
-    int descriptor_{-1};
-#endif
-};
-
 [[nodiscard]] std::filesystem::path lock_path_for(
     const std::filesystem::path& journal_path) {
     auto result = journal_path;
@@ -1057,6 +980,90 @@ void CanonicalReader::require_end() const {
 
 std::uint32_t crc32c(const std::span<const std::byte> bytes) noexcept {
     return support::crc32c(bytes);
+}
+
+struct ExclusiveFileLock::Impl {
+    explicit Impl(const std::filesystem::path& lock_path) : path(lock_path) {
+#ifdef _WIN32
+        handle = CreateFileW(
+            path.c_str(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr);
+        if (handle == INVALID_HANDLE_VALUE) {
+            throw JournalLockError(
+                "cannot open journal lock " + path_string(path) + ": "
+                + std::system_category().message(static_cast<int>(GetLastError())));
+        }
+        if (LockFileEx(
+                handle,
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0U,
+                1U,
+                0U,
+                &overlapped)
+            == 0) {
+            const auto error = GetLastError();
+            CloseHandle(handle);
+            handle = INVALID_HANDLE_VALUE;
+            throw JournalLockError(
+                "journal is already locked: " + path_string(path) + ": "
+                + std::system_category().message(static_cast<int>(error)));
+        }
+#else
+        descriptor = open(path.c_str(), O_RDWR | O_CREAT, S_IRUSR | S_IWUSR);
+        if (descriptor < 0) {
+            throw JournalLockError(
+                "cannot open journal lock " + path_string(path) + ": "
+                + std::system_category().message(errno));
+        }
+        if (flock(descriptor, LOCK_EX | LOCK_NB) != 0) {
+            const int error = errno;
+            close(descriptor);
+            descriptor = -1;
+            throw JournalLockError(
+                "journal is already locked: " + path_string(path) + ": "
+                + std::system_category().message(error));
+        }
+#endif
+    }
+
+    ~Impl() {
+#ifdef _WIN32
+        if (handle != INVALID_HANDLE_VALUE) {
+            (void)UnlockFileEx(handle, 0U, 1U, 0U, &overlapped);
+            (void)CloseHandle(handle);
+        }
+#else
+        if (descriptor >= 0) {
+            (void)flock(descriptor, LOCK_UN);
+            (void)close(descriptor);
+        }
+#endif
+    }
+
+    std::filesystem::path path;
+#ifdef _WIN32
+    HANDLE handle{INVALID_HANDLE_VALUE};
+    OVERLAPPED overlapped{};
+#else
+    int descriptor{-1};
+#endif
+};
+
+ExclusiveFileLock::ExclusiveFileLock(const std::filesystem::path& path)
+    : impl_(std::make_unique<Impl>(path)) {}
+
+ExclusiveFileLock::~ExclusiveFileLock() = default;
+ExclusiveFileLock::ExclusiveFileLock(ExclusiveFileLock&&) noexcept = default;
+ExclusiveFileLock& ExclusiveFileLock::operator=(ExclusiveFileLock&&) noexcept = default;
+
+const std::filesystem::path& ExclusiveFileLock::path() const noexcept {
+    static const std::filesystem::path empty;
+    return impl_ ? impl_->path : empty;
 }
 
 struct Journal::Impl {

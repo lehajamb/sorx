@@ -482,6 +482,8 @@ struct MockXVenueRuntime::Impl final {
                         record_failure(
                             MockXVenueRuntimeError::RuntimePublicationRejected,
                             "SorRuntime rejected a market-data adjacency event");
+                    } else {
+                        refresh_operational_lifecycle();
                     }
                 } else {
                     current_market_data = market_data_state(payload.current);
@@ -507,6 +509,26 @@ struct MockXVenueRuntime::Impl final {
                 }
             },
             std::move(publication.payload));
+    }
+
+    void refresh_operational_lifecycle() noexcept {
+        if (fatal_failure.load(std::memory_order_acquire) ||
+            stop_started.load(std::memory_order_acquire)) {
+            return;
+        }
+        if (readiness_satisfied()) {
+            const bool pending = [&]() noexcept {
+                try {
+                    return runtime.recovery_pending();
+                } catch (...) {
+                    return true;
+                }
+            }();
+            lifecycle.store(
+                pending ? MockXVenueRuntimeState::RecoveryOnly
+                        : MockXVenueRuntimeState::Operational,
+                std::memory_order_release);
+        }
     }
 
     void degrade_order_entry(std::string detail) noexcept {
@@ -558,6 +580,8 @@ struct MockXVenueRuntime::Impl final {
                         record_failure(
                             MockXVenueRuntimeError::RuntimePublicationRejected,
                             "SorRuntime rejected an order-entry adjacency event");
+                    } else {
+                        refresh_operational_lifecycle();
                     }
                 } else if constexpr (
                     std::is_same_v<T, LocalDispatchResult>) {
@@ -652,7 +676,9 @@ struct MockXVenueRuntime::Impl final {
         }
         const CoreEffect* effect;
         try {
-            effect = runtime.poll_egress_into(egress);
+            effect = cancel_only_drain.load(std::memory_order_acquire)
+                         ? runtime.poll_cancel_egress_into(egress)
+                         : runtime.poll_egress_into(egress);
         } catch (...) {
             record_failure(
                 MockXVenueRuntimeError::WorkerFailure,
@@ -699,6 +725,8 @@ struct MockXVenueRuntime::Impl final {
         std::lock_guard lock(recovery_mutex);
         try {
             if (!runtime.recovery_pending()) {
+                lifecycle.store(MockXVenueRuntimeState::Operational,
+                                std::memory_order_release);
                 return true;
             }
             recovery_attempts.fetch_add(1U, std::memory_order_relaxed);
@@ -874,6 +902,40 @@ struct MockXVenueRuntime::Impl final {
         }
     }
 
+    void begin_shutdown_cancel_drain() noexcept {
+        cancel_only_drain.store(true, std::memory_order_release);
+        callbacks->notify();
+    }
+
+    [[nodiscard]] bool drain_pending_cancels(
+        const std::chrono::milliseconds timeout) noexcept {
+        begin_shutdown_cancel_drain();
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (true) {
+            std::size_t pending_cancels = 0U;
+            try {
+                pending_cancels = runtime.pending_cancel_egress_count(venue());
+            } catch (...) {
+                return false;
+            }
+            const bool dispatch_drained = callbacks->dispatch.size() == 0U;
+            if (pending_cancels == 0U && dispatch_drained) {
+                return true;
+            }
+            if (!worker_running.load(std::memory_order_acquire) ||
+                fatal_failure.load(std::memory_order_acquire) ||
+                order_entry->state() != OrderEntryState::Ready ||
+                !order_entry_usable.load(std::memory_order_acquire)) {
+                return false;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                return false;
+            }
+            callbacks->notify();
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        }
+    }
+
     SorRuntime& runtime;
     MockXVenueRuntimeConfig config;
     SorRuntime::EgressBuffer egress;
@@ -897,6 +959,7 @@ struct MockXVenueRuntime::Impl final {
     std::atomic<bool> failure_invalidation_pending{};
     std::atomic<bool> order_entry_usable{true};
     std::atomic<bool> egress_blocked{};
+    std::atomic<bool> cancel_only_drain{};
     std::mutex recovery_mutex;
     std::atomic<MockXVenueRuntimeState> lifecycle{
         MockXVenueRuntimeState::Stopped};
@@ -1050,6 +1113,15 @@ bool MockXVenueRuntime::reconcile_recovered_children() {
 
 bool MockXVenueRuntime::attempt_complete_recovery() {
     return impl_->attempt_complete_recovery_impl();
+}
+
+void MockXVenueRuntime::begin_shutdown_cancel_drain() noexcept {
+    impl_->begin_shutdown_cancel_drain();
+}
+
+bool MockXVenueRuntime::drain_pending_cancels(
+    const std::chrono::milliseconds timeout) noexcept {
+    return impl_->drain_pending_cancels(timeout);
 }
 
 }  // namespace sorx::adapters

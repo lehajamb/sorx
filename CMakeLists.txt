@@ -87,7 +87,11 @@ add_library(
         src/protocol/session_auth.cpp
         src/adapters/mockx_fix44.cpp
         src/adapters/mockx_md.cpp
-        src/adapters/mockx_md_session.cpp)
+        src/adapters/mockx_md_session.cpp
+        src/appliance/host_tuning.cpp
+        src/appliance/management_ipc.cpp
+        src/appliance/sobp_server.cpp
+        src/appliance/daemon.cpp)
 add_library(sorx::adapters ALIAS sorx_adapters)
 set_target_properties(sorx_adapters PROPERTIES EXPORT_NAME adapters)
 sorx_target_defaults(sorx_adapters)
@@ -120,7 +124,8 @@ if(SORX_ENABLE_QUICKFIX)
         sorx_quickfix
         STATIC
             src/adapters/quickfix_session.cpp
-            src/adapters/mockx_venue_runtime.cpp)
+            src/adapters/mockx_venue_runtime.cpp
+            src/appliance/quickfix_daemon_venue.cpp)
     add_library(sorx::quickfix ALIAS sorx_quickfix)
     set_target_properties(sorx_quickfix PROPERTIES EXPORT_NAME quickfix)
     sorx_target_defaults(sorx_quickfix)
@@ -140,8 +145,12 @@ endif()
 foreach(app IN ITEMS sorxd sorxctl)
     add_executable(${app} apps/${app}.cpp)
     sorx_target_defaults(${app})
-    target_link_libraries(${app} PRIVATE sorx_runtime)
+    target_link_libraries(${app} PRIVATE sorx_adapters)
 endforeach()
+if(TARGET sorx_quickfix)
+    target_link_libraries(sorxd PRIVATE sorx_quickfix)
+    target_compile_definitions(sorxd PRIVATE SORX_HAS_QUICKFIX=1)
+endif()
 
 if(BUILD_TESTING)
     add_library(
@@ -252,6 +261,19 @@ if(BUILD_TESTING)
         sorx_appliance_cli_tests
         PRIVATE SORX_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     sorx_add_test(
+        sorx_daemon_tests
+        tests/daemon_tests.cpp
+        sorx_adapters)
+    add_dependencies(sorx_daemon_tests sorxd)
+    target_compile_definitions(
+        sorx_daemon_tests
+        PRIVATE
+            SORX_DAEMON_EXECUTABLE="$<TARGET_FILE:sorxd>"
+            $<$<BOOL:${SORX_ENABLE_QUICKFIX}>:SORX_HAS_QUICKFIX_ENABLED=1>)
+    set_tests_properties(
+        sorx_daemon_tests
+        PROPERTIES TIMEOUT 120)
+    sorx_add_test(
         sorx_session_auth_tests
         tests/session_auth_tests.cpp
         sorx_adapters)
@@ -330,6 +352,13 @@ if(BUILD_TESTING)
         add_executable(sorx_exchange_runner tests/exchange_mockx/runner.cpp)
         sorx_target_defaults(sorx_exchange_runner)
         target_link_libraries(sorx_exchange_runner PRIVATE sorx_quickfix)
+        add_executable(
+            sorx_exchange_daemon_client
+            tests/exchange_mockx/daemon_client.cpp)
+        sorx_target_defaults(sorx_exchange_daemon_client)
+        target_link_libraries(
+            sorx_exchange_daemon_client
+            PRIVATE sorx_adapters)
         sorx_add_test(
             sorx_quickfix_session_tests
             tests/quickfix_session_tests.cpp
@@ -350,6 +379,22 @@ if(BUILD_TESTING)
             sorx_quickfix)
         set_tests_properties(
             sorx_mockx_venue_runtime_tests
+            PROPERTIES TIMEOUT 120)
+        sorx_add_test(
+            sorx_daemon_quickfix_tests
+            tests/daemon_quickfix_tests.cpp
+            sorx_adapters)
+        add_dependencies(sorx_daemon_quickfix_tests sorxd)
+        target_compile_definitions(
+            sorx_daemon_quickfix_tests
+            PRIVATE SORX_DAEMON_EXECUTABLE="$<TARGET_FILE:sorxd>")
+        if(WIN32)
+            target_link_libraries(
+                sorx_daemon_quickfix_tests
+                PRIVATE ws2_32)
+        endif()
+        set_tests_properties(
+            sorx_daemon_quickfix_tests
             PROPERTIES TIMEOUT 120)
     endif()
     sorx_add_test(
